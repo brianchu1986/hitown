@@ -1,1 +1,1 @@
-web: gunicorn "app:cha_in_app"
+web: gunicorn "app:app"
