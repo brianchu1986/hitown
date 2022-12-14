@@ -1,0 +1,34 @@
+{% macro menu_macro(menus) %}
+<ul class="menu-wrapper">
+    {% for menu in menus %}
+    <li class="menu-item flex_row justify_start">
+        <div class="menu-item-code">
+            <span>{{menu.get('code')}}</span>
+        </div>
+        {% if menu.get('image_name') == "cha_in_round_logo" %}
+        <img src="{{ menu.get('display_image') }}" height="50px" width="50px" alt="{{menu.get('name')}}"
+            class="menu-item-display_image">
+        {% else %}
+        <img src="data:image/png;base64, {{ menu.get('display_image') }}" height="50px" width="50px"
+            alt="{{menu.get('name')}}" class="menu-item-display_image">
+        {% endif %}
+        <div class="menu-item-details flew_row align_end justify_end">
+            <div class="menu-item-name menu-item-details-div">
+                {{menu.get('name')}}
+            </div>
+            <div class="menu-item-chn_name menu-item-details-div">
+                {{menu.get('chn_name')}}
+            </div>
+            {% if menu.get("description") != "-" %}
+            <div class="menu-item-description menu-item-details-div">
+                {{menu.get('description')}}
+            </div>
+            {% endif %}
+            <div class="menu-item-price menu-item-details-div">
+                RM {{'%0.2f' % menu.get('price')|float}}
+            </div>
+        </div>
+    </li>
+    {% endfor %}
+</ul>
+{% endmacro %}

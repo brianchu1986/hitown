@@ -1,0 +1,14 @@
+{% macro nav_bar(categories) %}
+<div id="nav_bar" class="nav_bar-container">
+    <div class="nav_bar-content">
+        {% for category in categories %}
+        <a class="nav_bar-text-link" href="{{ url_for('pages.menu',category=category ) }}">
+            <div class="{{'nav_bar-active' if request.path == url_for('pages.menu',category=category ) }}">
+                {{category}}
+            </div>
+        </a>
+        {% endfor %}
+    </div>
+
+</div>
+{% endmacro %}

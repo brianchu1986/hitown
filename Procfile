@@ -1,0 +1,1 @@
+web: gunicorn "cha_in_app:create_app()"

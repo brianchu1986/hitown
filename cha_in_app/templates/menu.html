@@ -1,0 +1,18 @@
+{% from "macros/menu_macro.html" import menu_macro %}
+
+{% extends "layout.html" %}
+
+{% block content %}
+<script type="text/javascript">
+    $(function () {
+        if ($.cookie('theme') === 'dark') {
+            $('html').addClass('dark');
+        } else {
+            $('html').removeClass('dark');
+        }
+    })
+</script>
+<section class="menu__container flex_column justify_center margin_auto">
+    {{menu_macro(menus)}}
+</section>
+{% endblock %}
