@@ -1,0 +1,9 @@
+# Local Worker secrets only. Use a mock Niaga origin and development keys.
+# Store real production values using Wrangler instead of a file in the project.
+NIAGA_API_KEY=
+NIAGA_SIGNING_KEY_HEX=
+HITOWN_GATEWAY_AUTH_TOKEN=
+
+# Keep the callback bindings unset until the Hi!Town receiver is ready.
+NIAGA_WEBHOOK_SECRET=
+HITOWN_INTERNAL_WEBHOOK_TOKEN=

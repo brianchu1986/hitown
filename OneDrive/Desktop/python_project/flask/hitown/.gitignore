@@ -26,3 +26,9 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# Cloudflare Worker local dependencies, secrets, and build state
+/worker/node_modules/
+/worker/.dev.vars*
+!/worker/.dev.vars.example
+/worker/.wrangler/

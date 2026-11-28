@@ -1,0 +1,28 @@
+name = "hitown-edge-gateway"
+main = "src/index.ts"
+compatibility_date = "2025-03-01"
+compatibility_flags = ["nodejs_compat"]
+
+[observability]
+enabled = true
+
+[vars]
+NIAGA_AI_BASE_URL = "https://api.niagaai.my"
+# Callback forwarding stays disabled until the receiver is ready.
+HITOWN_WEBHOOK_SYNC_URL = ""
+TIMESTAMP_TOLERANCE_SECONDS = "300"
+OUTBOUND_KEY_ID = "hitown-production-20261128-v1"
+
+[[kv_namespaces]]
+binding = "NONCE_STORE"
+id = "903620d3b4724b3793c63e2767050ba2"
+preview_id = "bffa0e6e848748ea91de188fe03da392"
+
+# Secrets (NEVER commit real values; configure via `npx wrangler secret put <NAME>`):
+# - NIAGA_API_KEY
+# - NIAGA_SIGNING_KEY_HEX
+# - NIAGA_WEBHOOK_SECRET
+# - HITOWN_INTERNAL_WEBHOOK_TOKEN
+# - HITOWN_GATEWAY_AUTH_TOKEN (separate Bearer token required for /v1/hitown/* proxy calls)
+# Optional:
+# - EXPECTED_NIAGA_KEY_ID (if set, enforces a specific inbound X-Key-Id on webhooks)
