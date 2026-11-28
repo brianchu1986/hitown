@@ -211,7 +211,7 @@ describe("hitown-edge-gateway runtime alignment (v1.1)", () => {
     globalThis.fetch = originalFetch;
   });
 
-  it("signs outbound discovery with exact raw query, redirect:error, and forwards 429 Retry-After", async () => {
+  it("signs outbound discovery with the exact raw query and forwards 429 Retry-After", async () => {
     const { env } = createTestEnv();
     nextUpstreamStatus = 429;
     nextUpstreamHeaders = { "Content-Type": "application/json", "Retry-After": "42" };
@@ -228,7 +228,7 @@ describe("hitown-edge-gateway runtime alignment (v1.1)", () => {
     assert.equal(res.status, 429);
     assert.equal(res.headers.get("Retry-After"), "42");
     assert.equal(capturedFetches.length, 1);
-    assert.equal(capturedFetches[0].init.redirect, "error");
+    assert.equal(capturedFetches[0].init.redirect, "manual");
 
     const hdrs = new Headers(capturedFetches[0].init.headers);
     assert.equal(capturedFetches[0].url, 'https://niaga-mock.internal/v1/hitown/merchants?' + rawQuery);
@@ -245,6 +245,30 @@ describe("hitown-edge-gateway runtime alignment (v1.1)", () => {
     ].join("\n");
     const hash = createHmac("sha256", Buffer.from(env.NIAGA_SIGNING_KEY_HEX, "hex")).update(canonical).digest("hex");
     assert.equal(hdrs.get("X-HiTown-Signature"), "sha256=" + hash);
+  });
+
+  it("rejects upstream redirects and preserves catalog 304 revalidation", async () => {
+    const { env } = createTestEnv();
+    const catalog = "https://gateway.hitown.my/v1/hitown/merchants/m_001/catalog?outlet_id=out_001";
+    const request = () => new Request(catalog, {
+      headers: { ...gatewayAuthHeader, "If-None-Match": '"catalog-etag"' },
+    });
+
+    nextUpstreamStatus = 302;
+    nextUpstreamHeaders = { Location: "https://redirect.invalid/" };
+    const redirected = await worker.fetch(request(), env);
+    assert.equal(redirected.status, 503);
+    assert.equal(redirected.headers.get("Location"), null);
+    assert.equal(capturedFetches.length, 1);
+    assert.equal(capturedFetches[0].init.redirect, "manual");
+
+    nextUpstreamStatus = 304;
+    nextUpstreamHeaders = { ETag: '"catalog-etag"' };
+    const revalidated = await worker.fetch(request(), env);
+    assert.equal(revalidated.status, 304);
+    assert.equal(revalidated.body, null);
+    assert.equal(revalidated.headers.get("ETag"), '"catalog-etag"');
+    assert.equal(new Headers(capturedFetches[1].init.headers).get("If-None-Match"), '"catalog-etag"');
   });
 
   it("fails closed when the gateway caller or signing key is missing or invalid", async () => {
@@ -353,7 +377,7 @@ describe("hitown-edge-gateway runtime alignment (v1.1)", () => {
     });
     const res204 = await worker.fetch(validReq, env);
     assert.equal(res204.status, 204);
-    assert.equal(capturedFetches[0].init.redirect, "error");
+    assert.equal(capturedFetches[0].init.redirect, "manual");
 
     // 3. Replayed nonce -> 409 REPLAY_DETECTED (NOT 401!)
     const replayReq = await signWebhookRequest({

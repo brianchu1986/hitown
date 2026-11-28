@@ -249,6 +249,16 @@ async function consumeNonce(
   }
 }
 
+async function fetchWithoutRedirect(url: string, init: RequestInit): Promise<Response> {
+  // Workers supports manual redirects. Reject them before handling any upstream response.
+  const response = await fetch(url, { ...init, redirect: "manual" });
+  if (response.status >= 300 && response.status < 400 && response.status !== 304) {
+    await response.body?.cancel();
+    throw new Error("Unexpected upstream redirect.");
+  }
+  return response;
+}
+
 interface ProxyRouteConfig {
   kind: "discovery" | "catalog" | "inquiry_create" | "inquiry_status";
   allowedQueryKeys: ReadonlySet<string>;
@@ -453,11 +463,10 @@ async function proxyToNiagaAI(
   }
 
   try {
-    const upstreamRes = await fetch(upstreamUrl, {
+    const upstreamRes = await fetchWithoutRedirect(upstreamUrl, {
       method,
       headers: upstreamHeaders,
       body: config.hasBody ? rawBodyBytes : undefined,
-      redirect: "error",
     });
 
     console.info(
@@ -727,9 +736,9 @@ async function handleNiagaWebhook(
     });
   }
 
-  // 9. Forward verified raw bytes to Hi!Town webhook sync endpoint (redirect: "error")
+  // 9. Forward verified raw bytes to the configured Hi!Town webhook sync endpoint.
   try {
-    const forwardRes = await fetch(env.HITOWN_WEBHOOK_SYNC_URL, {
+    const forwardRes = await fetchWithoutRedirect(env.HITOWN_WEBHOOK_SYNC_URL, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${env.HITOWN_INTERNAL_WEBHOOK_TOKEN}`,
@@ -737,7 +746,6 @@ async function handleNiagaWebhook(
         "Content-Type": "application/json",
       },
       body: rawBodyBytes,
-      redirect: "error",
     });
 
     if (!forwardRes.ok) {
