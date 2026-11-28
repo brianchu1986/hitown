@@ -1,0 +1,18 @@
+import React from "react";
+import { DealsClient } from "@/components/DealsClient";
+import { getCatalogData } from "@/lib/catalog";
+
+export const dynamic = "force-dynamic";
+
+export default async function DealsPage() {
+  const catalog = await getCatalogData({ townId: "batu-pahat" });
+  const dealProducts = catalog.products.filter((p) => p.is_deal);
+
+  return (
+    <DealsClient
+      towns={catalog.towns}
+      dealProducts={dealProducts}
+      merchantCards={catalog.merchantCards}
+    />
+  );
+}
