@@ -1,0 +1,31 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "hitown-pwa",
+  "main": ".open-next/worker.js",
+  "compatibility_date": "2025-03-01",
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "assets": {
+    "directory": ".open-next/assets",
+    "binding": "ASSETS"
+  },
+  "services": [
+    {
+      "binding": "WORKER_SELF_REFERENCE",
+      "service": "hitown-pwa"
+    }
+  ],
+  "observability": {
+    "enabled": true
+  },
+  "vars": {
+    "NIAGA_AI_MODE": "live",
+    "NIAGA_AI_API_BASE_URL": "https://hitown-edge-gateway.brianchu1986.workers.dev",
+    "NEXT_PUBLIC_SUPABASE_URL": "https://fgbjokhxdhbrcdlxeuhw.supabase.co",
+    "NEXT_PUBLIC_APP_URL": "https://hitown-pwa.brianchu1986.workers.dev",
+    "HITOWN_WEBHOOKS_ENABLED": "false"
+  }
+  // Configure required secrets via `npx wrangler secret put <NAME>` (NEVER commit secret values):
+  // - HITOWN_GATEWAY_AUTH_TOKEN
+  // - SUPABASE_SERVICE_ROLE_KEY
+  // - NEXT_PUBLIC_SUPABASE_ANON_KEY (also needed at build time for client-side Supabase bundle)
+}

@@ -12,6 +12,16 @@ values
   ('muar', 'Muar', 'Muar', '麻坡', 'Johor', true, true, 2.044200, 102.568900, 4)
 on conflict (id) do nothing;
 
+-- Baseline categories required for live merchant upserts (no fictional merchants/products)
+insert into public.categories (id, name_en, name_bm, name_zh, icon_key, accent_color, sort_order)
+values
+  ('coffee-tea', 'Coffee & Tea', 'Kopi & Teh', '咖啡茶饮', 'coffee', '#FF6500', 1),
+  ('bakery', 'Bakery', 'Bakeri', '手作烘焙', 'croissant', '#D97706', 2),
+  ('local-eats', 'Local Eats', 'Makanan Lokal', '地道美食', 'utensils', '#003D2B', 3),
+  ('groceries', 'Groceries', 'Barangan Segar', '生鲜杂货', 'apple', '#15803D', 4),
+  ('lifestyle', 'Lifestyle', 'Gaya Hidup', '生活好物', 'sparkles', '#B45309', 5)
+on conflict (id) do nothing;
+
 -- Outlets: catalog generation, ETag, observation/validation timestamps, next_open_at & operating hours
 alter table public.outlets
   add column if not exists catalog_version text,
