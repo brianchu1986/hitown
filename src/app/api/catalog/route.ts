@@ -38,7 +38,14 @@ export async function GET(request: NextRequest) {
   });
 
   const ifNoneMatch = request.headers.get("If-None-Match");
-  if (!forceRefresh && ifNoneMatch && ifNoneMatch.trim() === etag) {
+  const normalizedEtag = etag.replace(/^W\//, "");
+  const matchesEtag =
+    ifNoneMatch &&
+    ifNoneMatch
+      .split(",")
+      .map((tag) => tag.trim().replace(/^W\//, ""))
+      .includes(normalizedEtag);
+  if (!forceRefresh && matchesEtag) {
     return new NextResponse(null, {
       status: 304,
       headers: {

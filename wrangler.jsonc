@@ -12,6 +12,10 @@
     {
       "binding": "WORKER_SELF_REFERENCE",
       "service": "hitown-pwa"
+    },
+    {
+      "binding": "GATEWAY_SERVICE",
+      "service": "hitown-edge-gateway"
     }
   ],
   "observability": {

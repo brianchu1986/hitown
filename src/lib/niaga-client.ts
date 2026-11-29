@@ -280,6 +280,27 @@ function parseErrorEnvelope(
   return { code: fallbackCode, message: "Request failed.", retryable: false };
 }
 
+interface GatewayServiceBinding {
+  fetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+}
+
+async function getGatewayFetcher(): Promise<
+  (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
+> {
+  try {
+    const mod = await import("@opennextjs/cloudflare");
+    const ctx = await mod.getCloudflareContext?.({ async: true });
+    const env = ctx?.env as Record<string, unknown> | undefined;
+    const svc = env?.GATEWAY_SERVICE as GatewayServiceBinding | undefined;
+    if (svc && typeof svc.fetch === "function") {
+      return (input, init) => svc.fetch(input, init);
+    }
+  } catch {
+    // Running outside Cloudflare Workers (Node.js dev/test/build) -> fall back to global fetch
+  }
+  return (input, init) => fetch(input, init);
+}
+
 async function fetchWithTimeout(
   url: string,
   init: RequestInit,
@@ -288,12 +309,19 @@ async function fetchWithTimeout(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(url, {
+    const doFetch = await getGatewayFetcher();
+    // Cloudflare Workers only supports "follow" and "manual" redirect modes;
+    // reject any 3xx redirect (except 304 Not Modified) explicitly.
+    const response = await doFetch(url, {
       ...init,
-      redirect: "error",
-      cache: "no-store",
+      redirect: "manual",
       signal: controller.signal,
     });
+    if (response.status >= 300 && response.status < 400 && response.status !== 304) {
+      await response.body?.cancel();
+      throw new Error("Unexpected upstream redirect.");
+    }
+    return response;
   } finally {
     clearTimeout(timer);
   }
