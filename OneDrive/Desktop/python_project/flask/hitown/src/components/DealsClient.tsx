@@ -67,6 +67,20 @@ export function DealsClient({ towns, dealProducts, merchantCards }: DealsClientP
             {t.deals.featuredPicksTitle}
           </h2>
 
+          {dealProducts.length === 0 ? (
+            <div className="rounded-3xl bg-white p-6 text-center border border-[#003D2B]/10 shadow-xs">
+              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-[#E8F3EC] text-[#003D2B]">
+                <Flame className="h-6 w-6 text-[#FF6500]" />
+              </div>
+              <h3 className="mt-3 text-base font-extrabold text-[#003D2B]">
+                {t.home.liveEmptyTownTitle}
+              </h3>
+              <p className="mt-1.5 text-xs text-[#667085] leading-relaxed">
+                {t.home.liveEmptyTownBody}
+              </p>
+            </div>
+          ) : null}
+
           {dealProducts.map((product) => (
             <div
               key={product.id}

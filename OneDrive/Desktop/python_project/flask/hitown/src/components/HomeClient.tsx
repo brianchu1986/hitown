@@ -14,6 +14,8 @@ import {
   UtensilsCrossed,
   Award,
   MapPin,
+  RefreshCw,
+  Store,
 } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
 import { CustomizationModal } from "@/components/CustomizationModal";
@@ -22,6 +24,7 @@ import { ProductCard } from "@/components/ProductCard";
 import { ShopCard } from "@/components/ShopCard";
 import { TopHeader } from "@/components/TopHeader";
 import { pickLocalized } from "@/lib/i18n";
+import { normalizeTownId } from "@/lib/pricing";
 import type {
   Category,
   EditorialCollection,
@@ -38,6 +41,7 @@ interface HomeClientProps {
   collections: EditorialCollection[];
   merchantCards: MerchantOutletCard[];
   products: ProductWithOutlet[];
+  source?: "live" | "supabase" | "seed";
 }
 
 const CATEGORY_ICONS = {
@@ -60,24 +64,28 @@ export function HomeClient({
   towns,
   categories,
   collections,
-  merchantCards,
-  products,
+  merchantCards: initialMerchantCards,
+  products: initialProducts,
 }: HomeClientProps) {
   const router = useRouter();
   const { locale, t, townId, setTownId, visitedOutletIds, addItemToCart } = useApp();
   const [searchQuery, setSearchQuery] = useState("");
+  const [merchantCards, setMerchantCards] = useState(initialMerchantCards);
+  const [products, setProducts] = useState(initialProducts);
+  const [refreshingLive, setRefreshingLive] = useState(false);
   const [customizingTarget, setCustomizingTarget] = useState<{
     product: ProductWithOutlet;
     merchant: Merchant;
     outlet: Outlet;
   } | null>(null);
 
-  const activeTown = towns.find((item) => item.id === townId) || towns[0];
+  const normalizedTownId = normalizeTownId(townId);
+  const activeTown = towns.find((item) => normalizeTownId(item.id) === normalizedTownId) || towns[0];
   const isComingSoon = activeTown?.is_coming_soon;
 
   const townProducts = useMemo(
-    () => products.filter((p) => p.town_id === townId),
-    [products, townId]
+    () => products.filter((p) => normalizeTownId(p.town_id) === normalizedTownId),
+    [products, normalizedTownId]
   );
 
   const popularProducts = useMemo(
@@ -86,9 +94,25 @@ export function HomeClient({
   );
 
   const townMerchants = useMemo(
-    () => merchantCards.filter((c) => c.outlet.town_id === townId),
-    [merchantCards, townId]
+    () => merchantCards.filter((c) => normalizeTownId(c.outlet.town_id) === normalizedTownId),
+    [merchantCards, normalizedTownId]
   );
+
+  const handleRefreshLive = async () => {
+    setRefreshingLive(true);
+    try {
+      const res = await fetch(`/api/catalog?town=${encodeURIComponent(normalizedTownId)}&refresh=1`, {
+        cache: "no-store",
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setMerchantCards(data.merchantCards || []);
+        setProducts(data.products || []);
+      }
+    } finally {
+      setRefreshingLive(false);
+    }
+  };
 
   const explorerGoal = 5;
   const explorerCount = Math.min(explorerGoal, visitedOutletIds.length);
@@ -178,7 +202,7 @@ export function HomeClient({
             </p>
             <button
               type="button"
-              onClick={() => setTownId("batu-pahat")}
+              onClick={() => setTownId("batu_pahat")}
               className="mt-5 inline-flex items-center gap-2 rounded-2xl px-5 py-3 text-sm font-extrabold btn-tactile-orange"
             >
               {t.home.switchToBatuPahat}
@@ -310,35 +334,37 @@ export function HomeClient({
             )}
 
             {/* Product-First Shelf: Popular Near You Today */}
-            <section>
-              <div className="flex items-end justify-between gap-2 mb-2.5">
-                <div>
-                  <h2 className="text-base font-extrabold text-[#003D2B]">
-                    {t.home.popularTitle}
-                  </h2>
-                  <p className="text-xs text-[#667085]">{t.home.popularSubtitle}</p>
+            {popularProducts.length > 0 && (
+              <section>
+                <div className="flex items-end justify-between gap-2 mb-2.5">
+                  <div>
+                    <h2 className="text-base font-extrabold text-[#003D2B]">
+                      {t.home.popularTitle}
+                    </h2>
+                    <p className="text-xs text-[#667085]">{t.home.popularSubtitle}</p>
+                  </div>
+                  <Link
+                    href="/explore?view=products"
+                    className="shrink-0 text-xs font-extrabold text-[#FF6500]"
+                  >
+                    {t.common.viewAll}
+                  </Link>
                 </div>
-                <Link
-                  href="/explore?view=products"
-                  className="shrink-0 text-xs font-extrabold text-[#FF6500]"
-                >
-                  {t.common.viewAll}
-                </Link>
-              </div>
 
-              <div className="-mx-4 flex gap-3 overflow-x-auto px-4 pb-2 no-scrollbar">
-                {popularProducts.map((product) => (
-                  <ProductCard
-                    key={product.id}
-                    product={product}
-                    onQuickAdd={handleQuickAdd}
-                    compact
-                  />
-                ))}
-              </div>
-            </section>
+                <div className="-mx-4 flex gap-3 overflow-x-auto px-4 pb-2 no-scrollbar">
+                  {popularProducts.map((product) => (
+                    <ProductCard
+                      key={product.id}
+                      product={product}
+                      onQuickAdd={handleQuickAdd}
+                      compact
+                    />
+                  ))}
+                </div>
+              </section>
+            )}
 
-            {/* Merchant-First Shelf: Shops in Town */}
+            {/* Merchant-First Shelf: Shops in Town (or authentic empty live state) */}
             <section>
               <div className="flex items-end justify-between gap-2 mb-3">
                 <div>
@@ -347,19 +373,44 @@ export function HomeClient({
                   </h2>
                   <p className="text-xs text-[#667085]">{t.home.shopsSubtitle}</p>
                 </div>
-                <Link
-                  href="/explore?view=shops"
-                  className="shrink-0 text-xs font-extrabold text-[#FF6500]"
-                >
-                  {t.common.viewAll}
-                </Link>
+                {townMerchants.length > 0 && (
+                  <Link
+                    href="/explore?view=shops"
+                    className="shrink-0 text-xs font-extrabold text-[#FF6500]"
+                  >
+                    {t.common.viewAll}
+                  </Link>
+                )}
               </div>
 
-              <div className="space-y-3">
-                {townMerchants.map((card) => (
-                  <ShopCard key={card.outlet.id} card={card} />
-                ))}
-              </div>
+              {townMerchants.length === 0 ? (
+                <div className="rounded-3xl bg-white p-6 text-center border border-[#003D2B]/10 shadow-xs">
+                  <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-[#E8F3EC] text-[#003D2B]">
+                    <Store className="h-6 w-6" />
+                  </div>
+                  <h3 className="mt-3 text-base font-extrabold text-[#003D2B]">
+                    {t.home.liveEmptyTownTitle}
+                  </h3>
+                  <p className="mt-1.5 text-xs text-[#667085] leading-relaxed">
+                    {t.home.liveEmptyTownBody}
+                  </p>
+                  <button
+                    type="button"
+                    disabled={refreshingLive}
+                    onClick={handleRefreshLive}
+                    className="mt-4 inline-flex items-center gap-2 rounded-2xl px-4 py-2.5 text-xs font-extrabold btn-tactile-orange disabled:opacity-60"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${refreshingLive ? "animate-spin" : ""}`} />
+                    {t.home.liveEmptyRefreshCta}
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {townMerchants.map((card) => (
+                    <ShopCard key={card.outlet.id} card={card} />
+                  ))}
+                </div>
+              )}
             </section>
           </>
         )}

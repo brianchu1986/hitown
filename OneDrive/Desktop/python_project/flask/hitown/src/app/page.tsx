@@ -5,7 +5,7 @@ import { getCatalogData } from "@/lib/catalog";
 export const dynamic = "force-dynamic";
 
 export default async function HomePage() {
-  const catalog = await getCatalogData({ townId: "batu-pahat" });
+  const catalog = await getCatalogData({ townId: "batu_pahat" });
 
   return (
     <HomeClient
@@ -14,6 +14,7 @@ export default async function HomePage() {
       collections={catalog.collections}
       merchantCards={catalog.merchantCards}
       products={catalog.products}
+      source={catalog.source}
     />
   );
 }

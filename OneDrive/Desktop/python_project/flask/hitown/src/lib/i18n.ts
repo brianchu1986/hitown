@@ -69,6 +69,9 @@ export interface Dictionary {
     comingSoonTownTitle: string;
     comingSoonTownBody: string;
     switchToBatuPahat: string;
+    liveEmptyTownTitle: string;
+    liveEmptyTownBody: string;
+    liveEmptyRefreshCta: string;
   };
   explore: {
     title: string;
@@ -243,6 +246,10 @@ const en: Dictionary = {
     comingSoonTownBody:
       "Local shops in this Johor town are onboarding onto Hi!Town soon. Explore Batu Pahat while we get ready.",
     switchToBatuPahat: "Explore Batu Pahat Now",
+    liveEmptyTownTitle: "Local shops are opting in soon!",
+    liveEmptyTownBody:
+      "Hi!Town is live and connected in Batu Pahat. No neighborhood shops have published their live menu yet—check back shortly!",
+    liveEmptyRefreshCta: "Refresh Live Shops",
   },
   explore: {
     title: "Explore Town",
@@ -419,18 +426,48 @@ const en: Dictionary = {
     },
   },
   errors: {
+    INVALID_REQUEST: "Please check your request details and try again.",
+    INVALID_AUTHENTICATION: "Service authentication failed. Please try again shortly.",
+    INVALID_SIGNATURE: "Request verification failed. Please try again shortly.",
+    REQUEST_EXPIRED: "Your request took too long to reach the shop. Please try sending again.",
+    MERCHANT_NOT_FOUND: "This merchant is currently unavailable on Hi!Town.",
+    OUTLET_NOT_FOUND: "This outlet is currently unavailable on Hi!Town.",
+    EVENT_CONFLICT: "A status update conflict occurred. Please refresh for the latest status.",
+    INTEGRATION_DISABLED: "Live requests are temporarily paused. Please check back shortly.",
     PRICE_CHANGED:
       "One or more item prices were just updated by the shop. Please review the latest prices and resend.",
     ITEM_UNAVAILABLE:
       "Sorry, an item in your list just sold out at this outlet. Remove it or pick another favorite.",
     MERCHANT_NOT_ACCEPTING:
       "This shop has paused incoming requests for the moment. Try again shortly or call them directly.",
+    CATALOG_CHANGED:
+      "This shop just refreshed its menu. Please review your items and try sending again.",
+    IDEMPOTENCY_CONFLICT:
+      "This request reference was already used with different details. Please refresh and start a new request.",
+    INVALID_PHONE:
+      "Please enter a valid Malaysian mobile number (e.g. +60123456789).",
+    INVALID_PRODUCT_OPTION:
+      "One of your selected item options is no longer available. Please re-open the item and adjust your choices.",
+    UNSUPPORTED_FULFILLMENT:
+      "This outlet does not support the selected pickup or delivery option right now.",
+    INVALID_PICKUP_TIME:
+      "The requested pickup time isn't valid for this outlet's hours. Please pick another time.",
+    INQUIRY_STALE:
+      "This draft request timed out past 5 minutes. Please review your items and submit a fresh request.",
+    PAYLOAD_TOO_LARGE:
+      "Your request is too large to send. Please shorten notes or reduce the number of items.",
+    UNSUPPORTED_MEDIA_TYPE:
+      "Unsupported request format. Please refresh the page and try again.",
     OUTLET_CLOSED:
       "This outlet is closed right now and not taking pre-orders. Check their opening hours above.",
     INVALID_OPTIONS:
       "Some selected options are no longer available. Please re-open the item and adjust your choices.",
     RATE_LIMIT_EXCEEDED:
       "You've sent a few requests in a short time. Please pause a minute before sending another.",
+    TEMPORARILY_UNAVAILABLE:
+      "The service is temporarily busy. Please try again in a few moments.",
+    REPLAY_DETECTED:
+      "Duplicate security token detected. Please refresh and submit again.",
     DELIVERY_TIMEOUT:
       "The shop's connection took a little longer than expected. We're checking receipt now.",
     UNAUTHORIZED_TOKEN:
@@ -493,6 +530,10 @@ const bm: Dictionary = {
     comingSoonTownBody:
       "Peniaga tempatan di bandar ini sedang mendaftar ke Hi!Town. Terokai Batu Pahat buat masa ini.",
     switchToBatuPahat: "Teroka Batu Pahat Sekarang",
+    liveEmptyTownTitle: "Peniaga tempatan sedang menyertai!",
+    liveEmptyTownBody:
+      "Hi!Town kini disambungkan secara langsung di Batu Pahat. Belum ada kedai yang menerbitkan menu langsung mereka lagi—sila semak sebentar lagi!",
+    liveEmptyRefreshCta: "Muat Semula Kedai Langsung",
   },
   explore: {
     title: "Teroka Bandar",
@@ -669,18 +710,48 @@ const bm: Dictionary = {
     },
   },
   errors: {
+    INVALID_REQUEST: "Please check your request details and try again.",
+    INVALID_AUTHENTICATION: "Service authentication failed. Please try again shortly.",
+    INVALID_SIGNATURE: "Request verification failed. Please try again shortly.",
+    REQUEST_EXPIRED: "Your request took too long to reach the shop. Please try sending again.",
+    MERCHANT_NOT_FOUND: "This merchant is currently unavailable on Hi!Town.",
+    OUTLET_NOT_FOUND: "This outlet is currently unavailable on Hi!Town.",
+    EVENT_CONFLICT: "A status update conflict occurred. Please refresh for the latest status.",
+    INTEGRATION_DISABLED: "Live requests are temporarily paused. Please check back shortly.",
     PRICE_CHANGED:
       "Harga bagi satu atau lebih item baru sahaja dikemas kini oleh peniaga. Sila semak harga terkini dan hantar semula.",
     ITEM_UNAVAILABLE:
       "Maaf, item dalam senarai anda baru sahaja habis di cawangan ini. Buang item tersebut atau pilih yang lain.",
     MERCHANT_NOT_ACCEPTING:
       "Kedai ini sedang menjeda permintaan masuk buat sementara waktu. Cuba sebentar lagi atau hubungi terus.",
+    CATALOG_CHANGED:
+      "Menu kedai ini baru sahaja dikemas kini. Sila semak item anda dan hantar semula.",
+    IDEMPOTENCY_CONFLICT:
+      "Rujukan permintaan ini telah digunakan dengan butiran berbeza. Sila muat semula dan cuba lagi.",
+    INVALID_PHONE:
+      "Sila masukkan nombor telefon Malaysia yang sah (cth. +60123456789).",
+    INVALID_PRODUCT_OPTION:
+      "Sebahagian pilihan item tidak lagi tersedia. Sila buka semula item dan laraskan pilihan anda.",
+    UNSUPPORTED_FULFILLMENT:
+      "Cawangan ini tidak menyokong pilihan ambil sendiri atau penghantaran tersebut.",
+    INVALID_PICKUP_TIME:
+      "Masa ambil pilihan tidak sah untuk waktu operasi kedai ini. Sila pilih masa lain.",
+    INQUIRY_STALE:
+      "Permintaan ini melebihi had 5 minit. Sila semak item anda dan hantar permintaan baharu.",
+    PAYLOAD_TOO_LARGE:
+      "Permintaan anda terlalu besar untuk dihantar. Sila ringkaskan nota atau kurangkan item.",
+    UNSUPPORTED_MEDIA_TYPE:
+      "Format permintaan tidak disokong. Sila muat semula halaman dan cuba lagi.",
     OUTLET_CLOSED:
       "Cawangan ini ditutup sekarang dan tidak menerima pra-pesanan. Semak waktu operasi di atas.",
     INVALID_OPTIONS:
       "Sebahagian pilihan tambahan tidak lagi tersedia. Sila buka semula item dan laraskan pilihan anda.",
     RATE_LIMIT_EXCEEDED:
       "Anda telah menghantar beberapa permintaan dalam masa singkat. Sila tunggu seminit sebelum cuba lagi.",
+    TEMPORARILY_UNAVAILABLE:
+      "Perkhidmatan sibuk buat sementara waktu. Sila cuba lagi sebentar lagi.",
+    REPLAY_DETECTED:
+      "Token keselamatan pendua dikesan. Sila muat semula dan hantar semula.",
     DELIVERY_TIMEOUT:
       "Sambungan ke kedai mengambil masa sedikit lama. Kami sedang menyemak status penerimaan.",
     UNAUTHORIZED_TOKEN:
@@ -742,6 +813,9 @@ const zh: Dictionary = {
     comingSoonTownTitle: "小镇好店正在筹备中！",
     comingSoonTownBody: "我们正在邀请当地优质商家加入 Hi!Town，欢迎先逛逛峇株巴辖精选好店。",
     switchToBatuPahat: "立即逛逛峇株巴辖",
+    liveEmptyTownTitle: "峇株巴辖本地商家正在陆续上线！",
+    liveEmptyTownBody: "Hi!Town 已连接实时系统，目前尚未有商家发布实时菜单，敬请稍后再来逛逛。",
+    liveEmptyRefreshCta: "刷新实时好店",
   },
   explore: {
     title: "发现小镇",
@@ -911,12 +985,31 @@ const zh: Dictionary = {
     },
   },
   errors: {
+    INVALID_REQUEST: "Please check your request details and try again.",
+    INVALID_AUTHENTICATION: "Service authentication failed. Please try again shortly.",
+    INVALID_SIGNATURE: "Request verification failed. Please try again shortly.",
+    REQUEST_EXPIRED: "Your request took too long to reach the shop. Please try sending again.",
+    MERCHANT_NOT_FOUND: "This merchant is currently unavailable on Hi!Town.",
+    OUTLET_NOT_FOUND: "This outlet is currently unavailable on Hi!Town.",
+    EVENT_CONFLICT: "A status update conflict occurred. Please refresh for the latest status.",
+    INTEGRATION_DISABLED: "Live requests are temporarily paused. Please check back shortly.",
     PRICE_CHANGED: "店家刚刚更新了部分商品价格，请核对最新价格后重新发送。",
     ITEM_UNAVAILABLE: "抱歉，清单中有商品刚刚售罄，请移除该商品或换选其他好物。",
     MERCHANT_NOT_ACCEPTING: "该门店目前暂时停止接收新咨询，请稍后再试或直接致电门店。",
+    CATALOG_CHANGED: "该门店刚刚更新了菜单，请核对商品后重新发送。",
+    IDEMPOTENCY_CONFLICT: "此咨询编号已被用于不同的内容，请刷新页面后重新提交。",
+    INVALID_PHONE: "请输入有效的马来西亚手机号码（例如 +60123456789）。",
+    INVALID_PRODUCT_OPTION: "部分所选规格目前不可用，请重新打开商品调整选项。",
+    UNSUPPORTED_FULFILLMENT: "该门店目前不支持所选的自取或配送方式。",
+    INVALID_PICKUP_TIME: "所选预计自取时间不符合门店营业时段，请更换时间。",
+    INQUIRY_STALE: "此咨询单已超过 5 分钟有效期，请核对清单后重新提交。",
+    PAYLOAD_TOO_LARGE: "咨询内容超出大小限制，请精简备注或减少商品数量。",
+    UNSUPPORTED_MEDIA_TYPE: "请求格式不受支持，请刷新页面后重试。",
     OUTLET_CLOSED: "该门店目前未营业且未开启预留，请查看营业时间。",
     INVALID_OPTIONS: "部分所选规格目前不可用，请重新打开商品调整选项。",
     RATE_LIMIT_EXCEEDED: "您短时间内发送的咨询较多，请稍候一分钟后再试。",
+    TEMPORARILY_UNAVAILABLE: "服务暂时繁忙，请稍候片刻再试。",
+    REPLAY_DETECTED: "检测到重复的安全请求凭证，请刷新后重试。",
     DELIVERY_TIMEOUT: "与门店系统连接耗时较长，我们正在自动核实是否已送达。",
     UNAUTHORIZED_TOKEN: "私密访问凭证无效或已失效，请从原设备打开链接。",
     INQUIRY_NOT_FOUND: "找不到此咨询单，请检查您的私密追踪链接。",

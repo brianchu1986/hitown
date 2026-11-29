@@ -1,10 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getCatalogData } from "@/lib/catalog";
+import { computeCatalogEtag, getCatalogData } from "@/lib/catalog";
+import { normalizeTownId } from "@/lib/pricing";
 import type { FulfillmentMode } from "@/types/hitown";
 
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
-  const townId = searchParams.get("town_id") || "batu-pahat";
+  const townId = normalizeTownId(
+    searchParams.get("town") || searchParams.get("town_id") || "batu_pahat"
+  );
   const categoryId = searchParams.get("category") || undefined;
   const fulfillmentRaw = searchParams.get("fulfillment");
   const fulfillmentMode: FulfillmentMode | undefined =
@@ -13,6 +16,9 @@ export async function GET(request: NextRequest) {
       : undefined;
   const query = searchParams.get("q") || undefined;
   const onlyDeals = searchParams.get("deals") === "true";
+  const forceRefresh = searchParams.get("refresh") === "1";
+  const limitRaw = searchParams.get("limit");
+  const limit = limitRaw ? Number.parseInt(limitRaw, 10) : undefined;
 
   const data = await getCatalogData({
     townId,
@@ -20,7 +26,32 @@ export async function GET(request: NextRequest) {
     fulfillmentMode,
     query,
     onlyDeals,
+    limit: Number.isFinite(limit) ? limit : undefined,
+    forceRefresh,
   });
 
-  return NextResponse.json(data);
+  const etag = computeCatalogEtag({
+    townId,
+    source: data.source,
+    merchantCards: data.merchantCards,
+    products: data.products,
+  });
+
+  const ifNoneMatch = request.headers.get("If-None-Match");
+  if (!forceRefresh && ifNoneMatch && ifNoneMatch.trim() === etag) {
+    return new NextResponse(null, {
+      status: 304,
+      headers: {
+        ETag: etag,
+        "Cache-Control": "private, max-age=0, must-revalidate",
+      },
+    });
+  }
+
+  return NextResponse.json(data, {
+    headers: {
+      ETag: etag,
+      "Cache-Control": "private, max-age=0, must-revalidate",
+    },
+  });
 }

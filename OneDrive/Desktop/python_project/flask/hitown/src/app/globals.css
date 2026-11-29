@@ -12,6 +12,8 @@
 }
 
 :root {
+  --font-plus-jakarta: "Plus Jakarta Sans";
+  --font-noto-sc: "Noto Sans SC";
   --bg-cream: #FFF7E8;
   --surface-white: #FFFFFF;
   --surface-soft-green: #E8F3EC;

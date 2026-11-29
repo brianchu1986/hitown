@@ -1,0 +1,491 @@
+import assert from "node:assert/strict";
+import { describe, it, beforeEach } from "node:test";
+import {
+  CATALOG_RETENTION_MS,
+  CatalogSnapshotCache,
+  DISCOVERY_EXPIRY_MS,
+  DISCOVERY_REFRESH_MS,
+  DiscoveryCacheManager,
+  mapNiagaCatalogItems,
+  mapNiagaMerchantOutlet,
+} from "@/lib/catalog";
+import {
+  INQUIRY_RETRY_WINDOW_MS,
+  buildGatewayHeaders,
+  submitInquiryWithTimeoutRecovery,
+  type InquiryTransport,
+  type NiagaMerchantOutlet,
+} from "@/lib/niaga-client";
+import { computeExtraChoiceSurchargeSen, normalizeTownId } from "@/lib/pricing";
+import {
+  applyInquiryStatusUpdate,
+  generateGuestAccessToken,
+  isValidStatusTransition,
+  resetMemoryStoreForTests,
+  saveNewInquiry,
+  toPublicInquiryStatus,
+} from "@/lib/inquiry-store";
+import { SEED_MERCHANTS, SEED_OUTLETS, SEED_PRODUCTS } from "@/data/batu-pahat-seed";
+import type { InquiryRecord } from "@/types/hitown";
+
+describe("Gateway Bearer Auth & OpenAPI v1.1 Mappers", () => {
+  it("sends Authorization: Bearer HITOWN_GATEWAY_AUTH_TOKEN with zero Next.js-side HMAC headers", () => {
+    const prev = process.env.HITOWN_GATEWAY_AUTH_TOKEN;
+    process.env.HITOWN_GATEWAY_AUTH_TOKEN = "synthetic-test-gateway-token";
+    try {
+      const headers = buildGatewayHeaders({
+        contentType: "application/json",
+        idempotencyKey: "11111111-2222-4333-8444-555555555555",
+        ifNoneMatch: '"etag_v1"',
+      });
+      assert.equal(headers["Authorization"], "Bearer synthetic-test-gateway-token");
+      assert.equal(headers["Idempotency-Key"], "11111111-2222-4333-8444-555555555555");
+      assert.equal(headers["If-None-Match"], '"etag_v1"');
+      assert.equal("X-HiTown-Signature" in headers, false);
+      assert.equal("X-HiTown-Nonce" in headers, false);
+      assert.equal("X-HiTown-Timestamp" in headers, false);
+    } finally {
+      if (prev === undefined) delete process.env.HITOWN_GATEWAY_AUTH_TOKEN;
+      else process.env.HITOWN_GATEWAY_AUTH_TOKEN = prev;
+    }
+  });
+
+  it("maps OpenAPI 3.1.0 MerchantOutlet, CatalogPage, and included_choices/extra_choice_price_sen pricing", () => {
+    assert.equal(normalizeTownId("batu-pahat"), "batu_pahat");
+    assert.equal(normalizeTownId("batu_pahat"), "batu_pahat");
+
+    const rawMerchant: NiagaMerchantOutlet = {
+      merchant_id: "m_001",
+      outlet_id: "out_001",
+      merchant_name: "Example Cafe",
+      outlet_name: "Batu Pahat",
+      town_id: "batu_pahat",
+      category: "cafe",
+      description: "Local breakfast and coffee",
+      logo_url: null,
+      cover_image_url: null,
+      address: { display_address: "Batu Pahat, Johor", latitude: null, longitude: null },
+      is_open: true,
+      accepting_inquiries: true,
+      next_open_at: null,
+      operating_hours: [{ day: "saturday", opens_at: "09:00:00", closes_at: "18:00:00" }],
+      fulfillment_modes: ["self_pickup", "merchant_delivery"],
+      delivery: { fee_type: "merchant_quote", fee_note: "Delivery arranged by merchant" },
+      contact_channels: { whatsapp: "601100000001", phone: "+601100000001" },
+      catalog_version: "cat_001_v12",
+      updated_at: "2026-11-28T05:10:00Z",
+    };
+
+    const mapped = mapNiagaMerchantOutlet(rawMerchant);
+    assert.equal(mapped.merchant.id, "m_001");
+    assert.equal(mapped.outlet.id, "out_001");
+    assert.equal(mapped.outlet.town_id, "batu_pahat");
+    assert.equal(mapped.outlet.catalog_version, "cat_001_v12");
+    assert.equal(mapped.outlet.contact_channels.whatsapp_e164, "+601100000001");
+    assert.equal(mapped.outlet.contact_channels.phone_e164, "+601100000001");
+
+    const products = mapNiagaCatalogItems({
+      merchantId: "m_001",
+      outletId: "out_001",
+      townId: "batu_pahat",
+      merchantCategoryId: "coffee-tea",
+      categories: [{ category_id: "cat_drinks", name: "Beverages", sort_order: 1 }],
+      items: [
+        {
+          item_id: "itm_881",
+          name: "Kopi Peng Kaw",
+          description: "Local iced coffee",
+          category_id: "cat_drinks",
+          price_sen: 450,
+          is_available: true,
+          image_url: null,
+          option_groups: [
+            {
+              group_id: "grp_toppings",
+              name: "Toppings",
+              min_selections: 0,
+              max_selections: 3,
+              included_choices: 1,
+              extra_choice_price_sen: 150,
+              options: [
+                { option_id: "opt_a", name: "A", price_delta_sen: 0, is_available: true },
+                { option_id: "opt_b", name: "B", price_delta_sen: 50, is_available: true },
+                { option_id: "opt_c", name: "C", price_delta_sen: 0, is_available: true },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+
+    assert.equal(products.length, 1);
+    assert.equal(products[0].id, "itm_881");
+    assert.equal(products[0].catalog_section, "Beverages");
+    // 3 choices selected with 1 included -> 2 extra choices * 150 sen = 300 sen
+    const surcharge = computeExtraChoiceSurchargeSen(products[0].option_groups, [
+      { group_id: "grp_toppings", group_name: "Toppings", option_id: "opt_a", option_name: "A", price_delta_sen: 0 },
+      { group_id: "grp_toppings", group_name: "Toppings", option_id: "opt_b", option_name: "B", price_delta_sen: 50 },
+      { group_id: "grp_toppings", group_name: "Toppings", option_id: "opt_c", option_name: "C", price_delta_sen: 0 },
+    ]);
+    assert.equal(surcharge, 300);
+  });
+});
+
+describe("DiscoveryCacheManager (v1.1 semantics)", () => {
+  it("clamps limit (default 50, max 100), follows next_cursor across empty pages, handles empty merchant lists, refreshes at 5m, expires at 10m, and evicts absent outlets", async () => {
+    const cache = new DiscoveryCacheManager();
+    assert.equal(cache.clampLimit(undefined), 50);
+    assert.equal(cache.clampLimit(250), 100);
+    assert.equal(cache.clampLimit(12), 12);
+
+    const t0 = 1_735_689_600_000;
+    const m0 = SEED_MERCHANTS[0];
+    const o0 = SEED_OUTLETS[0];
+    const m1 = SEED_MERCHANTS[1];
+    const o1 = SEED_OUTLETS[1];
+
+    // Valid empty sweep (no merchants opted in yet)
+    const emptySweep = await cache.syncTown(
+      "batu_pahat",
+      async () => ({ items: [], next_cursor: null }),
+      { nowMs: t0 - 10_000 }
+    );
+    assert.equal(emptySweep.observedCount, 0);
+    assert.equal(cache.getOutlets("batu_pahat", t0 - 10_000).fresh.length, 0);
+
+    // Sweep 1: Page 1 has o0, Page 2 is EMPTY with next_cursor != null, Page 3 has o1
+    const pages1 = [
+      { items: [{ merchant: m0, outlet: o0 }], next_cursor: "cur_empty" },
+      { items: [], next_cursor: "cur_last" },
+      { items: [{ merchant: m1, outlet: o1 }], next_cursor: null },
+    ];
+    let idx = 0;
+    const sweep1 = await cache.syncTown(
+      "batu_pahat",
+      async () => pages1[idx++],
+      { nowMs: t0 }
+    );
+    assert.equal(sweep1.pagesFetched, 3);
+    assert.equal(sweep1.observedCount, 2);
+    assert.deepEqual(sweep1.evictedOutletIds, []);
+
+    assert.equal(cache.needsRefresh("batu_pahat", t0 + DISCOVERY_REFRESH_MS - 1), false);
+    assert.equal(cache.needsRefresh("batu_pahat", t0 + DISCOVERY_REFRESH_MS), true);
+
+    assert.equal(cache.getOutlets("batu_pahat", t0 + DISCOVERY_EXPIRY_MS).fresh.length, 2);
+    const expiredCheck = cache.getOutlets("batu_pahat", t0 + DISCOVERY_EXPIRY_MS + 1);
+    assert.equal(expiredCheck.fresh.length, 0);
+    assert.equal(expiredCheck.expiredOutletIds.length, 2);
+
+    // Sweep 2: o1 is absent -> evicted after completed sweep
+    const sweep2 = await cache.syncTown(
+      "batu_pahat",
+      async () => ({ items: [{ merchant: m0, outlet: o0 }], next_cursor: null }),
+      { nowMs: t0 + DISCOVERY_REFRESH_MS }
+    );
+    assert.deepEqual(sweep2.evictedOutletIds, [o1.id]);
+    assert.equal(cache.getOutlets("batu_pahat", t0 + DISCOVERY_REFRESH_MS).fresh.length, 1);
+  });
+});
+
+describe("CatalogSnapshotCache (v1.1 semantics)", () => {
+  it("handles ETag/304 refresh, restarts on CATALOG_CHANGED, expires at 10m, and purges on 404", async () => {
+    const cache = new CatalogSnapshotCache();
+    assert.equal(cache.clampLimit(undefined), 25);
+    assert.equal(cache.clampLimit(99), 50);
+
+    const t0 = 1_735_689_600_000;
+    const p1 = SEED_PRODUCTS[0];
+    const p2 = SEED_PRODUCTS[1];
+
+    let calls = 0;
+    const sync1 = await cache.syncCatalog(
+      p1.merchant_id,
+      p1.outlet_id,
+      async ({ cursor }) => {
+        calls += 1;
+        if (calls === 1) {
+          return { status: 200, catalog_version: "cat_v1", etag: '"etag_v1"', items: [p1], next_cursor: "p2" };
+        }
+        if (calls === 2) {
+          assert.equal(cursor, "p2");
+          return { status: 409, error_code: "CATALOG_CHANGED" };
+        }
+        if (calls === 3) {
+          assert.equal(cursor, null);
+          return { status: 200, catalog_version: "cat_v2", etag: '"etag_v2"', items: [p1], next_cursor: "p2_v2" };
+        }
+        return { status: 200, catalog_version: "cat_v2", items: [p2], next_cursor: null };
+      },
+      { nowMs: t0 }
+    );
+    assert.equal(sync1.status, "updated");
+    if (sync1.status === "updated") {
+      assert.equal(sync1.restarts, 1);
+      assert.equal(sync1.snapshot.catalogVersion, "cat_v2");
+      assert.equal(sync1.snapshot.etag, '"etag_v2"');
+      assert.equal(sync1.snapshot.products.length, 2);
+    }
+
+    let seenIfNoneMatch: string | undefined;
+    const t5m = t0 + 5 * 60 * 1000;
+    const sync304 = await cache.syncCatalog(
+      p1.merchant_id,
+      p1.outlet_id,
+      async ({ ifNoneMatch }) => {
+        seenIfNoneMatch = ifNoneMatch;
+        return { status: 304 };
+      },
+      { nowMs: t5m }
+    );
+    assert.equal(seenIfNoneMatch, '"etag_v2"');
+    assert.equal(sync304.status, "not_modified");
+    assert.ok(cache.getValidSnapshot(p1.merchant_id, p1.outlet_id, t5m + CATALOG_RETENTION_MS));
+    assert.equal(
+      cache.getValidSnapshot(p1.merchant_id, p1.outlet_id, t5m + CATALOG_RETENTION_MS + 1),
+      null
+    );
+
+    await cache.syncCatalog(
+      p1.merchant_id,
+      p1.outlet_id,
+      async () => ({ status: 200, catalog_version: "cat_v3", etag: '"etag_v3"', items: [p1], next_cursor: null }),
+      { nowMs: t0 }
+    );
+    const sync404 = await cache.syncCatalog(
+      p1.merchant_id,
+      p1.outlet_id,
+      async () => ({ status: 404 }),
+      { nowMs: t0 + 1000 }
+    );
+    assert.equal(sync404.status, "purged_not_found");
+    assert.equal(cache.getValidSnapshot(p1.merchant_id, p1.outlet_id, t0 + 1000), null);
+  });
+});
+
+describe("Inquiry Timeout Recovery & 5-Minute Cutoff", () => {
+  const rawBody = new TextEncoder().encode(JSON.stringify({ hitown_inquiry_id: "ht_rec_01", expected_subtotal_sen: 450 }));
+
+  it("checks GET status first after timeout and reconciles without re-POSTing when found", async () => {
+    let postCount = 0;
+    let statusCount = 0;
+    const transport: InquiryTransport = {
+      async postInquiry() {
+        postCount += 1;
+        return { kind: "timeout" };
+      },
+      async getInquiryStatus({ hitownInquiryId }) {
+        statusCount += 1;
+        return {
+          kind: "found",
+          status: {
+            niaga_inquiry_id: "ngt_existing_1",
+            hitown_inquiry_id: hitownInquiryId,
+            merchant_id: "m_001",
+            outlet_id: "out_001",
+            status: "submitted",
+            status_version: 1,
+            customer_visible_note: null,
+            updated_at: "2026-11-28T07:00:00Z",
+          },
+        };
+      },
+    };
+
+    const res = await submitInquiryWithTimeoutRecovery({
+      hitownInquiryId: "ht_rec_01",
+      idempotencyKey: "11111111-2222-4333-8444-555555555555",
+      issuedAtMs: 1_735_689_600_000,
+      expectedSubtotalSen: 450,
+      rawBodyBytes: rawBody,
+      transport,
+      nowMs: () => 1_735_689_610_000,
+    });
+
+    assert.equal(res.ok, true);
+    if (res.ok) assert.equal(res.recovered_via_status, true);
+    assert.equal(postCount, 1);
+    assert.equal(statusCount, 1);
+  });
+
+  it("retries exact original bytes with same Idempotency-Key when status is 404 within 5 minutes", async () => {
+    let now = 1_735_689_600_000;
+    const seenPosts: Array<{ bytes: Uint8Array; idempotencyKey: string }> = [];
+    const transport: InquiryTransport = {
+      async postInquiry({ rawBodyBytes, idempotencyKey }) {
+        seenPosts.push({ bytes: rawBodyBytes, idempotencyKey });
+        if (seenPosts.length === 1) {
+          now += 15_000;
+          return { kind: "timeout" };
+        }
+        return {
+          kind: "ok",
+          status: 201,
+          receipt: {
+            hitown_inquiry_id: "ht_rec_02",
+            niaga_inquiry_id: "ngt_retry_ok",
+            merchant_id: "m_001",
+            outlet_id: "out_001",
+            status: "submitted",
+            status_version: 1,
+            currency: "MYR",
+            estimated_subtotal_sen: 450,
+            pricing_status: "estimated",
+            payment_handled_by: "merchant",
+            delivery_fee_sen: null,
+            merchant_contact: { whatsapp: null, phone: null },
+            created_at: "2026-11-28T07:00:15Z",
+            updated_at: "2026-11-28T07:00:15Z",
+          },
+        };
+      },
+      async getInquiryStatus() {
+        return { kind: "not_found" };
+      },
+    };
+
+    const idem = "aaaaaaaa-bbbb-4ccc-9ddd-eeeeeeeeeeee";
+    const res = await submitInquiryWithTimeoutRecovery({
+      hitownInquiryId: "ht_rec_02",
+      idempotencyKey: idem,
+      issuedAtMs: 1_735_689_600_000,
+      expectedSubtotalSen: 450,
+      rawBodyBytes: rawBody,
+      transport,
+      nowMs: () => now,
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(seenPosts.length, 2);
+    assert.deepEqual(seenPosts[0].bytes, seenPosts[1].bytes);
+    assert.equal(seenPosts[0].idempotencyKey, idem);
+    assert.equal(seenPosts[1].idempotencyKey, idem);
+  });
+
+  it("stops retrying and returns INQUIRY_STALE when now - issued_at > 5 minutes", async () => {
+    const issuedAt = 1_735_689_600_000;
+    let now = issuedAt;
+    let postCount = 0;
+    const transport: InquiryTransport = {
+      async postInquiry() {
+        postCount += 1;
+        now = issuedAt + INQUIRY_RETRY_WINDOW_MS + 1000;
+        return { kind: "timeout" };
+      },
+      async getInquiryStatus() {
+        return { kind: "not_found" };
+      },
+    };
+
+    const res = await submitInquiryWithTimeoutRecovery({
+      hitownInquiryId: "ht_rec_stale",
+      idempotencyKey: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      issuedAtMs: issuedAt,
+      expectedSubtotalSen: 450,
+      rawBodyBytes: rawBody,
+      transport,
+      nowMs: () => now,
+    });
+
+    assert.equal(res.ok, false);
+    if (!res.ok) assert.equal(res.error_code, "INQUIRY_STALE");
+    assert.equal(postCount, 1);
+  });
+});
+
+describe("Status Reconciliation, Transitions, Staging & Privacy", () => {
+  beforeEach(() => {
+    resetMemoryStoreForTests();
+  });
+
+  it("enforces valid v1.1 transitions, monotonic status_version, event_id dedup, 202 staging, and PII stripping", async () => {
+    assert.equal(isValidStatusTransition("submitted", "contacted"), true);
+    assert.equal(isValidStatusTransition("submitted", "confirmed"), true);
+    assert.equal(isValidStatusTransition("submitted", "completed"), false);
+    assert.equal(isValidStatusTransition("confirmed", "completed"), true);
+    assert.equal(isValidStatusTransition("completed", "cancelled"), false);
+
+    const early = await applyInquiryStatusUpdate({
+      hitownInquiryId: "ht_early_01",
+      merchantStatus: "contacted",
+      statusVersion: 2,
+      customerVisibleNote: "Saw your request!",
+      source: "niaga_webhook",
+      eventId: "evt_early_1",
+    });
+    assert.equal(early.outcome, "staged_unknown");
+
+    const token = generateGuestAccessToken();
+    const record: InquiryRecord = {
+      hitown_inquiry_id: "ht_early_01",
+      niaga_inquiry_id: "ngt_early_1",
+      idempotency_key: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      catalog_version: "cat_001_v12",
+      issued_at: "2026-11-28T07:00:00Z",
+      language: "en",
+      merchant_id: "m_001",
+      merchant_name: "Example Cafe",
+      outlet_id: "out_001",
+      outlet_name: "Batu Pahat",
+      town_id: "batu_pahat",
+      contact_channels: { whatsapp_e164: "+601100000001", phone_e164: "+601100000001" },
+      customer_name: "Example Customer",
+      customer_phone_e164: "+601100000000",
+      fulfillment_mode: "self_pickup",
+      customer_note: "Private consumer note",
+      estimated_subtotal_sen: 450,
+      currency: "MYR",
+      pricing_status: "estimated",
+      payment_handled_by: "merchant",
+      delivery_fee_sen: null,
+      privacy_notice_version: "2026-11-v1",
+      privacy_consented_at: "2026-11-28T07:00:00Z",
+      marketing_opt_in: false,
+      delivery_state: "delivered",
+      merchant_status: "submitted",
+      status_version: 1,
+      items: [],
+      status_history: [],
+      created_at: "2026-11-28T07:00:00Z",
+      updated_at: "2026-11-28T07:00:00Z",
+    };
+
+    const reconciled = await saveNewInquiry(record, token);
+    assert.equal(reconciled.merchant_status, "contacted");
+    assert.equal(reconciled.status_version, 2);
+
+    const stale = await applyInquiryStatusUpdate({
+      hitownInquiryId: "ht_early_01",
+      merchantStatus: "confirmed",
+      statusVersion: 2,
+      source: "niaga_sync",
+      eventId: "evt_stale_v2",
+    });
+    assert.equal(stale.outcome, "stale_version");
+
+    const applied = await applyInquiryStatusUpdate({
+      hitownInquiryId: "ht_early_01",
+      merchantStatus: "confirmed",
+      statusVersion: 3,
+      customerVisibleNote: "Ready at 10am",
+      source: "niaga_sync",
+      eventId: "evt_v3",
+    });
+    assert.equal(applied.outcome, "applied");
+
+    const dup = await applyInquiryStatusUpdate({
+      hitownInquiryId: "ht_early_01",
+      merchantStatus: "completed",
+      statusVersion: 4,
+      source: "niaga_webhook",
+      eventId: "evt_v3",
+    });
+    assert.equal(dup.outcome, "duplicate_event");
+
+    const publicView = toPublicInquiryStatus(reconciled) as unknown as Record<string, unknown>;
+    assert.equal("customer_name" in publicView, false);
+    assert.equal("customer_phone_e164" in publicView, false);
+    assert.equal("customer_note" in publicView, false);
+    assert.equal("delivery_area_note" in publicView, false);
+  });
+});

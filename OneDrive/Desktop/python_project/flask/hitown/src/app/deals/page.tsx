@@ -5,7 +5,7 @@ import { getCatalogData } from "@/lib/catalog";
 export const dynamic = "force-dynamic";
 
 export default async function DealsPage() {
-  const catalog = await getCatalogData({ townId: "batu-pahat" });
+  const catalog = await getCatalogData({ townId: "batu_pahat" });
   const dealProducts = catalog.products.filter((p) => p.is_deal);
 
   return (

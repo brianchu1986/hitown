@@ -20,7 +20,7 @@ import {
 } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
 import { formatMYR } from "@/lib/i18n";
-import type { InquiryRecord, MerchantInquiryStatus, NiagaErrorCode } from "@/types/hitown";
+import type { MerchantInquiryStatus, NiagaErrorCode, PublicInquiryStatus } from "@/types/hitown";
 
 const POSITIVE_STEPS: MerchantInquiryStatus[] = [
   "submitted",
@@ -29,12 +29,18 @@ const POSITIVE_STEPS: MerchantInquiryStatus[] = [
   "completed",
 ];
 
-function buildWhatsAppUrl(phoneE164: string, inquiry: InquiryRecord): string {
+/**
+ * Strictly user-initiated WhatsApp link using normalized phone digits only —
+ * NO prefilled private text or inquiry details.
+ */
+function buildWhatsAppUrl(phoneE164: string): string {
   const digits = phoneE164.replace(/[^\d]/g, "");
-  const message = `Hi ${inquiry.merchant_name}! Following up on my Hi!Town request ${inquiry.hitown_inquiry_id} (${formatMYR(
-    inquiry.estimated_subtotal_sen
-  )}).`;
-  return `https://wa.me/${digits}?text=${encodeURIComponent(message)}`;
+  return `https://wa.me/${digits}`;
+}
+
+function buildTelHref(phoneE164: string): string {
+  const normalized = phoneE164.replace(/[^\d+]/g, "");
+  return `tel:${normalized}`;
 }
 
 export default function InquiryDetailPage() {
@@ -50,22 +56,25 @@ export default function InquiryDetailPage() {
     [queryToken, getTokenForInquiry, inquiryId]
   );
 
-  const [inquiry, setInquiry] = useState<InquiryRecord | null>(null);
+  const [inquiry, setInquiry] = useState<PublicInquiryStatus | null>(null);
+  const [apiMode, setApiMode] = useState<"live" | "mock">("live");
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [errorCode, setErrorCode] = useState<NiagaErrorCode | null>(null);
   const [copied, setCopied] = useState(false);
 
   const fetchInquiry = useCallback(
-    async (opts?: { demoAdvance?: boolean }) => {
+    async (opts?: { demoAdvance?: boolean; silent?: boolean }) => {
       if (!accessToken) {
         setLoading(false);
         setErrorCode("UNAUTHORIZED_TOKEN");
         return;
       }
 
-      if (inquiry) setRefreshing(true);
-      else setLoading(true);
+      if (!opts?.silent) {
+        if (inquiry) setRefreshing(true);
+        else setLoading(true);
+      }
 
       try {
         const qs = opts?.demoAdvance ? "?demo_advance=1" : "";
@@ -78,12 +87,19 @@ export default function InquiryDetailPage() {
         const data = await res.json();
 
         if (!res.ok) {
-          setErrorCode((data.error_code as NiagaErrorCode) || "INTERNAL_ERROR");
+          setErrorCode(
+            (data.error?.code as NiagaErrorCode) ||
+              (data.error_code as NiagaErrorCode) ||
+              "INTERNAL_ERROR"
+          );
           return;
         }
 
-        const loaded: InquiryRecord = data.inquiry;
+        const loaded: PublicInquiryStatus = data.inquiry;
         setInquiry(loaded);
+        if (data.mode === "mock" || data.mode === "live") {
+          setApiMode(data.mode);
+        }
         setErrorCode(null);
 
         // Ensure private token & latest status are synced into local guest history
@@ -125,6 +141,21 @@ export default function InquiryDetailPage() {
     fetchInquiry();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [inquiryId, accessToken]);
+
+  // Automatic status polling every 15s while inquiry is non-terminal (webhooks disabled)
+  useEffect(() => {
+    if (!accessToken || !inquiry) return;
+    const isTerminal =
+      inquiry.merchant_status === "completed" ||
+      inquiry.merchant_status === "cancelled" ||
+      inquiry.merchant_status === "expired";
+    if (isTerminal) return;
+
+    const interval = setInterval(() => {
+      fetchInquiry({ silent: true });
+    }, 15_000);
+    return () => clearInterval(interval);
+  }, [accessToken, inquiry, fetchInquiry]);
 
   const handleCopySecureLink = async () => {
     if (!accessToken) return;
@@ -317,9 +348,11 @@ export default function InquiryDetailPage() {
                 </div>
               )}
 
-              {/* Mock-mode demo helper to test live webhook progression */}
-              {inquiry.merchant_status !== "completed" &&
-                inquiry.merchant_status !== "cancelled" && (
+              {/* Mock-mode-only demo helper (never rendered in live mode) */}
+              {apiMode === "mock" &&
+                inquiry.merchant_status !== "completed" &&
+                inquiry.merchant_status !== "cancelled" &&
+                inquiry.merchant_status !== "expired" && (
                   <button
                     type="button"
                     onClick={() => fetchInquiry({ demoAdvance: true })}
@@ -346,9 +379,10 @@ export default function InquiryDetailPage() {
               <div className="grid grid-cols-2 gap-2.5">
                 {inquiry.contact_channels.whatsapp_e164 && (
                   <a
-                    href={buildWhatsAppUrl(inquiry.contact_channels.whatsapp_e164, inquiry)}
+                    href={buildWhatsAppUrl(inquiry.contact_channels.whatsapp_e164)}
                     target="_blank"
                     rel="noopener noreferrer"
+                    referrerPolicy="no-referrer"
                     className="flex items-center justify-center gap-2 rounded-2xl bg-[#25D366] px-4 py-3 text-xs font-extrabold text-white shadow-xs active:scale-95 transition-transform"
                   >
                     <MessageCircle className="h-4 w-4" />
@@ -358,7 +392,9 @@ export default function InquiryDetailPage() {
 
                 {inquiry.contact_channels.phone_e164 && (
                   <a
-                    href={`tel:${inquiry.contact_channels.phone_e164}`}
+                    href={buildTelHref(inquiry.contact_channels.phone_e164)}
+                    rel="noopener noreferrer"
+                    referrerPolicy="no-referrer"
                     className="flex items-center justify-center gap-2 rounded-2xl px-4 py-3 text-xs font-extrabold btn-tactile-forest"
                   >
                     <Phone className="h-4 w-4" />

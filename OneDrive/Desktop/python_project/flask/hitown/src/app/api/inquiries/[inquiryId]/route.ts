@@ -1,6 +1,11 @@
+import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
-import { applyInquiryStatusUpdate, getAuthorizedInquiry } from "@/lib/inquiry-store";
-import { niagaGetInquiryStatus } from "@/lib/niaga-client";
+import {
+  applyInquiryStatusUpdate,
+  getAuthorizedInquiry,
+  toPublicInquiryStatus,
+} from "@/lib/inquiry-store";
+import { isLiveMode, niagaGetInquiryStatus } from "@/lib/niaga-client";
 import type { MerchantInquiryStatus } from "@/types/hitown";
 
 const DEMO_FLOW: Array<{ status: MerchantInquiryStatus; note: string }> = [
@@ -18,6 +23,23 @@ const DEMO_FLOW: Array<{ status: MerchantInquiryStatus; note: string }> = [
   },
 ];
 
+function errorEnvelope(status: number, code: string, message: string) {
+  const requestId = `req_${crypto.randomBytes(8).toString("hex")}`;
+  return NextResponse.json(
+    {
+      error: { code, message, retryable: false },
+      error_code: code,
+      request_id: requestId,
+    },
+    { status, headers: { "X-Request-Id": requestId, "Cache-Control": "no-store" } }
+  );
+}
+
+/**
+ * GET /api/inquiries/:inquiryId
+ * Polls live Niaga AI status via hitown-edge-gateway (`GET /v1/hitown/inquiries/{hitown_inquiry_id}/status`)
+ * and returns sanitized PublicInquiryStatus (NEVER includes consumer name, phone, or private notes).
+ */
 export async function GET(
   request: NextRequest,
   context: { params: Promise<{ inquiryId: string }> }
@@ -28,31 +50,21 @@ export async function GET(
     request.headers.get("x-guest-access-token") || searchParams.get("token") || "";
 
   if (!token || token.length < 32) {
-    return NextResponse.json(
-      { error_code: "UNAUTHORIZED_TOKEN", message: "Missing or invalid guest access token." },
-      { status: 401 }
-    );
+    return errorEnvelope(401, "UNAUTHORIZED_TOKEN", "Missing or invalid guest access token.");
   }
 
   const auth = await getAuthorizedInquiry(inquiryId, token);
   if (auth.status === "not_found") {
-    return NextResponse.json(
-      { error_code: "INQUIRY_NOT_FOUND", message: "Inquiry not found." },
-      { status: 404 }
-    );
+    return errorEnvelope(404, "INQUIRY_NOT_FOUND", "Inquiry not found.");
   }
   if (auth.status === "unauthorized") {
-    return NextResponse.json(
-      { error_code: "UNAUTHORIZED_TOKEN", message: "Invalid guest access token." },
-      { status: 403 }
-    );
+    return errorEnvelope(403, "UNAUTHORIZED_TOKEN", "Invalid guest access token.");
   }
 
   let inquiry = auth.inquiry;
+  const live = isLiveMode();
 
-  // Optional mock-mode demo status simulation so reviewers can test live Niaga AI status updates
-  const demoAdvance =
-    searchParams.get("demo_advance") === "1" && process.env.NIAGA_AI_MODE !== "live";
+  const demoAdvance = !live && searchParams.get("demo_advance") === "1";
   if (demoAdvance) {
     const order: MerchantInquiryStatus[] = ["submitted", "contacted", "confirmed", "completed"];
     const idx = order.indexOf(inquiry.merchant_status);
@@ -64,29 +76,35 @@ export async function GET(
         statusVersion: inquiry.status_version + 1,
         customerVisibleNote: nextStep.note,
         deliveryState: "delivered",
-        source: "niaga_webhook",
+        source: "niaga_sync",
       });
-      if (updated.applied && updated.inquiry) {
+      if (updated.outcome === "applied" && updated.inquiry) {
         inquiry = updated.inquiry;
       }
     }
-  } else if (inquiry.niaga_inquiry_id) {
-    // Sync from Niaga AI if newer status_version exists
-    const remote = await niagaGetInquiryStatus(inquiry.niaga_inquiry_id);
+  } else {
+    const remote = await niagaGetInquiryStatus(inquiry.hitown_inquiry_id);
     if (remote && remote.status_version > inquiry.status_version) {
       const updated = await applyInquiryStatusUpdate({
         hitownInquiryId: inquiry.hitown_inquiry_id,
-        merchantStatus: remote.merchant_status,
+        niagaInquiryId: remote.niaga_inquiry_id,
+        merchantStatus: remote.status,
         statusVersion: remote.status_version,
         customerVisibleNote: remote.customer_visible_note,
         deliveryState: "delivered",
         source: "niaga_sync",
       });
-      if (updated.applied && updated.inquiry) {
+      if (updated.outcome === "applied" && updated.inquiry) {
         inquiry = updated.inquiry;
       }
     }
   }
 
-  return NextResponse.json({ inquiry });
+  return NextResponse.json(
+    {
+      inquiry: toPublicInquiryStatus(inquiry),
+      mode: live ? "live" : "mock",
+    },
+    { headers: { "Cache-Control": "no-store" } }
+  );
 }

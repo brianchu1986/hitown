@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
 import { formatMYR, pickLocalized, PRIVACY_NOTICE_VERSION } from "@/lib/i18n";
+import { computeCartItemLineTotalSen } from "@/lib/pricing";
 import type { DeliveryState, FulfillmentMode, NiagaErrorCode } from "@/types/hitown";
 
 function normalizeMalaysianPhone(input: string): string | null {
@@ -30,7 +31,7 @@ function normalizeMalaysianPhone(input: string): string | null {
 
 function generateClientUuidV4(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return crypto.randomUUID();
+    return crypto.randomUUID().toLowerCase();
   }
   return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
     const r = (Math.random() * 16) | 0;
@@ -40,9 +41,9 @@ function generateClientUuidV4(): string {
 }
 
 function generateHiTownInquiryId(): string {
-  const rand = Math.random().toString(36).slice(2, 8).toUpperCase();
-  const stamp = Date.now().toString(36).slice(-4).toUpperCase();
-  return `HT-BP-${stamp}${rand}`;
+  const rand = Math.random().toString(36).slice(2, 10).toLowerCase();
+  const stamp = Date.now().toString(36).slice(-5).toLowerCase();
+  return `ht_${stamp}_${rand}`;
 }
 
 export default function NewRequestPage() {
@@ -79,8 +80,8 @@ export default function NewRequestPage() {
   const [deliveryBanner, setDeliveryBanner] = useState<DeliveryState | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  // Preserve client-generated idempotency_key and hitown_inquiry_id across retries of the same draft
-  const idempotencyRef = useRef<{ key: string; inquiryId: string } | null>(null);
+  // Preserve client-generated idempotency_key, hitown_inquiry_id, and issued_at across retries of the same draft
+  const idempotencyRef = useRef<{ key: string; inquiryId: string; issuedAt: string } | null>(null);
 
   if (!cart || cart.items.length === 0) {
     return (
@@ -146,8 +147,9 @@ export default function NewRequestPage() {
 
     if (!idempotencyRef.current) {
       idempotencyRef.current = {
-        key: generateClientUuidV4(),
+        key: generateClientUuidV4().toLowerCase(),
         inquiryId: generateHiTownInquiryId(),
+        issuedAt: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
       };
     }
 
@@ -164,6 +166,9 @@ export default function NewRequestPage() {
         body: JSON.stringify({
           hitown_inquiry_id: idempotencyRef.current.inquiryId,
           idempotency_key: idempotencyRef.current.key,
+          catalog_version: cart.catalog_version,
+          issued_at: idempotencyRef.current.issuedAt,
+          language: locale === "bm" ? "ms" : locale,
           merchant_id: cart.merchant_id,
           outlet_id: cart.outlet_id,
           town_id: cart.town_id,
@@ -182,6 +187,7 @@ export default function NewRequestPage() {
             product_id: item.product_id,
             product_name_snapshot: pickLocalized(item.product_name, locale),
             unit_price_sen: item.unit_price_sen,
+            extra_choice_surcharge_sen: item.extra_choice_surcharge_sen ?? 0,
             quantity: item.quantity,
             selected_options: item.selected_options,
             item_note: item.item_note,
@@ -192,7 +198,10 @@ export default function NewRequestPage() {
       const data = await res.json();
 
       if (!res.ok) {
-        const code = (data.error_code as NiagaErrorCode) || "INTERNAL_ERROR";
+        const code =
+          (data.error?.code as NiagaErrorCode) ||
+          (data.error_code as NiagaErrorCode) ||
+          "INTERNAL_ERROR";
         setApiErrorCode(code);
         setDeliveryBanner((data.delivery_state as DeliveryState) || "delivery_failed");
         setSubmitting(false);
@@ -309,8 +318,7 @@ export default function NewRequestPage() {
 
           <div className="divide-y divide-[#003D2B]/8">
             {cart.items.map((item) => {
-              const optDelta = item.selected_options.reduce((s, o) => s + o.price_delta_sen, 0);
-              const lineTotal = (item.unit_price_sen + optDelta) * item.quantity;
+              const lineTotal = computeCartItemLineTotalSen(item);
               return (
                 <div key={item.cart_line_id} className="py-3 first:pt-0 last:pb-0 flex gap-3">
                   <img

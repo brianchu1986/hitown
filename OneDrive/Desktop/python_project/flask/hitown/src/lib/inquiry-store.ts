@@ -5,17 +5,87 @@ import type {
   InquiryRecord,
   InquiryStatusHistoryEntry,
   MerchantInquiryStatus,
+  OpenApiLanguage,
+  PublicInquiryStatus,
 } from "@/types/hitown";
+
+// Valid v1.1 inquiry state transition graph
+const ALLOWED_TRANSITIONS: Record<MerchantInquiryStatus, ReadonlySet<MerchantInquiryStatus>> = {
+  submitted: new Set(["contacted", "confirmed", "cancelled", "expired"]),
+  contacted: new Set(["confirmed", "cancelled", "expired"]),
+  confirmed: new Set(["completed", "cancelled"]),
+  completed: new Set(),
+  cancelled: new Set(),
+  expired: new Set(),
+};
+
+export function isValidStatusTransition(
+  from: MerchantInquiryStatus,
+  to: MerchantInquiryStatus
+): boolean {
+  if (from === to) return true;
+  return ALLOWED_TRANSITIONS[from]?.has(to) ?? false;
+}
+
+/**
+ * Strips all consumer PII (customer_name, customer_phone_e164, customer_note, delivery_area_note)
+ * and private merchant fields before returning inquiry status publicly.
+ */
+export function toPublicInquiryStatus(record: InquiryRecord): PublicInquiryStatus {
+  return {
+    hitown_inquiry_id: record.hitown_inquiry_id,
+    niaga_inquiry_id: record.niaga_inquiry_id ?? null,
+    merchant_id: record.merchant_id,
+    merchant_name: record.merchant_name,
+    outlet_id: record.outlet_id,
+    outlet_name: record.outlet_name,
+    town_id: record.town_id,
+    contact_channels: record.contact_channels,
+    fulfillment_mode: record.fulfillment_mode,
+    preferred_pickup_time: record.preferred_pickup_time ?? null,
+    estimated_subtotal_sen: record.estimated_subtotal_sen,
+    currency: record.currency,
+    pricing_status: record.pricing_status,
+    payment_handled_by: record.payment_handled_by,
+    delivery_fee_sen: null,
+    delivery_state: record.delivery_state,
+    merchant_status: record.merchant_status,
+    status_version: record.status_version,
+    customer_visible_note: record.customer_visible_note ?? null,
+    last_error_code: record.last_error_code ?? null,
+    items: record.items,
+    status_history: record.status_history,
+    created_at: record.created_at,
+    updated_at: record.updated_at,
+  };
+}
 
 interface StoredInquiryEnvelope {
   record: InquiryRecord;
   guest_access_token_hash: string;
 }
 
+export interface StagedWebhookEvent {
+  event_id: string;
+  hitown_inquiry_id?: string;
+  niaga_inquiry_id?: string;
+  merchant_status: MerchantInquiryStatus;
+  status_version: number;
+  customer_visible_note?: string | null;
+  received_at: string;
+}
+
+interface IdempotencyEntry {
+  hitown_inquiry_id: string;
+  guest_access_token: string;
+  request_body_hash: string;
+}
+
 interface GlobalStore {
   inquiries: Map<string, StoredInquiryEnvelope>;
-  idempotencyMap: Map<string, { hitown_inquiry_id: string; guest_access_token: string }>;
+  idempotencyMap: Map<string, IdempotencyEntry>;
   processedWebhooks: Set<string>;
+  stagedWebhooks: Map<string, StagedWebhookEvent[]>;
 }
 
 const globalForHiTown = globalThis as unknown as { __hitownStore?: GlobalStore };
@@ -26,9 +96,19 @@ function getMemoryStore(): GlobalStore {
       inquiries: new Map(),
       idempotencyMap: new Map(),
       processedWebhooks: new Set(),
+      stagedWebhooks: new Map(),
     };
   }
   return globalForHiTown.__hitownStore;
+}
+
+export function resetMemoryStoreForTests(): void {
+  globalForHiTown.__hitownStore = {
+    inquiries: new Map(),
+    idempotencyMap: new Map(),
+    processedWebhooks: new Set(),
+    stagedWebhooks: new Map(),
+  };
 }
 
 export function generateGuestAccessToken(): string {
@@ -47,14 +127,15 @@ export function verifyGuestAccessToken(token: string, expectedHash: string): boo
   return crypto.timingSafeEqual(a, b);
 }
 
-export function getExistingByIdempotencyKey(idempotencyKey: string) {
+export function getExistingByIdempotencyKey(idempotencyKey: string): IdempotencyEntry | null {
   return getMemoryStore().idempotencyMap.get(idempotencyKey) || null;
 }
 
 export async function saveNewInquiry(
   record: InquiryRecord,
-  guestAccessToken: string
-): Promise<void> {
+  guestAccessToken: string,
+  requestBodyHash = ""
+): Promise<InquiryRecord> {
   const tokenHash = hashGuestAccessToken(guestAccessToken);
   const mem = getMemoryStore();
 
@@ -65,85 +146,120 @@ export async function saveNewInquiry(
   mem.idempotencyMap.set(record.idempotency_key, {
     hitown_inquiry_id: record.hitown_inquiry_id,
     guest_access_token: guestAccessToken,
+    request_body_hash: requestBodyHash,
   });
 
-  // Also persist into Supabase when service role key is configured
   const supabase = createSupabaseServiceClient();
-  if (!supabase) return;
+  if (supabase) {
+    try {
+      const { data: inserted, error } = await supabase
+        .from("inquiries")
+        .insert({
+          hitown_inquiry_id: record.hitown_inquiry_id,
+          niaga_inquiry_id: record.niaga_inquiry_id || null,
+          idempotency_key: record.idempotency_key,
+          merchant_id: record.merchant_id,
+          outlet_id: record.outlet_id,
+          town_id: record.town_id,
+          customer_name: record.customer_name,
+          customer_phone_e164: record.customer_phone_e164,
+          fulfillment_mode: record.fulfillment_mode,
+          preferred_pickup_time: record.preferred_pickup_time || null,
+          delivery_area_note: record.delivery_area_note || null,
+          customer_note: record.customer_note || null,
+          estimated_subtotal_sen: record.estimated_subtotal_sen,
+          currency: record.currency,
+          privacy_notice_version: record.privacy_notice_version,
+          privacy_consented_at: record.privacy_consented_at,
+          marketing_opt_in: record.marketing_opt_in,
+          guest_access_token_hash: tokenHash,
+          delivery_state: record.delivery_state,
+          merchant_status: record.merchant_status,
+          status_version: record.status_version,
+          customer_visible_note: record.customer_visible_note || null,
+          last_error_code: record.last_error_code || null,
+        })
+        .select("id")
+        .single();
 
-  try {
-    const { data: inserted, error } = await supabase
-      .from("inquiries")
-      .insert({
-        hitown_inquiry_id: record.hitown_inquiry_id,
-        niaga_inquiry_id: record.niaga_inquiry_id || null,
-        idempotency_key: record.idempotency_key,
-        merchant_id: record.merchant_id,
-        outlet_id: record.outlet_id,
-        town_id: record.town_id,
-        customer_name: record.customer_name,
-        customer_phone_e164: record.customer_phone_e164,
-        fulfillment_mode: record.fulfillment_mode,
-        preferred_pickup_time: record.preferred_pickup_time || null,
-        delivery_area_note: record.delivery_area_note || null,
-        customer_note: record.customer_note || null,
-        estimated_subtotal_sen: record.estimated_subtotal_sen,
-        currency: record.currency,
-        privacy_notice_version: record.privacy_notice_version,
-        privacy_consented_at: record.privacy_consented_at,
-        marketing_opt_in: record.marketing_opt_in,
-        guest_access_token_hash: tokenHash,
-        delivery_state: record.delivery_state,
-        merchant_status: record.merchant_status,
-        status_version: record.status_version,
-        customer_visible_note: record.customer_visible_note || null,
-        last_error_code: record.last_error_code || null,
-      })
-      .select("id")
-      .single();
-
-    if (error || !inserted) return;
-
-    await Promise.all([
-      supabase.from("inquiry_items").insert(
-        record.items.map((item) => ({
-          inquiry_id: inserted.id,
-          product_id: item.product_id,
-          product_name_snapshot: item.product_name_snapshot,
-          unit_price_sen: item.unit_price_sen,
-          quantity: item.quantity,
-          selected_options: item.selected_options,
-          line_subtotal_sen: item.line_subtotal_sen,
-          item_note: item.item_note || null,
-        }))
-      ),
-      supabase.from("inquiry_status_history").insert(
-        record.status_history.map((entry) => ({
-          inquiry_id: inserted.id,
-          status: entry.status,
-          status_version: entry.status_version,
-          source: entry.source,
-          customer_visible_note: entry.customer_visible_note || null,
-          recorded_at: entry.recorded_at,
-        }))
-      ),
-      supabase.from("inquiry_delivery_jobs").insert({
-        inquiry_id: inserted.id,
-        idempotency_key: record.idempotency_key,
-        attempt_count: 1,
-        state: record.delivery_state === "delivered" ? "delivered" : "uncertain",
-        last_http_status: 200,
-      }),
-    ]);
-  } catch {
-    // Keep in-memory copy functional if Supabase tables haven't been migrated yet
+      if (!error && inserted) {
+        await Promise.all([
+          supabase.from("inquiry_items").insert(
+            record.items.map((item) => ({
+              inquiry_id: inserted.id,
+              product_id: item.product_id,
+              product_name_snapshot: item.product_name_snapshot,
+              unit_price_sen: item.unit_price_sen,
+              quantity: item.quantity,
+              selected_options: item.selected_options,
+              line_subtotal_sen: item.line_subtotal_sen,
+              item_note: item.item_note || null,
+            }))
+          ),
+          supabase.from("inquiry_status_history").insert(
+            record.status_history.map((entry) => ({
+              inquiry_id: inserted.id,
+              status: entry.status,
+              status_version: entry.status_version,
+              source: entry.source,
+              customer_visible_note: entry.customer_visible_note || null,
+              recorded_at: entry.recorded_at,
+            }))
+          ),
+          supabase.from("inquiry_delivery_jobs").insert({
+            inquiry_id: inserted.id,
+            idempotency_key: record.idempotency_key,
+            attempt_count: 1,
+            state: record.delivery_state === "delivered" ? "delivered" : "uncertain",
+            last_http_status: 201,
+          }),
+        ]);
+      }
+    } catch {
+      // Keep in-memory copy functional if Supabase tables haven't been migrated yet
+    }
   }
+
+  // Reconcile any webhook events staged before inquiry persistence completed
+  const stageKeys = [record.hitown_inquiry_id];
+  if (record.niaga_inquiry_id) stageKeys.push(record.niaga_inquiry_id);
+
+  const pendingEvents: StagedWebhookEvent[] = [];
+  for (const sk of stageKeys) {
+    const staged = mem.stagedWebhooks.get(sk);
+    if (staged?.length) {
+      pendingEvents.push(...staged);
+      mem.stagedWebhooks.delete(sk);
+    }
+  }
+
+  let latestRecord = record;
+  if (pendingEvents.length > 0) {
+    pendingEvents.sort((a, b) => a.status_version - b.status_version);
+    for (const evt of pendingEvents) {
+      const res = await applyInquiryStatusUpdate({
+        hitownInquiryId: record.hitown_inquiry_id,
+        merchantStatus: evt.merchant_status,
+        statusVersion: evt.status_version,
+        customerVisibleNote: evt.customer_visible_note,
+        deliveryState: "delivered",
+        source: "niaga_webhook",
+      });
+      if (res.outcome === "applied" && res.inquiry) {
+        latestRecord = res.inquiry;
+      }
+    }
+  }
+
+  return latestRecord;
 }
 
 export async function getAuthorizedInquiry(
   hitownInquiryId: string,
   guestAccessToken: string
-): Promise<{ status: "ok"; inquiry: InquiryRecord } | { status: "not_found" } | { status: "unauthorized" }> {
+): Promise<
+  { status: "ok"; inquiry: InquiryRecord } | { status: "not_found" } | { status: "unauthorized" }
+> {
   const mem = getMemoryStore();
   const inMem = mem.inquiries.get(hitownInquiryId);
 
@@ -154,7 +270,6 @@ export async function getAuthorizedInquiry(
     return { status: "ok", inquiry: inMem.record };
   }
 
-  // Fallback to Supabase when running across restarts/serverless instances
   const supabase = createSupabaseServiceClient();
   if (!supabase) return { status: "not_found" };
 
@@ -183,6 +298,9 @@ export async function getAuthorizedInquiry(
       hitown_inquiry_id: row.hitown_inquiry_id,
       niaga_inquiry_id: row.niaga_inquiry_id,
       idempotency_key: row.idempotency_key,
+      catalog_version: row.catalog_version || "cat_unknown",
+      issued_at: row.issued_at || row.created_at,
+      language: (row.language as OpenApiLanguage) || "en",
       merchant_id: row.merchant_id,
       merchant_name: row.merchants?.merchant_name || row.merchant_id,
       outlet_id: row.outlet_id,
@@ -197,6 +315,9 @@ export async function getAuthorizedInquiry(
       customer_note: row.customer_note,
       estimated_subtotal_sen: row.estimated_subtotal_sen,
       currency: "MYR",
+      pricing_status: "estimated",
+      payment_handled_by: "merchant",
+      delivery_fee_sen: null,
       privacy_notice_version: row.privacy_notice_version,
       privacy_consented_at: row.privacy_consented_at,
       marketing_opt_in: row.marketing_opt_in,
@@ -210,7 +331,8 @@ export async function getAuthorizedInquiry(
         product_name_snapshot: String(i.product_name_snapshot),
         unit_price_sen: Number(i.unit_price_sen),
         quantity: Number(i.quantity),
-        selected_options: (i.selected_options || []) as InquiryRecord["items"][number]["selected_options"],
+        selected_options: (i.selected_options ||
+          []) as InquiryRecord["items"][number]["selected_options"],
         line_subtotal_sen: Number(i.line_subtotal_sen),
         item_note: i.item_note ? String(i.item_note) : undefined,
       })),
@@ -219,7 +341,9 @@ export async function getAuthorizedInquiry(
           status: h.status as MerchantInquiryStatus,
           status_version: Number(h.status_version),
           source: h.source as InquiryStatusHistoryEntry["source"],
-          customer_visible_note: h.customer_visible_note ? String(h.customer_visible_note) : null,
+          customer_visible_note: h.customer_visible_note
+            ? String(h.customer_visible_note)
+            : null,
           recorded_at: String(h.recorded_at),
         }))
         .sort(
@@ -236,6 +360,13 @@ export async function getAuthorizedInquiry(
   }
 }
 
+export type StatusUpdateOutcome =
+  | { outcome: "applied"; inquiry?: InquiryRecord }
+  | { outcome: "duplicate_event" }
+  | { outcome: "stale_version"; inquiry?: InquiryRecord }
+  | { outcome: "invalid_transition"; inquiry?: InquiryRecord }
+  | { outcome: "staged_unknown" };
+
 export async function applyInquiryStatusUpdate(params: {
   hitownInquiryId?: string;
   niagaInquiryId?: string;
@@ -247,11 +378,11 @@ export async function applyInquiryStatusUpdate(params: {
   eventId?: string;
   rawPayload?: Record<string, unknown>;
   signatureValid?: boolean;
-}): Promise<{ applied: boolean; reason?: string; inquiry?: InquiryRecord }> {
+}): Promise<StatusUpdateOutcome> {
   const mem = getMemoryStore();
 
   if (params.eventId && mem.processedWebhooks.has(params.eventId)) {
-    return { applied: false, reason: "duplicate_event" };
+    return { outcome: "duplicate_event" };
   }
 
   let targetKey = params.hitownInquiryId;
@@ -270,7 +401,12 @@ export async function applyInquiryStatusUpdate(params: {
   if (envelope) {
     if (params.statusVersion <= envelope.record.status_version) {
       if (params.eventId) mem.processedWebhooks.add(params.eventId);
-      return { applied: false, reason: "stale_status_version", inquiry: envelope.record };
+      return { outcome: "stale_version", inquiry: envelope.record };
+    }
+
+    if (!isValidStatusTransition(envelope.record.merchant_status, params.merchantStatus)) {
+      if (params.eventId) mem.processedWebhooks.add(params.eventId);
+      return { outcome: "invalid_transition", inquiry: envelope.record };
     }
 
     const updated: InquiryRecord = {
@@ -301,7 +437,6 @@ export async function applyInquiryStatusUpdate(params: {
     });
     if (params.eventId) mem.processedWebhooks.add(params.eventId);
 
-    // Sync to Supabase if available
     const supabase = createSupabaseServiceClient();
     if (supabase) {
       try {
@@ -331,40 +466,37 @@ export async function applyInquiryStatusUpdate(params: {
             recorded_at: now,
           });
         }
-
-        if (params.eventId && params.rawPayload) {
-          await supabase.from("webhook_events").upsert(
-            {
-              event_id: params.eventId,
-              event_type: "inquiry.status_updated",
-              signature_valid: Boolean(params.signatureValid),
-              payload: params.rawPayload,
-              processing_status: "processed",
-              processed_at: now,
-            },
-            { onConflict: "event_id" }
-          );
-        }
       } catch {
-        // Non-fatal in mock/local mode
+        // Non-fatal
       }
     }
 
-    return { applied: true, inquiry: updated };
+    return { outcome: "applied", inquiry: updated };
   }
 
-  // Fallback directly against Supabase if not in process memory
   const supabase = createSupabaseServiceClient();
   if (supabase && (params.hitownInquiryId || params.niagaInquiryId)) {
     try {
-      const query = supabase.from("inquiries").select("id, hitown_inquiry_id, status_version");
+      const query = supabase
+        .from("inquiries")
+        .select("id, hitown_inquiry_id, merchant_status, status_version");
       const { data: row } = params.hitownInquiryId
         ? await query.eq("hitown_inquiry_id", params.hitownInquiryId).single()
         : await query.eq("niaga_inquiry_id", params.niagaInquiryId!).single();
 
       if (row) {
         if (params.statusVersion <= row.status_version) {
-          return { applied: false, reason: "stale_status_version" };
+          if (params.eventId) mem.processedWebhooks.add(params.eventId);
+          return { outcome: "stale_version" };
+        }
+        if (
+          !isValidStatusTransition(
+            row.merchant_status as MerchantInquiryStatus,
+            params.merchantStatus
+          )
+        ) {
+          if (params.eventId) mem.processedWebhooks.add(params.eventId);
+          return { outcome: "invalid_transition" };
         }
         await supabase
           .from("inquiries")
@@ -385,25 +517,29 @@ export async function applyInquiryStatusUpdate(params: {
           recorded_at: now,
         });
 
-        if (params.eventId && params.rawPayload) {
-          await supabase.from("webhook_events").upsert(
-            {
-              event_id: params.eventId,
-              event_type: "inquiry.status_updated",
-              signature_valid: Boolean(params.signatureValid),
-              payload: params.rawPayload,
-              processing_status: "processed",
-              processed_at: now,
-            },
-            { onConflict: "event_id" }
-          );
-        }
-        return { applied: true };
+        if (params.eventId) mem.processedWebhooks.add(params.eventId);
+        return { outcome: "applied" };
       }
     } catch {
-      return { applied: false, reason: "storage_error" };
+      // Fall through to staging
     }
   }
 
-  return { applied: false, reason: "not_found" };
+  const stageKey = params.hitownInquiryId || params.niagaInquiryId;
+  if (stageKey) {
+    const existingStage = mem.stagedWebhooks.get(stageKey) || [];
+    existingStage.push({
+      event_id: params.eventId || `staged_${Date.now()}`,
+      hitown_inquiry_id: params.hitownInquiryId,
+      niaga_inquiry_id: params.niagaInquiryId,
+      merchant_status: params.merchantStatus,
+      status_version: params.statusVersion,
+      customer_visible_note: params.customerVisibleNote ?? null,
+      received_at: now,
+    });
+    mem.stagedWebhooks.set(stageKey, existingStage);
+    if (params.eventId) mem.processedWebhooks.add(params.eventId);
+  }
+
+  return { outcome: "staged_unknown" };
 }

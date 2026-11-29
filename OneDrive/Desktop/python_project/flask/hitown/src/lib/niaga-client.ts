@@ -1,390 +1,787 @@
 import crypto from "crypto";
-import { getCatalogData, getOutletCatalog } from "@/lib/catalog";
+import { normalizeTownId } from "@/lib/pricing";
 import type {
   DeliveryState,
   FulfillmentMode,
   MerchantInquiryStatus,
   NiagaErrorCode,
-  SelectedOptionSnapshot,
+  OpenApiLanguage,
+  V11ErrorDetail,
 } from "@/types/hitown";
 
 /**
- * Typed Adapter for Hi!Town × Niaga AI Integration API v1.1
+ * Server-Only Client for Hi!Town × Niaga AI Integration API v1.1
+ * Communicates with the deployed Cloudflare Worker (`hitown-edge-gateway`)
+ * using `Authorization: Bearer <HITOWN_GATEWAY_AUTH_TOKEN>`.
  *
- * Endpoints covered:
- * - GET  /v1/hitown/merchants
- * - GET  /v1/hitown/merchants/:merchant_id/catalog
- * - POST /v1/hitown/inquiries
- * - GET  /v1/hitown/inquiries/:inquiry_id/status
- * - Webhook HMAC verification for /api/webhooks/niaga-ai/inquiry-status
- *
- * Defaults to `mock` mode until live Cloudflare Worker / Niaga AI credentials are connected.
+ * The Cloudflare Worker signs all upstream requests to Niaga AI with canonical HMAC-SHA256.
+ * Never import this module from client components or expose HITOWN_GATEWAY_AUTH_TOKEN to browsers.
  */
 
-export interface NiagaSubmitInquiryRequest {
-  hitown_inquiry_id: string;
-  idempotency_key: string;
+export const INQUIRY_RETRY_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
+const DEFAULT_GATEWAY_BASE_URL = "https://hitown-edge-gateway.brianchu1986.workers.dev";
+const DEFAULT_REQUEST_TIMEOUT_MS = 12_000;
+
+function assertServerOnly() {
+  if (typeof window !== "undefined") {
+    throw new Error("niaga-client must only be executed on the server.");
+  }
+}
+
+export function isLiveMode(): boolean {
+  return process.env.NIAGA_AI_MODE === "live";
+}
+
+export function getGatewayConfig(): { baseUrl: string; authToken: string } {
+  assertServerOnly();
+  const baseUrl = (process.env.NIAGA_AI_API_BASE_URL || DEFAULT_GATEWAY_BASE_URL).replace(
+    /\/+$/,
+    ""
+  );
+  const authToken = (process.env.HITOWN_GATEWAY_AUTH_TOKEN || "").trim();
+  return { baseUrl, authToken };
+}
+
+// ============================================================================
+// Deployed Niaga AI OpenAPI 3.1.0 Schemas (commit cb1d6d8f92a99f5932cb3fa0ed4ac0acc87af402)
+// ============================================================================
+
+export interface NiagaAddress {
+  display_address: string;
+  latitude: number | null;
+  longitude: number | null;
+}
+
+export interface NiagaContactChannels {
+  whatsapp: string | null; // ^[1-9][0-9]{7,14}$ (no '+')
+  phone: string | null; // ^\+[1-9][0-9]{7,14}$
+}
+
+export interface NiagaOperatingHour {
+  day: "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday";
+  opens_at: string; // HH:MM:SS
+  closes_at: string; // HH:MM:SS
+}
+
+export interface NiagaDeliveryInfo {
+  fee_type: "merchant_quote";
+  fee_note: string | null;
+}
+
+export interface NiagaMerchantOutlet {
   merchant_id: string;
   outlet_id: string;
+  merchant_name: string;
+  outlet_name: string;
   town_id: string;
+  category: string;
+  description: string | null;
+  logo_url: string | null;
+  cover_image_url: string | null;
+  address: NiagaAddress;
+  is_open: boolean;
+  accepting_inquiries: boolean;
+  next_open_at: string | null;
+  operating_hours: NiagaOperatingHour[];
+  fulfillment_modes: FulfillmentMode[];
+  delivery: NiagaDeliveryInfo | null;
+  contact_channels: NiagaContactChannels;
+  catalog_version: string;
+  updated_at: string;
+}
+
+export interface NiagaMerchantPage {
+  data: NiagaMerchantOutlet[];
+  next_cursor: string | null;
+}
+
+export interface NiagaCategory {
+  category_id: string;
+  name: string;
+  sort_order: number;
+}
+
+export interface NiagaOption {
+  option_id: string;
+  name: string;
+  price_delta_sen: number;
+  is_available: boolean;
+}
+
+export interface NiagaOptionGroup {
+  group_id: string;
+  name: string;
+  min_selections: number;
+  max_selections: number;
+  included_choices: number;
+  extra_choice_price_sen: number;
+  options: NiagaOption[];
+}
+
+export interface NiagaCatalogItem {
+  item_id: string;
+  name: string;
+  description: string | null;
+  category_id: string;
+  price_sen: number;
+  is_available: boolean;
+  image_url: string | null;
+  option_groups: NiagaOptionGroup[];
+}
+
+export interface NiagaCatalogPage {
+  merchant_id: string;
+  outlet_id: string;
+  currency: "MYR";
+  catalog_version: string;
+  categories: NiagaCategory[];
+  items: NiagaCatalogItem[];
+  next_cursor: string | null;
+  updated_at: string;
+}
+
+/**
+ * Exact OpenAPI 3.1.0 InquirySubmission schema (`additionalProperties: false`).
+ */
+export interface NiagaInquirySubmission {
+  hitown_inquiry_id: string; // ^ht_[A-Za-z0-9_-]+$
+  merchant_id: string; // ^m_[A-Za-z0-9_-]+$
+  outlet_id: string; // ^out_[A-Za-z0-9_-]+$
+  catalog_version: string; // ^cat_[A-Za-z0-9_-]+$
+  issued_at: string; // ISO-8601 ending in 'Z'
+  language: OpenApiLanguage; // "en" | "ms" | "zh"
   customer: {
     name: string;
-    phone_e164: string;
+    phone: string; // ^\+[1-9][0-9]{7,14}$
+    contact_permission: true;
+    privacy_notice_version: string;
   };
   fulfillment: {
     mode: FulfillmentMode;
-    preferred_pickup_time?: string | null;
-    delivery_area_note?: string | null;
+    preferred_time?: string | null;
   };
-  customer_note?: string | null;
-  privacy_notice_version: string;
-  estimated_subtotal_sen: number;
-  currency: "MYR";
   items: Array<{
-    product_id: string;
+    item_id: string; // ^itm_[A-Za-z0-9_-]+$
     quantity: number;
     expected_unit_price_sen: number;
-    selected_options: SelectedOptionSnapshot[];
-    item_note?: string;
+    selected_options: Array<{
+      group_id: string;
+      option_id: string;
+    }>;
+    note?: string;
   }>;
+  expected_subtotal_sen: number;
+  customer_note?: string;
 }
 
-export interface NiagaSubmitInquiryResponse {
+export interface NiagaInquiryAccepted {
+  hitown_inquiry_id: string;
+  niaga_inquiry_id: string;
+  merchant_id: string;
+  outlet_id: string;
+  status: "submitted";
+  status_version: 1;
+  currency: "MYR";
+  estimated_subtotal_sen: number;
+  pricing_status: "estimated";
+  payment_handled_by: "merchant";
+  delivery_fee_sen: null;
+  merchant_contact: NiagaContactChannels;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NiagaInquiryStatus {
+  hitown_inquiry_id: string;
+  niaga_inquiry_id: string;
+  merchant_id: string;
+  outlet_id: string;
+  status: MerchantInquiryStatus;
+  status_version: number;
+  customer_visible_note: string | null;
+  updated_at: string;
+}
+
+export interface NiagaSubmitInquiryResultOk {
   ok: true;
+  http_status: 200 | 201;
   niaga_inquiry_id: string;
   delivery_state: DeliveryState;
   merchant_status: MerchantInquiryStatus;
   status_version: number;
-  customer_visible_note?: string | null;
-  received_at: string;
+  estimated_subtotal_sen: number;
+  merchant_contact: NiagaContactChannels;
+  customer_visible_note: string | null;
+  created_at: string;
+  updated_at: string;
+  recovered_via_status?: boolean;
+  attempts?: number;
 }
 
-export interface NiagaSubmitInquiryError {
+export interface NiagaSubmitInquiryResultError {
   ok: false;
   error_code: NiagaErrorCode;
   delivery_state: DeliveryState;
   http_status: number;
+  retryable: boolean;
+  retry_after_seconds?: number;
+  details?: V11ErrorDetail[];
   message: string;
 }
 
-export interface NiagaInquiryStatusResponse {
-  niaga_inquiry_id: string;
-  hitown_inquiry_id: string;
-  merchant_status: MerchantInquiryStatus;
-  status_version: number;
-  customer_visible_note?: string | null;
-  updated_at: string;
-}
+export type NiagaSubmitInquiryResult =
+  | NiagaSubmitInquiryResultOk
+  | NiagaSubmitInquiryResultError;
 
-const mockIdempotencyCache = new Map<string, NiagaSubmitInquiryResponse>();
-const mockStatusStore = new Map<string, NiagaInquiryStatusResponse>();
-
-function isLiveMode(): boolean {
-  return (
-    process.env.NIAGA_AI_MODE === "live" &&
-    Boolean(process.env.NIAGA_AI_API_BASE_URL) &&
-    Boolean(process.env.NIAGA_AI_SIGNING_SECRET)
-  );
-}
-
-/**
- * Generates v1.1 HMAC-SHA256 headers for outgoing requests to Niaga AI / Cloudflare Worker bridge.
- */
-export function buildSignedHeaders(
-  method: string,
-  path: string,
-  rawBody: string,
-  idempotencyKey?: string
-): Record<string, string> {
-  const clientId = process.env.NIAGA_AI_CLIENT_ID || "hitown-consumer-web";
-  const secret = process.env.NIAGA_AI_SIGNING_SECRET || "dev-mock-signing-secret";
-  const timestamp = Math.floor(Date.now() / 1000).toString();
-  const bodyHash = crypto.createHash("sha256").update(rawBody).digest("hex");
-  const canonical = `${method.toUpperCase()}\n${path}\n${timestamp}\n${bodyHash}`;
-  const signature = crypto.createHmac("sha256", secret).update(canonical).digest("hex");
-
+export function buildGatewayHeaders(options?: {
+  contentType?: string;
+  idempotencyKey?: string;
+  ifNoneMatch?: string;
+}): Record<string, string> {
+  const { authToken } = getGatewayConfig();
   const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-    "X-HiTown-Spec-Version": "1.1",
-    "X-HiTown-Client-Id": clientId,
-    "X-HiTown-Timestamp": timestamp,
-    "X-HiTown-Signature": `sha256=${signature}`,
+    Accept: "application/json",
   };
-  if (idempotencyKey) {
-    headers["Idempotency-Key"] = idempotencyKey;
+  if (authToken) {
+    headers["Authorization"] = `Bearer ${authToken}`;
+  }
+  if (options?.contentType) {
+    headers["Content-Type"] = options.contentType;
+  }
+  if (options?.idempotencyKey) {
+    headers["Idempotency-Key"] = options.idempotencyKey;
+  }
+  if (options?.ifNoneMatch) {
+    headers["If-None-Match"] = options.ifNoneMatch;
   }
   return headers;
 }
 
-/**
- * Verifies inbound webhook signature from Niaga AI (`POST /api/webhooks/niaga-ai/inquiry-status`).
- */
-export function verifyNiagaWebhookSignature(
-  rawBody: string,
-  signatureHeader: string | null,
-  timestampHeader: string | null
-): boolean {
-  const secret = process.env.NIAGA_AI_WEBHOOK_SECRET;
-  if (!secret || secret.includes("replace-with")) {
-    // In local mock/dev without secret configured, only accept explicit dev signature header
-    return signatureHeader === "sha256=mock-valid" || process.env.NIAGA_AI_MODE !== "live";
+function parseErrorEnvelope(
+  body: Record<string, unknown>,
+  fallbackCode: NiagaErrorCode
+): { code: NiagaErrorCode; message: string; retryable: boolean; details?: V11ErrorDetail[] } {
+  const errObj = body.error as Record<string, unknown> | undefined;
+  if (errObj && typeof errObj.code === "string") {
+    return {
+      code: errObj.code as NiagaErrorCode,
+      message: typeof errObj.message === "string" ? errObj.message : "Request failed.",
+      retryable: Boolean(errObj.retryable),
+      details: Array.isArray(errObj.details) ? (errObj.details as V11ErrorDetail[]) : undefined,
+    };
   }
-  if (!signatureHeader || !timestampHeader) return false;
-
-  // Reject replay older than 5 minutes
-  const ts = Number(timestampHeader);
-  const nowSec = Math.floor(Date.now() / 1000);
-  if (!Number.isFinite(ts) || Math.abs(nowSec - ts) > 300) {
-    return false;
+  if (typeof body.error_code === "string") {
+    return {
+      code: body.error_code as NiagaErrorCode,
+      message: typeof body.message === "string" ? body.message : "Request failed.",
+      retryable: false,
+    };
   }
-
-  const expectedHex = crypto
-    .createHmac("sha256", secret)
-    .update(`${timestampHeader}.${rawBody}`)
-    .digest("hex");
-  const providedHex = signatureHeader.replace(/^sha256=/, "");
-
-  const a = Buffer.from(expectedHex, "utf8");
-  const b = Buffer.from(providedHex, "utf8");
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
+  return { code: fallbackCode, message: "Request failed.", retryable: false };
 }
 
-/**
- * GET /v1/hitown/merchants
- */
-export async function niagaListMerchants(params: {
-  townId?: string;
-  categoryId?: string;
-  fulfillmentMode?: FulfillmentMode;
-}) {
-  if (isLiveMode()) {
-    const qs = new URLSearchParams();
-    if (params.townId) qs.set("town_id", params.townId);
-    if (params.categoryId) qs.set("category_id", params.categoryId);
-    if (params.fulfillmentMode) qs.set("fulfillment_mode", params.fulfillmentMode);
-    const path = `/v1/hitown/merchants?${qs.toString()}`;
-    const res = await fetch(`${process.env.NIAGA_AI_API_BASE_URL}${path}`, {
-      method: "GET",
-      headers: buildSignedHeaders("GET", path, ""),
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      ...init,
+      redirect: "error",
       cache: "no-store",
+      signal: controller.signal,
     });
-    if (res.ok) return res.json();
+  } finally {
+    clearTimeout(timer);
   }
-
-  const catalog = await getCatalogData(params);
-  return {
-    spec_version: "1.1",
-    mode: "mock",
-    merchants: catalog.merchantCards,
-  };
 }
 
-/**
- * GET /v1/hitown/merchants/:merchant_id/catalog
- */
-export async function niagaGetMerchantCatalog(merchantId: string, outletId?: string) {
-  if (isLiveMode()) {
-    const qs = outletId ? `?outlet_id=${encodeURIComponent(outletId)}` : "";
-    const path = `/v1/hitown/merchants/${encodeURIComponent(merchantId)}/catalog${qs}`;
-    const res = await fetch(`${process.env.NIAGA_AI_API_BASE_URL}${path}`, {
+// ============================================================================
+// Endpoint 1: GET /v1/hitown/merchants?town=...&limit=...&cursor=...
+// ============================================================================
+
+export async function fetchGatewayMerchantsPage(params: {
+  town: string;
+  limit?: number;
+  cursor?: string | null;
+}): Promise<
+  | { ok: true; page: NiagaMerchantPage }
+  | { ok: false; status: number; code: NiagaErrorCode; message: string; retryAfterSeconds?: number }
+> {
+  const { baseUrl, authToken } = getGatewayConfig();
+  if (!authToken) {
+    return {
+      ok: false,
+      status: 503,
+      code: "TEMPORARILY_UNAVAILABLE",
+      message: "Gateway authentication token is not configured.",
+    };
+  }
+
+  const town = normalizeTownId(params.town);
+  const limit = Math.max(1, Math.min(100, Math.floor(params.limit ?? 50)));
+  const parts = [`town=${encodeURIComponent(town)}`, `limit=${limit}`];
+  if (params.cursor) {
+    parts.push(`cursor=${encodeURIComponent(params.cursor)}`);
+  }
+
+  const url = `${baseUrl}/v1/hitown/merchants?${parts.join("&")}`;
+  try {
+    const res = await fetchWithTimeout(url, {
       method: "GET",
-      headers: buildSignedHeaders("GET", path, ""),
-      cache: "no-store",
+      headers: buildGatewayHeaders(),
     });
-    if (res.ok) return res.json();
+    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!res.ok) {
+      const parsed = parseErrorEnvelope(body, "TEMPORARILY_UNAVAILABLE");
+      const ra = res.headers.get("Retry-After");
+      return {
+        ok: false,
+        status: res.status,
+        code: parsed.code,
+        message: parsed.message,
+        retryAfterSeconds: ra ? Number.parseInt(ra, 10) : undefined,
+      };
+    }
+
+    const page: NiagaMerchantPage = {
+      data: Array.isArray(body.data) ? (body.data as NiagaMerchantOutlet[]) : [],
+      next_cursor: typeof body.next_cursor === "string" ? body.next_cursor : null,
+    };
+    return { ok: true, page };
+  } catch {
+    return {
+      ok: false,
+      status: 503,
+      code: "TEMPORARILY_UNAVAILABLE",
+      message: "Unable to reach Hi!Town gateway for merchant discovery.",
+    };
+  }
+}
+
+// ============================================================================
+// Endpoint 2: GET /v1/hitown/merchants/{merchant_id}/catalog?outlet_id=...
+// ============================================================================
+
+export type GatewayCatalogPageResult =
+  | { status: 200; page: NiagaCatalogPage; etag: string | null }
+  | { status: 304; etag: string | null }
+  | { status: 404; code: NiagaErrorCode }
+  | { status: 409; code: NiagaErrorCode }
+  | { status: number; code: NiagaErrorCode; message: string; retryAfterSeconds?: number };
+
+export async function fetchGatewayCatalogPage(params: {
+  merchantId: string;
+  outletId: string;
+  limit?: number;
+  cursor?: string | null;
+  ifNoneMatch?: string;
+}): Promise<GatewayCatalogPageResult> {
+  const { baseUrl, authToken } = getGatewayConfig();
+  if (!authToken) {
+    return {
+      status: 503,
+      code: "TEMPORARILY_UNAVAILABLE",
+      message: "Gateway authentication token is not configured.",
+    };
   }
 
-  const catalog = await getOutletCatalog(merchantId, outletId);
-  return {
-    spec_version: "1.1",
-    mode: "mock",
-    catalog,
-  };
+  const limit = Math.max(1, Math.min(50, Math.floor(params.limit ?? 25)));
+  const parts = [`outlet_id=${encodeURIComponent(params.outletId)}`, `limit=${limit}`];
+  if (params.cursor) {
+    parts.push(`cursor=${encodeURIComponent(params.cursor)}`);
+  }
+
+  const url = `${baseUrl}/v1/hitown/merchants/${encodeURIComponent(params.merchantId)}/catalog?${parts.join("&")}`;
+  try {
+    const res = await fetchWithTimeout(url, {
+      method: "GET",
+      headers: buildGatewayHeaders({ ifNoneMatch: params.ifNoneMatch }),
+    });
+
+    const etag = res.headers.get("ETag");
+    if (res.status === 304) {
+      return { status: 304, etag };
+    }
+
+    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (res.status === 404) {
+      const parsed = parseErrorEnvelope(body, "OUTLET_NOT_FOUND");
+      return { status: 404, code: parsed.code };
+    }
+    if (res.status === 409) {
+      const parsed = parseErrorEnvelope(body, "CATALOG_CHANGED");
+      return { status: 409, code: parsed.code };
+    }
+    if (!res.ok) {
+      const parsed = parseErrorEnvelope(body, "TEMPORARILY_UNAVAILABLE");
+      const ra = res.headers.get("Retry-After");
+      return {
+        status: res.status,
+        code: parsed.code,
+        message: parsed.message,
+        retryAfterSeconds: ra ? Number.parseInt(ra, 10) : undefined,
+      };
+    }
+
+    return {
+      status: 200,
+      page: body as unknown as NiagaCatalogPage,
+      etag,
+    };
+  } catch {
+    return {
+      status: 503,
+      code: "TEMPORARILY_UNAVAILABLE",
+      message: "Unable to reach Hi!Town gateway for outlet catalog.",
+    };
+  }
+}
+
+// ============================================================================
+// Endpoint 3 & 4: POST /v1/hitown/inquiries & GET /v1/hitown/inquiries/{id}/status
+// ============================================================================
+
+export interface InquiryTransport {
+  postInquiry: (params: {
+    rawBodyBytes: Uint8Array;
+    idempotencyKey: string;
+  }) => Promise<
+    | { kind: "timeout" }
+    | { kind: "ok"; status: 200 | 201; receipt: NiagaInquiryAccepted }
+    | {
+        kind: "http_error";
+        status: number;
+        body: Record<string, unknown>;
+        retryAfterSeconds?: number;
+      }
+  >;
+  getInquiryStatus: (params: {
+    hitownInquiryId: string;
+  }) => Promise<
+    | { kind: "found"; status: NiagaInquiryStatus }
+    | { kind: "not_found" }
+    | { kind: "error"; status?: number; code?: NiagaErrorCode }
+  >;
 }
 
 /**
- * POST /v1/hitown/inquiries
- * Enforces idempotency, validates current catalog availability & price_sen,
- * and handles v1.1 delivery states cleanly.
+ * v1.1 Inquiry Submission with Timeout Recovery:
+ * - Preserves `issued_at`, `hitown_inquiry_id`, `Idempotency-Key`, and exact raw request body bytes.
+ * - On timeout: queries GET /v1/hitown/inquiries/{hitown_inquiry_id}/status FIRST.
+ *   - If inquiry exists -> returns `delivered` with reconciled status (no duplicate POST).
+ *   - If 404 -> retries exact original bytes with the same `Idempotency-Key` ONLY if
+ *     `now - issued_at <= 5 minutes`; otherwise returns `INQUIRY_STALE`.
  */
-export async function niagaSubmitInquiry(
-  payload: NiagaSubmitInquiryRequest
-): Promise<NiagaSubmitInquiryResponse | NiagaSubmitInquiryError> {
-  if (isLiveMode()) {
-    const path = "/v1/hitown/inquiries";
-    const rawBody = JSON.stringify(payload);
-    try {
-      const res = await fetch(`${process.env.NIAGA_AI_API_BASE_URL}${path}`, {
-        method: "POST",
-        headers: buildSignedHeaders("POST", path, rawBody, payload.idempotency_key),
-        body: rawBody,
-      });
-      const json = await res.json().catch(() => ({}));
-      if (res.ok) {
-        return {
-          ok: true,
-          niaga_inquiry_id: json.niaga_inquiry_id || `ng_${payload.hitown_inquiry_id}`,
-          delivery_state: "delivered",
-          merchant_status: json.merchant_status || "submitted",
-          status_version: json.status_version || 1,
-          customer_visible_note: json.customer_visible_note || null,
-          received_at: json.received_at || new Date().toISOString(),
-        };
-      }
-      return {
-        ok: false,
-        error_code: (json.error_code as NiagaErrorCode) || "INTERNAL_ERROR",
-        delivery_state: res.status >= 500 ? "delivery_uncertain" : "delivery_failed",
-        http_status: res.status,
-        message: json.message || "Niaga AI rejected inquiry",
-      };
-    } catch {
-      return {
-        ok: false,
-        error_code: "DELIVERY_TIMEOUT",
-        delivery_state: "delivery_uncertain",
-        http_status: 504,
-        message: "Bridge timeout while delivering inquiry",
-      };
-    }
-  }
+export async function submitInquiryWithTimeoutRecovery(params: {
+  hitownInquiryId: string;
+  idempotencyKey: string;
+  issuedAtMs: number;
+  expectedSubtotalSen: number;
+  rawBodyBytes: Uint8Array;
+  transport: InquiryTransport;
+  nowMs?: () => number;
+}): Promise<NiagaSubmitInquiryResult> {
+  const nowFn = params.nowMs ?? (() => Date.now());
 
-  // --- Mock v1.1 contract execution ---
-  const cached = mockIdempotencyCache.get(payload.idempotency_key);
-  if (cached) {
-    return cached;
-  }
-
-  const outletData = await getOutletCatalog(payload.merchant_id, payload.outlet_id);
-  if (!outletData) {
+  const toError = (
+    status: number,
+    body: Record<string, unknown>,
+    retryAfterSeconds?: number
+  ): NiagaSubmitInquiryResultError => {
+    const parsed = parseErrorEnvelope(body, "INTERNAL_ERROR");
     return {
       ok: false,
-      error_code: "MERCHANT_NOT_ACCEPTING",
-      delivery_state: "delivery_failed",
-      http_status: 404,
-      message: "Outlet not found",
+      error_code: parsed.code,
+      delivery_state: status >= 500 ? "delivery_uncertain" : "delivery_failed",
+      http_status: status,
+      retryable: parsed.retryable || status === 429 || status >= 500,
+      retry_after_seconds: retryAfterSeconds,
+      details: parsed.details,
+      message: parsed.message,
     };
-  }
+  };
 
-  if (!outletData.outlet.accepting_inquiries) {
-    return {
-      ok: false,
-      error_code: "MERCHANT_NOT_ACCEPTING",
-      delivery_state: "delivery_failed",
-      http_status: 409,
-      message: "Outlet is not accepting inquiries",
-    };
-  }
-
-  // Validate item availability, price_sen integrity & option group constraints
-  for (const item of payload.items) {
-    const product = outletData.products.find((p) => p.id === item.product_id);
-    if (!product || !product.is_available) {
-      return {
-        ok: false,
-        error_code: "ITEM_UNAVAILABLE",
-        delivery_state: "delivery_failed",
-        http_status: 409,
-        message: `Item ${item.product_id} is unavailable`,
-      };
-    }
-    if (product.price_sen !== item.expected_unit_price_sen) {
-      return {
-        ok: false,
-        error_code: "PRICE_CHANGED",
-        delivery_state: "delivery_failed",
-        http_status: 409,
-        message: `Price changed for ${product.name.en}`,
-      };
-    }
-    // Validate selected option_ids still exist and are available
-    for (const selected of item.selected_options) {
-      const group = product.option_groups.find((g) => g.group_id === selected.group_id);
-      const option = group?.options.find((o) => o.option_id === selected.option_id);
-      if (!group || !group.is_available || !option || !option.is_available) {
-        return {
-          ok: false,
-          error_code: "INVALID_OPTIONS",
-          delivery_state: "delivery_failed",
-          http_status: 409,
-          message: `Option ${selected.option_id} is no longer available`,
-        };
-      }
-    }
-  }
-
-  // Optional deterministic QA simulation via customer_note keywords (non-intrusive for real users)
-  const noteLower = (payload.customer_note || "").toLowerCase();
-  if (noteLower.includes("[test:rate_limit]")) {
-    return {
-      ok: false,
-      error_code: "RATE_LIMIT_EXCEEDED",
-      delivery_state: "delivery_failed",
-      http_status: 429,
-      message: "Simulated rate limit exceeded",
-    };
-  }
-  if (noteLower.includes("[test:uncertain]")) {
-    const niagaId = `ng_${crypto.randomBytes(5).toString("hex")}`;
-    const res: NiagaSubmitInquiryResponse = {
-      ok: true,
-      niaga_inquiry_id: niagaId,
-      delivery_state: "delivery_uncertain",
-      merchant_status: "submitted",
-      status_version: 1,
-      customer_visible_note: null,
-      received_at: new Date().toISOString(),
-    };
-    mockIdempotencyCache.set(payload.idempotency_key, res);
-    return res;
-  }
-
-  const niagaInquiryId = `ng_${crypto.randomBytes(6).toString("hex")}`;
-  const now = new Date().toISOString();
-  const initialNote = outletData.outlet.is_open
-    ? null
-    : "Pre-order received! We will confirm your pickup slot when we open.";
-
-  const response: NiagaSubmitInquiryResponse = {
+  const toOk = (
+    status: 200 | 201,
+    receipt: NiagaInquiryAccepted,
+    attempts: number
+  ): NiagaSubmitInquiryResultOk => ({
     ok: true,
+    http_status: status,
+    niaga_inquiry_id: receipt.niaga_inquiry_id,
+    delivery_state: "delivered",
+    merchant_status: receipt.status,
+    status_version: receipt.status_version,
+    estimated_subtotal_sen: receipt.estimated_subtotal_sen,
+    merchant_contact: receipt.merchant_contact,
+    customer_visible_note: null,
+    created_at: receipt.created_at,
+    updated_at: receipt.updated_at,
+    attempts,
+  });
+
+  const first = await params.transport.postInquiry({
+    rawBodyBytes: params.rawBodyBytes,
+    idempotencyKey: params.idempotencyKey,
+  });
+
+  if (first.kind === "ok") {
+    return toOk(first.status, first.receipt, 1);
+  }
+  if (first.kind === "http_error") {
+    return toError(first.status, first.body, first.retryAfterSeconds);
+  }
+
+  // Timed out -> Query GET /v1/hitown/inquiries/{hitown_inquiry_id}/status FIRST
+  const statusCheck = await params.transport.getInquiryStatus({
+    hitownInquiryId: params.hitownInquiryId,
+  });
+
+  if (statusCheck.kind === "found") {
+    return {
+      ok: true,
+      http_status: 200,
+      niaga_inquiry_id: statusCheck.status.niaga_inquiry_id,
+      delivery_state: "delivered",
+      merchant_status: statusCheck.status.status,
+      status_version: statusCheck.status.status_version,
+      estimated_subtotal_sen: params.expectedSubtotalSen,
+      merchant_contact: { whatsapp: null, phone: null },
+      customer_visible_note: statusCheck.status.customer_visible_note,
+      created_at: statusCheck.status.updated_at,
+      updated_at: statusCheck.status.updated_at,
+      recovered_via_status: true,
+      attempts: 1,
+    };
+  }
+
+  if (statusCheck.kind === "error") {
+    return {
+      ok: false,
+      error_code: "DELIVERY_TIMEOUT",
+      delivery_state: "delivery_uncertain",
+      http_status: 504,
+      retryable: true,
+      message: "Inquiry delivery timed out and status check could not confirm receipt.",
+    };
+  }
+
+  // Status returned 404 (not created). Enforce 5-minute issued_at retry cutoff.
+  if (nowFn() - params.issuedAtMs > INQUIRY_RETRY_WINDOW_MS) {
+    return {
+      ok: false,
+      error_code: "INQUIRY_STALE",
+      delivery_state: "delivery_failed",
+      http_status: 422,
+      retryable: false,
+      message: "Inquiry exceeded the 5-minute retry window after timeout.",
+    };
+  }
+
+  // Retry exact original bytes with the same Idempotency-Key
+  const retry = await params.transport.postInquiry({
+    rawBodyBytes: params.rawBodyBytes,
+    idempotencyKey: params.idempotencyKey,
+  });
+
+  if (retry.kind === "ok") {
+    return toOk(retry.status, retry.receipt, 2);
+  }
+  if (retry.kind === "http_error") {
+    return toError(retry.status, retry.body, retry.retryAfterSeconds);
+  }
+
+  return {
+    ok: false,
+    error_code: "DELIVERY_TIMEOUT",
+    delivery_state: "delivery_uncertain",
+    http_status: 504,
+    retryable: true,
+    message: "Retry timed out; delivery state remains uncertain.",
+  };
+}
+
+function createGatewayInquiryTransport(): InquiryTransport {
+  const { baseUrl } = getGatewayConfig();
+  return {
+    async postInquiry({ rawBodyBytes, idempotencyKey }) {
+      try {
+        const res = await fetchWithTimeout(`${baseUrl}/v1/hitown/inquiries`, {
+          method: "POST",
+          headers: buildGatewayHeaders({
+            contentType: "application/json",
+            idempotencyKey,
+          }),
+          body: Buffer.from(rawBodyBytes),
+        });
+        const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+        if (res.status === 200 || res.status === 201) {
+          return {
+            kind: "ok",
+            status: res.status,
+            receipt: body as unknown as NiagaInquiryAccepted,
+          };
+        }
+        const ra = res.headers.get("Retry-After");
+        const retryAfterSeconds = ra ? Number.parseInt(ra, 10) : undefined;
+        return {
+          kind: "http_error",
+          status: res.status,
+          body,
+          retryAfterSeconds: Number.isFinite(retryAfterSeconds) ? retryAfterSeconds : undefined,
+        };
+      } catch {
+        return { kind: "timeout" };
+      }
+    },
+    async getInquiryStatus({ hitownInquiryId }) {
+      const result = await fetchGatewayInquiryStatus(hitownInquiryId);
+      return result;
+    },
+  };
+}
+
+export async function fetchGatewayInquiryStatus(
+  hitownInquiryId: string
+): Promise<
+  | { kind: "found"; status: NiagaInquiryStatus }
+  | { kind: "not_found" }
+  | { kind: "error"; status?: number; code?: NiagaErrorCode }
+> {
+  const { baseUrl, authToken } = getGatewayConfig();
+  if (!authToken) {
+    return { kind: "error", status: 503, code: "TEMPORARILY_UNAVAILABLE" };
+  }
+
+  const url = `${baseUrl}/v1/hitown/inquiries/${encodeURIComponent(hitownInquiryId)}/status`;
+  try {
+    const res = await fetchWithTimeout(url, {
+      method: "GET",
+      headers: buildGatewayHeaders(),
+    });
+    if (res.status === 404) {
+      return { kind: "not_found" };
+    }
+    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!res.ok) {
+      const parsed = parseErrorEnvelope(body, "TEMPORARILY_UNAVAILABLE");
+      return { kind: "error", status: res.status, code: parsed.code };
+    }
+    return { kind: "found", status: body as unknown as NiagaInquiryStatus };
+  } catch {
+    return { kind: "error", status: 503, code: "TEMPORARILY_UNAVAILABLE" };
+  }
+}
+
+// --- Mock-only local store (NEVER used when NIAGA_AI_MODE=live) ---
+const mockIdempotencyCache = new Map<
+  string,
+  { bodyHash: string; receipt: NiagaSubmitInquiryResultOk }
+>();
+const mockStatusStore = new Map<string, NiagaInquiryStatus>();
+
+export async function niagaSubmitInquiry(
+  submission: NiagaInquirySubmission,
+  idempotencyKey: string,
+  rawBodyBytes?: Uint8Array
+): Promise<NiagaSubmitInquiryResult> {
+  assertServerOnly();
+  const bytes = rawBodyBytes ?? new TextEncoder().encode(JSON.stringify(submission));
+  const issuedAtMs = Date.parse(submission.issued_at) || Date.now();
+
+  if (isLiveMode()) {
+    const { authToken } = getGatewayConfig();
+    if (!authToken) {
+      return {
+        ok: false,
+        error_code: "TEMPORARILY_UNAVAILABLE",
+        delivery_state: "delivery_failed",
+        http_status: 503,
+        retryable: true,
+        message: "Live gateway authentication token is not configured.",
+      };
+    }
+    return submitInquiryWithTimeoutRecovery({
+      hitownInquiryId: submission.hitown_inquiry_id,
+      idempotencyKey,
+      issuedAtMs,
+      expectedSubtotalSen: submission.expected_subtotal_sen,
+      rawBodyBytes: bytes,
+      transport: createGatewayInquiryTransport(),
+    });
+  }
+
+  // Mock mode ONLY (offline UI prototyping)
+  const bodyHash = crypto.createHash("sha256").update(bytes).digest("hex");
+  const cached = mockIdempotencyCache.get(idempotencyKey);
+  if (cached) {
+    if (cached.bodyHash !== bodyHash) {
+      return {
+        ok: false,
+        error_code: "IDEMPOTENCY_CONFLICT",
+        delivery_state: "delivery_failed",
+        http_status: 409,
+        retryable: false,
+        message: "Idempotency-Key already used with a different request payload.",
+      };
+    }
+    return { ...cached.receipt, http_status: 200 };
+  }
+
+  if (Date.now() - issuedAtMs > INQUIRY_RETRY_WINDOW_MS) {
+    return {
+      ok: false,
+      error_code: "INQUIRY_STALE",
+      delivery_state: "delivery_failed",
+      http_status: 422,
+      retryable: false,
+      message: "Inquiry exceeded the 5-minute validity window.",
+    };
+  }
+
+  const niagaInquiryId = `ngt_${crypto.randomBytes(6).toString("hex")}`;
+  const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+  const receipt: NiagaSubmitInquiryResultOk = {
+    ok: true,
+    http_status: 201,
     niaga_inquiry_id: niagaInquiryId,
     delivery_state: "delivered",
     merchant_status: "submitted",
     status_version: 1,
-    customer_visible_note: initialNote,
-    received_at: now,
+    estimated_subtotal_sen: submission.expected_subtotal_sen,
+    merchant_contact: { whatsapp: null, phone: null },
+    customer_visible_note: null,
+    created_at: nowIso,
+    updated_at: nowIso,
+    attempts: 1,
   };
 
-  mockIdempotencyCache.set(payload.idempotency_key, response);
-  mockStatusStore.set(niagaInquiryId, {
+  mockIdempotencyCache.set(idempotencyKey, { bodyHash, receipt });
+  mockStatusStore.set(submission.hitown_inquiry_id, {
+    hitown_inquiry_id: submission.hitown_inquiry_id,
     niaga_inquiry_id: niagaInquiryId,
-    hitown_inquiry_id: payload.hitown_inquiry_id,
-    merchant_status: "submitted",
+    merchant_id: submission.merchant_id,
+    outlet_id: submission.outlet_id,
+    status: "submitted",
     status_version: 1,
-    customer_visible_note: initialNote,
-    updated_at: now,
+    customer_visible_note: null,
+    updated_at: nowIso,
   });
 
-  return response;
+  return receipt;
 }
 
-/**
- * GET /v1/hitown/inquiries/:inquiry_id/status
- */
 export async function niagaGetInquiryStatus(
-  niagaInquiryId: string
-): Promise<NiagaInquiryStatusResponse | null> {
+  hitownInquiryId: string
+): Promise<NiagaInquiryStatus | null> {
+  assertServerOnly();
   if (isLiveMode()) {
-    const path = `/v1/hitown/inquiries/${encodeURIComponent(niagaInquiryId)}/status`;
-    const res = await fetch(`${process.env.NIAGA_AI_API_BASE_URL}${path}`, {
-      method: "GET",
-      headers: buildSignedHeaders("GET", path, ""),
-      cache: "no-store",
-    });
-    if (res.ok) return res.json();
-    return null;
+    const res = await fetchGatewayInquiryStatus(hitownInquiryId);
+    return res.kind === "found" ? res.status : null;
   }
-
-  return mockStatusStore.get(niagaInquiryId) || null;
+  return mockStatusStore.get(hitownInquiryId) || null;
 }

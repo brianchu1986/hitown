@@ -1,5 +1,7 @@
 export type Locale = "en" | "bm" | "zh";
 
+export type OpenApiLanguage = "en" | "ms" | "zh";
+
 export interface LocalizedText {
   en: string;
   bm: string;
@@ -26,17 +28,56 @@ export type MerchantInquiryStatus =
   | "expired";
 
 export type NiagaErrorCode =
+  | "INVALID_REQUEST"
+  | "INVALID_AUTHENTICATION"
+  | "INVALID_SIGNATURE"
+  | "REQUEST_EXPIRED"
+  | "MERCHANT_NOT_FOUND"
+  | "OUTLET_NOT_FOUND"
+  | "INQUIRY_NOT_FOUND"
+  | "REPLAY_DETECTED"
   | "PRICE_CHANGED"
   | "ITEM_UNAVAILABLE"
   | "MERCHANT_NOT_ACCEPTING"
+  | "IDEMPOTENCY_CONFLICT"
+  | "CATALOG_CHANGED"
+  | "EVENT_CONFLICT"
+  | "PAYLOAD_TOO_LARGE"
+  | "UNSUPPORTED_MEDIA_TYPE"
+  | "INVALID_PHONE"
+  | "INVALID_PRODUCT_OPTION"
+  | "UNSUPPORTED_FULFILLMENT"
+  | "INVALID_PICKUP_TIME"
+  | "INQUIRY_STALE"
+  | "RATE_LIMIT_EXCEEDED"
+  | "INTEGRATION_DISABLED"
+  | "TEMPORARILY_UNAVAILABLE"
   | "OUTLET_CLOSED"
   | "INVALID_OPTIONS"
-  | "RATE_LIMIT_EXCEEDED"
   | "DELIVERY_TIMEOUT"
   | "UNAUTHORIZED_TOKEN"
-  | "INQUIRY_NOT_FOUND"
   | "VALIDATION_ERROR"
   | "INTERNAL_ERROR";
+
+export interface V11ErrorDetail {
+  field?: string;
+  issue?: string;
+  item_id?: string;
+  group_id?: string;
+  previous_price_sen?: number;
+  current_price_sen?: number;
+  fulfillment_modes?: FulfillmentMode[];
+}
+
+export interface V11ErrorEnvelope {
+  error: {
+    code: NiagaErrorCode | string;
+    message: string;
+    retryable: boolean;
+    details?: V11ErrorDetail[];
+  };
+  request_id: string;
+}
 
 export interface Town {
   id: string;
@@ -83,6 +124,8 @@ export interface Outlet {
   area_label: string;
   is_open: boolean;
   accepting_inquiries: boolean;
+  next_open_at?: string | null;
+  catalog_version: string;
   fulfillment_modes: FulfillmentMode[];
   delivery_fee_type: DeliveryFeeType;
   delivery_note: LocalizedText;
@@ -114,6 +157,8 @@ export interface ProductOptionGroup {
   name: LocalizedText;
   min_selections: number;
   max_selections: number;
+  included_choices?: number;
+  extra_choice_price_sen?: number;
   is_available: boolean;
   sort_order: number;
   options: ProductOption[];
@@ -146,6 +191,7 @@ export interface ProductWithOutlet extends Product {
   fulfillment_modes: FulfillmentMode[];
   is_open: boolean;
   accepting_inquiries: boolean;
+  catalog_version: string;
 }
 
 export interface SelectedOptionSnapshot {
@@ -162,6 +208,7 @@ export interface RequestCartItem {
   product_name: LocalizedText;
   image_url: string;
   unit_price_sen: number;
+  extra_choice_surcharge_sen?: number;
   quantity: number;
   selected_options: SelectedOptionSnapshot[];
   item_note?: string;
@@ -173,6 +220,7 @@ export interface RequestCart {
   outlet_id: string;
   outlet_name: string;
   town_id: string;
+  catalog_version: string;
   fulfillment_modes: FulfillmentMode[];
   delivery_fee_type: DeliveryFeeType;
   delivery_note: LocalizedText;
@@ -192,16 +240,23 @@ export interface InquiryItemRecord {
   product_id: string;
   product_name_snapshot: string;
   unit_price_sen: number;
+  extra_choice_surcharge_sen?: number;
   quantity: number;
   selected_options: SelectedOptionSnapshot[];
   line_subtotal_sen: number;
   item_note?: string;
 }
 
+/**
+ * Full internal server-side inquiry record (contains consumer PII — NEVER return directly from public status APIs).
+ */
 export interface InquiryRecord {
   hitown_inquiry_id: string;
   niaga_inquiry_id?: string | null;
   idempotency_key: string;
+  catalog_version: string;
+  issued_at: string;
+  language: OpenApiLanguage;
   merchant_id: string;
   merchant_name: string;
   outlet_id: string;
@@ -216,9 +271,43 @@ export interface InquiryRecord {
   customer_note?: string | null;
   estimated_subtotal_sen: number;
   currency: "MYR";
+  pricing_status: "estimated";
+  payment_handled_by: "merchant";
+  delivery_fee_sen: null;
   privacy_notice_version: string;
   privacy_consented_at: string;
   marketing_opt_in: boolean;
+  delivery_state: DeliveryState;
+  merchant_status: MerchantInquiryStatus;
+  status_version: number;
+  customer_visible_note?: string | null;
+  last_error_code?: NiagaErrorCode | null;
+  items: InquiryItemRecord[];
+  status_history: InquiryStatusHistoryEntry[];
+  created_at: string;
+  updated_at: string;
+}
+
+/**
+ * Sanitized inquiry status returned to consumers — strictly omits customer_name,
+ * customer_phone_e164, customer_note, delivery_area_note, and private merchant notes.
+ */
+export interface PublicInquiryStatus {
+  hitown_inquiry_id: string;
+  niaga_inquiry_id?: string | null;
+  merchant_id: string;
+  merchant_name: string;
+  outlet_id: string;
+  outlet_name: string;
+  town_id: string;
+  contact_channels: ContactChannels;
+  fulfillment_mode: FulfillmentMode;
+  preferred_pickup_time?: string | null;
+  estimated_subtotal_sen: number;
+  currency: "MYR";
+  pricing_status: "estimated";
+  payment_handled_by: "merchant";
+  delivery_fee_sen: null;
   delivery_state: DeliveryState;
   merchant_status: MerchantInquiryStatus;
   status_version: number;

@@ -2,6 +2,11 @@
 
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { DICTIONARIES, type Dictionary } from "@/lib/i18n";
+import {
+  computeCartItemLineTotalSen,
+  computeExtraChoiceSurchargeSen,
+  normalizeTownId,
+} from "@/lib/pricing";
 import type {
   Locale,
   LocalGuestInquirySummary,
@@ -76,10 +81,10 @@ function makeCartLineId(productId: string, options: SelectedOptionSnapshot[], no
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [locale, setLocaleState] = useState<Locale>("en");
-  const [townId, setTownIdState] = useState<string>("batu-pahat");
+  const [townId, setTownIdState] = useState<string>("batu_pahat");
   const [cart, setCart] = useState<RequestCart | null>(null);
   const [guestInquiries, setGuestInquiries] = useState<LocalGuestInquirySummary[]>([]);
-  const [visitedOutletIds, setVisitedOutletIds] = useState<string[]>(["out_ah_ma_jalan_rahmat"]);
+  const [visitedOutletIds, setVisitedOutletIds] = useState<string[]>([]);
   const [pendingSwitch, setPendingSwitch] = useState<PendingSwitchRequest | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [hydrated, setHydrated] = useState(false);
@@ -92,7 +97,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setLocaleState(savedLocale);
       }
       const savedTown = localStorage.getItem(STORAGE_KEYS.townId);
-      if (savedTown) setTownIdState(savedTown);
+      if (savedTown) setTownIdState(normalizeTownId(savedTown));
 
       const savedCart = localStorage.getItem(STORAGE_KEYS.cart);
       if (savedCart) setCart(JSON.parse(savedCart));
@@ -168,7 +173,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const setTownId = useCallback((next: string) => {
-    setTownIdState(next);
+    setTownIdState(normalizeTownId(next));
   }, []);
 
   const commitAddItem = useCallback(
@@ -181,12 +186,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       itemNote?: string;
     }) => {
       const lineId = makeCartLineId(params.product.id, params.selectedOptions, params.itemNote);
+      const extraChoiceSurchargeSen = computeExtraChoiceSurchargeSen(
+        params.product.option_groups,
+        params.selectedOptions
+      );
       const newItem: RequestCartItem = {
         cart_line_id: lineId,
         product_id: params.product.id,
         product_name: params.product.name,
         image_url: params.product.image_url,
         unit_price_sen: params.product.price_sen,
+        extra_choice_surcharge_sen: extraChoiceSurchargeSen,
         quantity: params.quantity,
         selected_options: params.selectedOptions,
         item_note: params.itemNote?.trim() || undefined,
@@ -199,7 +209,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             merchant_name: params.merchant.merchant_name,
             outlet_id: params.outlet.id,
             outlet_name: params.outlet.outlet_name,
-            town_id: params.outlet.town_id,
+            town_id: normalizeTownId(params.outlet.town_id),
+            catalog_version: params.outlet.catalog_version,
             fulfillment_modes: params.outlet.fulfillment_modes,
             delivery_fee_type: params.outlet.delivery_fee_type,
             delivery_note: params.outlet.delivery_note,
@@ -331,10 +342,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const cartSubtotalSen = useMemo(() => {
     if (!cart) return 0;
-    return cart.items.reduce((sum, item) => {
-      const optDelta = item.selected_options.reduce((s, o) => s + o.price_delta_sen, 0);
-      return sum + (item.unit_price_sen + optDelta) * item.quantity;
-    }, 0);
+    return cart.items.reduce((sum, item) => sum + computeCartItemLineTotalSen(item), 0);
   }, [cart]);
 
   const t = DICTIONARIES[locale];

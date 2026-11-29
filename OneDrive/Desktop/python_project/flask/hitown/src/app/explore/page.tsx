@@ -5,7 +5,7 @@ import { getCatalogData } from "@/lib/catalog";
 export const dynamic = "force-dynamic";
 
 export default async function ExplorePage() {
-  const catalog = await getCatalogData({ townId: "batu-pahat" });
+  const catalog = await getCatalogData({ townId: "batu_pahat" });
 
   return (
     <Suspense fallback={<div className="min-h-dvh bg-[#FFF7E8]" />}>

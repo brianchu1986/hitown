@@ -9,7 +9,7 @@ import type {
 
 export const SEED_TOWNS: Town[] = [
   {
-    id: "batu-pahat",
+    id: "batu_pahat",
     name: { en: "Batu Pahat", bm: "Batu Pahat", zh: "峇株巴辖" },
     state: "Johor",
     is_active: true,
@@ -17,7 +17,7 @@ export const SEED_TOWNS: Town[] = [
     sort_order: 1,
   },
   {
-    id: "yong-peng",
+    id: "yong_peng",
     name: { en: "Yong Peng", bm: "Yong Peng", zh: "永平" },
     state: "Johor",
     is_active: true,
@@ -83,7 +83,7 @@ export const SEED_CATEGORIES: Category[] = [
 export const SEED_EDITORIAL_COLLECTIONS: EditorialCollection[] = [
   {
     id: "col_morning_rituals_bp",
-    town_id: "batu-pahat",
+    town_id: "batu_pahat",
     eyebrow: {
       en: "Neighborhood Guide · Batu Pahat",
       bm: "Panduan Kejiranan · Batu Pahat",
@@ -212,12 +212,13 @@ export const SEED_OUTLETS: Outlet[] = [
   {
     id: "out_ah_ma_jalan_rahmat",
     merchant_id: "mrc_ah_ma_kopitiam",
-    town_id: "batu-pahat",
+    town_id: "batu_pahat",
     outlet_name: "Jalan Rahmat Heritage Corner",
     address_line: "42, Jalan Rahmat, 83000 Batu Pahat, Johor",
     area_label: "Jalan Rahmat · Town Center",
     is_open: true,
     accepting_inquiries: true,
+    catalog_version: "cat_seed_v1",
     fulfillment_modes: ["self_pickup", "merchant_delivery"],
     delivery_fee_type: "merchant_quote",
     delivery_note: {
@@ -237,12 +238,13 @@ export const SEED_OUTLETS: Outlet[] = [
   {
     id: "out_bp_bakery_flora",
     merchant_id: "mrc_bp_artisan_bakery",
-    town_id: "batu-pahat",
+    town_id: "batu_pahat",
     outlet_name: "Taman Flora Utama Bakehouse",
     address_line: "18, Jalan Flora Utama 4, 83000 Batu Pahat, Johor",
     area_label: "Taman Flora Utama",
     is_open: true,
     accepting_inquiries: true,
+    catalog_version: "cat_seed_v1",
     fulfillment_modes: ["self_pickup", "merchant_delivery"],
     delivery_fee_type: "merchant_quote",
     delivery_note: {
@@ -262,12 +264,13 @@ export const SEED_OUTLETS: Outlet[] = [
   {
     id: "out_taman_indah_fruit_main",
     merchant_id: "mrc_taman_indah_fruit",
-    town_id: "batu-pahat",
+    town_id: "batu_pahat",
     outlet_name: "Taman Indah Corner Stall",
     address_line: "9, Jalan Indah 2, Taman Indah, 83000 Batu Pahat, Johor",
     area_label: "Taman Indah",
     is_open: true,
     accepting_inquiries: true,
+    catalog_version: "cat_seed_v1",
     fulfillment_modes: ["self_pickup", "merchant_delivery"],
     delivery_fee_type: "merchant_quote",
     delivery_note: {
@@ -287,12 +290,13 @@ export const SEED_OUTLETS: Outlet[] = [
   {
     id: "out_pak_ali_penggaram",
     merchant_id: "mrc_warung_pak_ali",
-    town_id: "batu-pahat",
+    town_id: "batu_pahat",
     outlet_name: "Jalan Penggaram Kitchen",
     address_line: "77, Jalan Penggaram, 83000 Batu Pahat, Johor",
     area_label: "Jalan Penggaram",
     is_open: true,
     accepting_inquiries: true,
+    catalog_version: "cat_seed_v1",
     fulfillment_modes: ["self_pickup", "merchant_delivery"],
     delivery_fee_type: "merchant_quote",
     delivery_note: {
@@ -312,12 +316,13 @@ export const SEED_OUTLETS: Outlet[] = [
   {
     id: "out_rumah_kraf_rugayah",
     merchant_id: "mrc_rumah_kraf_bp",
-    town_id: "batu-pahat",
+    town_id: "batu_pahat",
     outlet_name: "Jalan Rugayah Studio",
     address_line: "12A, Jalan Rugayah, 83000 Batu Pahat, Johor",
     area_label: "Jalan Rugayah · Old Town",
     is_open: false,
     accepting_inquiries: true,
+    catalog_version: "cat_seed_v1",
     fulfillment_modes: ["self_pickup"],
     delivery_fee_type: "not_applicable",
     delivery_note: {
@@ -341,7 +346,7 @@ export const SEED_PRODUCTS: Product[] = [
     id: "prd_ahma_kopi_cham_peng",
     merchant_id: "mrc_ah_ma_kopitiam",
     outlet_id: "out_ah_ma_jalan_rahmat",
-    town_id: "batu-pahat",
+    town_id: "batu_pahat",
     category_id: "coffee-tea",
     catalog_section: "Signature Kopi",
     name: {
@@ -430,7 +435,7 @@ export const SEED_PRODUCTS: Product[] = [
     id: "prd_ahma_kaya_toast",
     merchant_id: "mrc_ah_ma_kopitiam",
     outlet_id: "out_ah_ma_jalan_rahmat",
-    town_id: "batu-pahat",
+    town_id: "batu_pahat",
     category_id: "coffee-tea",
     catalog_section: "Charcoal Toasts",
     name: {
@@ -484,7 +489,7 @@ export const SEED_PRODUCTS: Product[] = [
     id: "prd_ahma_morning_set",
     merchant_id: "mrc_ah_ma_kopitiam",
     outlet_id: "out_ah_ma_jalan_rahmat",
-    town_id: "batu-pahat",
+    town_id: "batu_pahat",
     category_id: "coffee-tea",
     catalog_section: "Morning Sets",
     name: {
@@ -551,7 +556,7 @@ export const SEED_PRODUCTS: Product[] = [
     id: "prd_bakery_pandan_bun",
     merchant_id: "mrc_bp_artisan_bakery",
     outlet_id: "out_bp_bakery_flora",
-    town_id: "batu-pahat",
+    town_id: "batu_pahat",
     category_id: "bakery",
     catalog_section: "Morning Pastries",
     name: {
@@ -577,7 +582,7 @@ export const SEED_PRODUCTS: Product[] = [
     id: "prd_bakery_croissant_box",
     merchant_id: "mrc_bp_artisan_bakery",
     outlet_id: "out_bp_bakery_flora",
-    town_id: "batu-pahat",
+    town_id: "batu_pahat",
     category_id: "bakery",
     catalog_section: "Pastry Boxes",
     name: {
@@ -608,7 +613,7 @@ export const SEED_PRODUCTS: Product[] = [
     id: "prd_bakery_country_sourdough",
     merchant_id: "mrc_bp_artisan_bakery",
     outlet_id: "out_bp_bakery_flora",
-    town_id: "batu-pahat",
+    town_id: "batu_pahat",
     category_id: "bakery",
     catalog_section: "Sourdough Loaves",
     name: {
@@ -634,7 +639,7 @@ export const SEED_PRODUCTS: Product[] = [
     id: "prd_fruit_johor_cut_box",
     merchant_id: "mrc_taman_indah_fruit",
     outlet_id: "out_taman_indah_fruit_main",
-    town_id: "batu-pahat",
+    town_id: "batu_pahat",
     category_id: "groceries",
     catalog_section: "Ready-to-Eat Boxes",
     name: {
@@ -684,7 +689,7 @@ export const SEED_PRODUCTS: Product[] = [
     id: "prd_fruit_family_basket",
     merchant_id: "mrc_taman_indah_fruit",
     outlet_id: "out_taman_indah_fruit_main",
-    town_id: "batu-pahat",
+    town_id: "batu_pahat",
     category_id: "groceries",
     catalog_section: "Family Packs",
     name: {
@@ -715,7 +720,7 @@ export const SEED_PRODUCTS: Product[] = [
     id: "prd_pakali_mee_rebus",
     merchant_id: "mrc_warung_pak_ali",
     outlet_id: "out_pak_ali_penggaram",
-    town_id: "batu-pahat",
+    town_id: "batu_pahat",
     category_id: "local-eats",
     catalog_section: "Johor Signatures",
     name: {
@@ -812,7 +817,7 @@ export const SEED_PRODUCTS: Product[] = [
     id: "prd_pakali_nasi_lemak_ayam",
     merchant_id: "mrc_warung_pak_ali",
     outlet_id: "out_pak_ali_penggaram",
-    town_id: "batu-pahat",
+    town_id: "batu_pahat",
     category_id: "local-eats",
     catalog_section: "Rice Specialties",
     name: {
@@ -843,7 +848,7 @@ export const SEED_PRODUCTS: Product[] = [
     id: "prd_kraf_pandan_candle",
     merchant_id: "mrc_rumah_kraf_bp",
     outlet_id: "out_rumah_kraf_rugayah",
-    town_id: "batu-pahat",
+    town_id: "batu_pahat",
     category_id: "lifestyle",
     catalog_section: "Home Scents",
     name: {
@@ -869,7 +874,7 @@ export const SEED_PRODUCTS: Product[] = [
     id: "prd_kraf_kopi_mug",
     merchant_id: "mrc_rumah_kraf_bp",
     outlet_id: "out_rumah_kraf_rugayah",
-    town_id: "batu-pahat",
+    town_id: "batu_pahat",
     category_id: "lifestyle",
     catalog_section: "Tableware",
     name: {

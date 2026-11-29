@@ -4,6 +4,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { Minus, Plus, X, Check } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
 import { formatMYR, pickLocalized } from "@/lib/i18n";
+import { computeExtraChoiceSurchargeSen } from "@/lib/pricing";
 import type { Merchant, Outlet, Product, SelectedOptionSnapshot } from "@/types/hitown";
 
 interface CustomizationModalProps {
@@ -78,7 +79,11 @@ export function CustomizationModal({
   if (!product) return null;
 
   const optionsDeltaSen = selectedSnapshots.reduce((s, o) => s + o.price_delta_sen, 0);
-  const totalSen = (product.price_sen + optionsDeltaSen) * quantity;
+  const extraChoiceSurchargeSen = computeExtraChoiceSurchargeSen(
+    product.option_groups,
+    selectedSnapshots
+  );
+  const totalSen = (product.price_sen + optionsDeltaSen + extraChoiceSurchargeSen) * quantity;
 
   const toggleOption = (groupId: string, optionId: string, maxSelections: number) => {
     setSelections((prev) => {

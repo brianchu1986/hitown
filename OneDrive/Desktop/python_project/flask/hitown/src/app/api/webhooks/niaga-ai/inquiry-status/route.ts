@@ -1,63 +1,114 @@
+import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { applyInquiryStatusUpdate } from "@/lib/inquiry-store";
-import { verifyNiagaWebhookSignature } from "@/lib/niaga-client";
+
+const MAX_WEBHOOK_BODY_BYTES = 4 * 1024; // 4 KiB
 
 const webhookSchema = z.object({
-  event_id: z.string().min(1),
+  schema_version: z.literal("1.1").optional(),
+  event_id: z.string().min(1).max(80),
   event_type: z.literal("inquiry.status_updated"),
-  hitown_inquiry_id: z.string().optional(),
-  niaga_inquiry_id: z.string().optional(),
-  merchant_status: z.enum([
-    "submitted",
-    "contacted",
-    "confirmed",
-    "completed",
-    "cancelled",
-    "expired",
-  ]),
+  hitown_inquiry_id: z.string().min(1).max(80).optional(),
+  niaga_inquiry_id: z.string().min(1).max(80).optional(),
+  merchant_id: z.string().min(1).max(80).optional(),
+  outlet_id: z.string().min(1).max(80).optional(),
+  status: z
+    .enum(["submitted", "contacted", "confirmed", "completed", "cancelled", "expired"])
+    .optional(),
+  merchant_status: z
+    .enum(["submitted", "contacted", "confirmed", "completed", "cancelled", "expired"])
+    .optional(),
   status_version: z.number().int().min(1),
-  customer_visible_note: z.string().max(500).nullable().optional(),
-  occurred_at: z.string().optional(),
+  customer_visible_note: z.string().max(120).nullable().optional(),
+  reason_code: z
+    .enum(["merchant_cancelled", "customer_requested", "expired_unconfirmed"])
+    .nullable()
+    .optional(),
+  updated_at: z.string().optional(),
 });
 
+function errorEnvelope(status: number, code: string, message: string, retryable = false) {
+  const requestId = `req_${crypto.randomBytes(8).toString("hex")}`;
+  return NextResponse.json(
+    {
+      error: { code, message, retryable },
+      request_id: requestId,
+    },
+    { status, headers: { "X-Request-Id": requestId, "Cache-Control": "no-store" } }
+  );
+}
+
+function verifyInternalGatewayToken(authHeader: string | null): boolean {
+  const expected = process.env.HITOWN_INTERNAL_WEBHOOK_TOKEN;
+  if (!expected || !authHeader || !authHeader.startsWith("Bearer ")) {
+    return false;
+  }
+  const provided = authHeader.slice("Bearer ".length).trim();
+  const a = crypto.createHash("sha256").update(expected).digest();
+  const b = crypto.createHash("sha256").update(provided).digest();
+  return expected.length === provided.length && crypto.timingSafeEqual(a, b);
+}
+
 /**
- * Signed Webhook Receiver for Niaga AI v1.1
+ * Internal Webhook Sync Receiver for Hi!Town
  * POST /api/webhooks/niaga-ai/inquiry-status
+ *
+ * Kept disabled while status polling is active (`HITOWN_WEBHOOKS_ENABLED !== "true"`).
+ * When enabled, only accepts pre-verified forwards from hitown-edge-gateway carrying
+ * `Authorization: Bearer <HITOWN_INTERNAL_WEBHOOK_TOKEN>` (HMAC verification is handled by the Worker).
  */
 export async function POST(request: NextRequest) {
-  const rawBody = await request.text();
-  const signatureHeader = request.headers.get("X-Niaga-Signature");
-  const timestampHeader = request.headers.get("X-Niaga-Timestamp");
-
-  const signatureValid = verifyNiagaWebhookSignature(rawBody, signatureHeader, timestampHeader);
-  if (!signatureValid) {
-    return NextResponse.json(
-      { error: "Invalid webhook signature" },
-      { status: 401 }
+  if (process.env.HITOWN_WEBHOOKS_ENABLED !== "true") {
+    return errorEnvelope(
+      503,
+      "INTEGRATION_DISABLED",
+      "Webhook delivery is disabled; status reconciliation uses polling.",
+      false
     );
+  }
+
+  const contentType = request.headers.get("Content-Type") || "";
+  if (contentType.split(";")[0]?.trim().toLowerCase() !== "application/json") {
+    return errorEnvelope(415, "UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json.");
+  }
+
+  const rawBuffer = Buffer.from(await request.arrayBuffer());
+  if (rawBuffer.byteLength > MAX_WEBHOOK_BODY_BYTES) {
+    return errorEnvelope(413, "PAYLOAD_TOO_LARGE", "Webhook payload exceeds 4 KiB limit.");
+  }
+
+  if (!verifyInternalGatewayToken(request.headers.get("Authorization"))) {
+    return errorEnvelope(401, "INVALID_AUTHENTICATION", "Unauthorized webhook forwarder.");
   }
 
   let json: unknown;
   try {
-    json = JSON.parse(rawBody);
+    json = JSON.parse(rawBuffer.toString("utf8"));
   } catch {
-    return NextResponse.json({ error: "Malformed JSON body" }, { status: 400 });
+    return errorEnvelope(400, "INVALID_REQUEST", "Malformed JSON body.");
   }
 
   const parsed = webhookSchema.safeParse(json);
-  if (!parsed.success || (!parsed.data.hitown_inquiry_id && !parsed.data.niaga_inquiry_id)) {
-    return NextResponse.json(
-      { error: "Invalid webhook payload", details: parsed.success ? null : parsed.error.flatten() },
-      { status: 400 }
-    );
+  const nextStatus = parsed.success ? parsed.data.status || parsed.data.merchant_status : undefined;
+  if (
+    !parsed.success ||
+    !nextStatus ||
+    (!parsed.data.hitown_inquiry_id && !parsed.data.niaga_inquiry_id)
+  ) {
+    return errorEnvelope(400, "INVALID_REQUEST", "Invalid webhook payload.");
   }
 
   const data = parsed.data;
+  const headerEventId = request.headers.get("X-Event-Id");
+  if (headerEventId && headerEventId !== data.event_id) {
+    return errorEnvelope(400, "INVALID_REQUEST", "X-Event-Id does not match payload event_id.");
+  }
+
   const result = await applyInquiryStatusUpdate({
     hitownInquiryId: data.hitown_inquiry_id,
     niagaInquiryId: data.niaga_inquiry_id,
-    merchantStatus: data.merchant_status,
+    merchantStatus: nextStatus,
     statusVersion: data.status_version,
     customerVisibleNote: data.customer_visible_note,
     deliveryState: "delivered",
@@ -67,9 +118,15 @@ export async function POST(request: NextRequest) {
     signatureValid: true,
   });
 
-  return NextResponse.json({
-    received: true,
-    applied: result.applied,
-    reason: result.reason || null,
+  if (result.outcome === "staged_unknown") {
+    return NextResponse.json(
+      { accepted: true, staged: true, event_id: data.event_id },
+      { status: 202, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  return new NextResponse(null, {
+    status: 204,
+    headers: { "Cache-Control": "no-store" },
   });
 }
