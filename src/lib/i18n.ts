@@ -189,6 +189,66 @@ export interface Dictionary {
     aboutTitle: string;
     aboutBody: string;
   };
+  merchant: {
+    ctaLabel: string;
+    meCardBadge: string;
+    meCardTitle: string;
+    meCardDesc: string;
+    meCardCta: string;
+    homeBannerBadge: string;
+    homeBannerTitle: string;
+    homeBannerDesc: string;
+    homeBannerCta: string;
+    emptyTownPrompt: (townName: string) => string;
+    emptyTownComingSoonPrompt: (townName: string) => string;
+    emptyTownCta: string;
+    pageBadge: string;
+    heroTitle: string;
+    heroSubtitle: string;
+    heroPrimaryCta: string;
+    heroSecondaryCta: string;
+    townSectionTitle: string;
+    townLiveNotice: (townName: string) => string;
+    townComingSoonNotice: (townName: string) => string;
+    townPickerHint: string;
+    benefitsTitle: string;
+    benefitsSubtitle: string;
+    benefits: Array<{
+      id: string;
+      title: string;
+      description: string;
+    }>;
+    termsNoteTitle: string;
+    termsNoteBody: string;
+    pathsTitle: string;
+    pathsSubtitle: string;
+    newMerchantBadge: string;
+    newMerchantTitle: string;
+    newMerchantDesc: string;
+    newMerchantCta: string;
+    newMerchantExternalHint: (townName: string) => string;
+    newMerchantConfirmNote: string;
+    existingMerchantBadge: string;
+    existingMerchantTitle: string;
+    existingMerchantDesc: string;
+    existingMerchantSteps: string[];
+    existingMerchantSecurityNote: string;
+    howItWorksTitle: string;
+    howItWorksSubtitle: string;
+    howItWorksSteps: Array<{
+      title: string;
+      description: string;
+    }>;
+    faqTitle: string;
+    faqSubtitle: string;
+    faqs: Array<{
+      question: string;
+      answer: string;
+    }>;
+    bottomCtaTitle: string;
+    bottomCtaSubtitle: string;
+    bottomBackHome: string;
+  };
   deliveryStates: Record<DeliveryState, { label: string; description: string }>;
   merchantStatuses: Record<MerchantInquiryStatus, { label: string; description: string }>;
   errors: Record<NiagaErrorCode, string>;
@@ -376,6 +436,154 @@ const en: Dictionary = {
     aboutTitle: "About Hi!Town",
     aboutBody:
       "Hi!Town connects Malaysian town communities with beloved neighborhood shops. Shop Local. Live Local.",
+  },
+  merchant: {
+    ctaLabel: "Become a Merchant",
+    meCardBadge: "0% Hi!Town Commission",
+    meCardTitle: "Own a local shop in town?",
+    meCardDesc:
+      "Connect your Niaga AI catalog to Hi!Town so nearby customers can discover your menu and send inquiries directly.",
+    meCardCta: "Become a Merchant",
+    homeBannerBadge: "For Local Shops",
+    homeBannerTitle: "List your neighborhood shop on Hi!Town",
+    homeBannerDesc:
+      "0% Hi!Town marketplace transaction commission. Manage your menu in Niaga AI and arrange payment & pickup directly with locals.",
+    homeBannerCta: "Become a Merchant",
+    emptyTownPrompt: (townName) =>
+      `Run a shop in ${townName}? Be among the first local merchants to publish on Hi!Town.`,
+    emptyTownComingSoonPrompt: (townName) =>
+      `Own a shop in ${townName}? Register early via Niaga AI as we prepare to open your town.`,
+    emptyTownCta: "Become a Merchant",
+    pageBadge: "Hi!Town for Local Merchants",
+    heroTitle: "Your shop. Your town. More opportunities.",
+    heroSubtitle:
+      "Hi!Town helps neighborhood shops, cafes, bakeries, and local makers get discovered by nearby residents—while keeping your existing Niaga AI workspace as the single place you manage products and inquiries.",
+    heroPrimaryCta: "Register my business",
+    heroSecondaryCta: "Already using Niaga AI?",
+    townSectionTitle: "Choose your shop's town",
+    townLiveNotice: (townName) =>
+      `${townName} is our live launch town. Eligible shops with a published Hi!Town channel in Niaga AI can appear here directly.`,
+    townComingSoonNotice: (townName) =>
+      `${townName} is not live for public browsing yet. Local shops can still register via Niaga AI ahead of rollout—outlets appear once your town opens and eligibility rules are met.`,
+    townPickerHint: "Your selected town will be included in the Niaga AI registration link below.",
+    benefitsTitle: "Why local merchants join Hi!Town",
+    benefitsSubtitle: "Simple local discovery without a second system to maintain",
+    benefits: [
+      {
+        id: "zero-commission",
+        title: "0% Hi!Town transaction commission",
+        description:
+          "Hi!Town charges 0% marketplace transaction commission on customer inquiries sent through the app.",
+      },
+      {
+        id: "local-discovery",
+        title: "Local product & shop discovery",
+        description:
+          "Help nearby town residents browse your dishes, baked goods, produce, or everyday items right from their phone.",
+      },
+      {
+        id: "single-catalog",
+        title: "Menu managed in Niaga AI",
+        description:
+          "Update items, prices, options, and availability once in Niaga AI—no duplicate product-management system needed.",
+      },
+      {
+        id: "cashier-inquiries",
+        title: "Inquiries handled in Niaga AI Cashier",
+        description:
+          "Incoming Hi!Town customer inquiries go straight to your Niaga AI Cashier workflow so your team can respond promptly.",
+      },
+      {
+        id: "direct-arrangement",
+        title: "Direct payment & pickup or delivery",
+        description:
+          "Confirm final details, collect payment, and arrange self-pickup or merchant delivery directly with your customer.",
+      },
+    ],
+    termsNoteTitle: "Good to know",
+    termsNoteBody:
+      "Hi!Town charges 0% marketplace transaction commission. Standard Niaga AI subscription terms and outlet eligibility/publication rules apply. Hi!Town does not guarantee sales volume or offer free Niaga AI subscriptions.",
+    pathsTitle: "Two ways to get started",
+    pathsSubtitle: "Pick the path that matches your shop today",
+    newMerchantBadge: "New to Niaga AI",
+    newMerchantTitle: "Register my business",
+    newMerchantDesc:
+      "Don't have a Niaga AI merchant account yet? Create your business workspace on Niaga AI first, then set up your catalog and Hi!Town sales channel.",
+    newMerchantCta: "Register my business",
+    newMerchantExternalHint: (townName) => `Opens niagaai.my in a new tab (${townName})`,
+    newMerchantConfirmNote:
+      "Business registration, account setup, and town parameter handling are confirmed directly by Niaga AI.",
+    existingMerchantBadge: "Existing Niaga AI Merchant",
+    existingMerchantTitle: "Already using Niaga AI? Activate Hi!Town",
+    existingMerchantDesc:
+      "No new account needed. Enable Hi!Town directly inside your existing Niaga AI merchant workspace:",
+    existingMerchantSteps: [
+      "Sign in to your existing Niaga AI merchant workspace.",
+      "Open Admin → Selling Methods.",
+      "Select and configure the Hi!Town sales channel.",
+      "Choose your participating outlet and products to display.",
+      "Review and approve your public contact details (phone / WhatsApp).",
+      "Publish your outlet once eligible so locals can find you on Hi!Town.",
+    ],
+    existingMerchantSecurityNote:
+      "For your security, never enter your Niaga AI password inside Hi!Town. All merchant login, catalog edits, and publication settings stay inside Niaga AI.",
+    howItWorksTitle: "How it works",
+    howItWorksSubtitle: "From setup to local customer inquiries in 3 steps",
+    howItWorksSteps: [
+      {
+        title: "Register or connect in Niaga AI",
+        description:
+          "Sign up as a new business on Niaga AI or activate the Hi!Town channel in your existing Niaga AI workspace.",
+      },
+      {
+        title: "Set up & publish your products",
+        description:
+          "Pick the outlet, menu items, hours, and public contact details you want to publish from your Niaga AI catalog.",
+      },
+      {
+        title: "Receive local customer inquiries",
+        description:
+          "Customer inquiries arrive in Niaga AI Cashier. Confirmation, payment, and self-pickup or delivery are arranged directly between you and the customer.",
+      },
+    ],
+    faqTitle: "Frequently asked questions",
+    faqSubtitle: "Clear answers before you join",
+    faqs: [
+      {
+        question: "Does Hi!Town charge a transaction commission?",
+        answer:
+          "No. Hi!Town charges 0% marketplace transaction commission on customer inquiries. Standard Niaga AI subscription terms and outlet eligibility rules still apply.",
+      },
+      {
+        question: "Do I need a Niaga AI account to list on Hi!Town?",
+        answer:
+          "Yes. Niaga AI is the single source of truth for merchant accounts, outlets, catalogs, pricing, availability, and Cashier inquiry handling—so you never have to manage two separate product lists.",
+      },
+      {
+        question: "I already use Niaga AI. How do I join Hi!Town?",
+        answer:
+          "Sign in to your existing Niaga AI merchant workspace, go to Admin → Selling Methods, configure the Hi!Town sales channel, select your outlet and products, approve your public contact details, and publish your outlet when eligible.",
+      },
+      {
+        question: "How do I receive and reply to customer inquiries?",
+        answer:
+          "Inquiries submitted on Hi!Town are delivered into Niaga AI Cashier. From there, your team can review the request and follow up directly with the customer.",
+      },
+      {
+        question: "How are payment and delivery handled?",
+        answer:
+          "Payment and self-pickup or merchant delivery are arranged directly between you and the customer. Hi!Town does not process online payments, hold merchant funds, or force third-party delivery couriers.",
+      },
+      {
+        question: "Which towns are supported?",
+        answer:
+          "Hi!Town launches first in Batu Pahat, Johor. Local shops in nearby Johor towns such as Yong Peng, Kluang, and Muar can register early via Niaga AI, and outlets will appear publicly once their town launches and publication requirements are met.",
+      },
+    ],
+    bottomCtaTitle: "Ready to welcome more neighbors?",
+    bottomCtaSubtitle:
+      "Start your business setup on Niaga AI or activate Hi!Town from Selling Methods in your existing workspace.",
+    bottomBackHome: "Back to Hi!Town Home",
   },
   deliveryStates: {
     pending_delivery: {
@@ -661,6 +869,154 @@ const bm: Dictionary = {
     aboutBody:
       "Hi!Town menghubungkan komuniti bandar Malaysia dengan peniaga kejiranan tersayang. Beli Lokal. Sokong Lokal.",
   },
+  merchant: {
+    ctaLabel: "Sertai Sebagai Peniaga",
+    meCardBadge: "0% Komisen Hi!Town",
+    meCardTitle: "Ada kedai tempatan di bandar ini?",
+    meCardDesc:
+      "Sambungkan katalog Niaga AI anda ke Hi!Town supaya pelanggan berhampiran mudah menemui menu anda dan menghantar permintaan terus.",
+    meCardCta: "Sertai Sebagai Peniaga",
+    homeBannerBadge: "Untuk Peniaga Lokal",
+    homeBannerTitle: "Senaraikan kedai kejiranan anda di Hi!Town",
+    homeBannerDesc:
+      "0% komisen transaksi pasaran Hi!Town. Urus menu anda di Niaga AI serta atur bayaran dan pengambilan terus bersama pelanggan.",
+    homeBannerCta: "Sertai Sebagai Peniaga",
+    emptyTownPrompt: (townName) =>
+      `Memiliki kedai di ${townName}? Jadilah antara peniaga tempatan terawal yang muncul di Hi!Town.`,
+    emptyTownComingSoonPrompt: (townName) =>
+      `Ada kedai di ${townName}? Daftar awal melalui Niaga AI sementara kami membuat persediaan untuk bandar anda.`,
+    emptyTownCta: "Sertai Sebagai Peniaga",
+    pageBadge: "Hi!Town untuk Peniaga Lokal",
+    heroTitle: "Kedai anda. Bandar anda. Lebih banyak peluang.",
+    heroSubtitle:
+      "Hi!Town membantu kedai kejiranan, kafe, bakeri dan usahawan tempatan ditemui oleh penduduk sekitar—sambil mengekalkan ruang kerja Niaga AI anda sebagai satu-satunya tempat mengurus produk dan pertanyaan.",
+    heroPrimaryCta: "Daftar perniagaan saya",
+    heroSecondaryCta: "Sudah guna Niaga AI?",
+    townSectionTitle: "Pilih bandar kedai anda",
+    townLiveNotice: (townName) =>
+      `${townName} ialah bandar pelancaran aktif kami. Kedai yang layak dan menerbitkan saluran Hi!Town di Niaga AI boleh dipaparkan terus di sini.`,
+    townComingSoonNotice: (townName) =>
+      `${townName} belum dibuka untuk paparan awam lagi. Peniaga tempatan masih boleh mendaftar awal melalui Niaga AI—cawangan akan dipaparkan apabila bandar dibuka dan syarat kelayakan dipenuhi.`,
+    townPickerHint: "Bandar pilihan anda akan disertakan dalam pautan pendaftaran Niaga AI di bawah.",
+    benefitsTitle: "Mengapa peniaga lokal menyertai Hi!Town",
+    benefitsSubtitle: "Penemuan tempatan yang ringkas tanpa sistem produk berganda",
+    benefits: [
+      {
+        id: "zero-commission",
+        title: "0% komisen transaksi Hi!Town",
+        description:
+          "Hi!Town mengenakan 0% komisen transaksi pasaran ke atas permintaan pelanggan yang dihantar melalui aplikasi.",
+      },
+      {
+        id: "local-discovery",
+        title: "Penemuan produk & kedai setempat",
+        description:
+          "Mudahkan warga bandar berhampiran melihat hidangan, roti segar, hasil tempatan atau barangan harian anda dari telefon mereka.",
+      },
+      {
+        id: "single-catalog",
+        title: "Menu diurus terus di Niaga AI",
+        description:
+          "Kemas kini produk, harga, pilihan dan ketersediaan sekali sahaja di Niaga AI—tiada sistem pengurusan produk pendua.",
+      },
+      {
+        id: "cashier-inquiries",
+        title: "Permintaan diurus di Niaga AI Cashier",
+        description:
+          "Pertanyaan pelanggan dari Hi!Town terus masuk ke aliran kerja Niaga AI Cashier supaya pasukan anda dapat membalas dengan cepat.",
+      },
+      {
+        id: "direct-arrangement",
+        title: "Bayaran & penghantaran diatur terus",
+        description:
+          "Sahkan butiran akhir, terima bayaran, dan atur ambil sendiri atau penghantaran kedai terus bersama pelanggan anda.",
+      },
+    ],
+    termsNoteTitle: "Makluman penting",
+    termsNoteBody:
+      "Hi!Town mengenakan 0% komisen transaksi pasaran. Terma langganan Niaga AI serta syarat kelayakan dan penerbitan cawangan tetap terpakai. Hi!Town tidak menjamin jumlah jualan atau menawarkan langganan Niaga AI percuma.",
+    pathsTitle: "Dua cara untuk bermula",
+    pathsSubtitle: "Pilih laluan yang sesuai dengan kedai anda hari ini",
+    newMerchantBadge: "Baharu di Niaga AI",
+    newMerchantTitle: "Daftar perniagaan saya",
+    newMerchantDesc:
+      "Belum mempunyai akaun peniaga Niaga AI? Daftar ruang kerja perniagaan anda di Niaga AI dahulu, kemudian sediakan katalog dan saluran jualan Hi!Town anda.",
+    newMerchantCta: "Daftar perniagaan saya",
+    newMerchantExternalHint: (townName) => `Membuka niagaai.my dalam tab baharu (${townName})`,
+    newMerchantConfirmNote:
+      "Pendaftaran perniagaan, penyediaan akaun dan pengendalian parameter bandar disahkan terus oleh Niaga AI.",
+    existingMerchantBadge: "Peniaga Niaga AI Sedia Ada",
+    existingMerchantTitle: "Sudah guna Niaga AI? Aktifkan Hi!Town",
+    existingMerchantDesc:
+      "Tidak perlu akaun baharu. Aktifkan Hi!Town terus dari ruang kerja peniaga Niaga AI sedia ada anda:",
+    existingMerchantSteps: [
+      "Log masuk ke ruang kerja peniaga Niaga AI sedia ada anda.",
+      "Pergi ke Admin → Selling Methods.",
+      "Pilih dan tetapkan saluran jualan Hi!Town.",
+      "Pilih cawangan serta produk yang ingin dipaparkan.",
+      "Semak dan sahkan maklumat hubungan awam anda (telefon / WhatsApp).",
+      "Terbitkan cawangan apabila layak supaya penduduk setempat dapat menemui kedai anda di Hi!Town.",
+    ],
+    existingMerchantSecurityNote:
+      "Demi keselamatan anda, jangan masukkan kata laluan Niaga AI anda di dalam Hi!Town. Semua log masuk peniaga, suntingan katalog dan penerbitan kekal di dalam Niaga AI.",
+    howItWorksTitle: "Cara ia berfungsi",
+    howItWorksSubtitle: "Dari pendaftaran hingga menerima permintaan pelanggan dalam 3 langkah",
+    howItWorksSteps: [
+      {
+        title: "Daftar atau sambung di Niaga AI",
+        description:
+          "Daftar perniagaan baharu di Niaga AI atau aktifkan saluran Hi!Town dalam ruang kerja Niaga AI sedia ada anda.",
+      },
+      {
+        title: "Sediakan & terbitkan produk anda",
+        description:
+          "Pilih cawangan, senarai menu, waktu operasi dan nombor hubungan awam terus daripada katalog Niaga AI anda.",
+      },
+      {
+        title: "Terima permintaan pelanggan tempatan",
+        description:
+          "Permintaan pelanggan masuk ke Niaga AI Cashier. Pengesahan, bayaran serta ambil sendiri atau penghantaran diatur terus bersama pelanggan.",
+      },
+    ],
+    faqTitle: "Soalan lazim",
+    faqSubtitle: "Jawapan jelas sebelum anda menyertai",
+    faqs: [
+      {
+        question: "Adakah Hi!Town mengenakan komisen transaksi?",
+        answer:
+          "Tidak. Hi!Town mengenakan 0% komisen transaksi pasaran ke atas pertanyaan pelanggan. Terma langganan Niaga AI dan syarat kelayakan cawangan tetap terpakai.",
+      },
+      {
+        question: "Adakah saya perlukan akaun Niaga AI untuk menyertai Hi!Town?",
+        answer:
+          "Ya. Niaga AI ialah sumber tunggal bagi akaun peniaga, cawangan, katalog, harga, ketersediaan dan pengendalian pertanyaan Cashier—jadi anda tidak perlu mengurus dua sistem produk berasingan.",
+      },
+      {
+        question: "Saya sudah menggunakan Niaga AI. Bagaimana cara sertai Hi!Town?",
+        answer:
+          "Log masuk ke ruang kerja peniaga Niaga AI anda, pergi ke Admin → Selling Methods, tetapkan saluran jualan Hi!Town, pilih cawangan dan produk, sahkan maklumat hubungan awam, lalu terbitkan cawangan apabila layak.",
+      },
+      {
+        question: "Bagaimanakah saya menerima permintaan pelanggan?",
+        answer:
+          "Permintaan yang dihantar melalui Hi!Town akan masuk terus ke Niaga AI Cashier supaya pasukan anda boleh menyemak dan menghubungi pelanggan dengan segera.",
+      },
+      {
+        question: "Bagaimana bayaran dan penghantaran diuruskan?",
+        answer:
+          "Bayaran serta ambil sendiri atau penghantaran kedai diatur secara langsung antara peniaga dan pelanggan. Hi!Town tidak memegang dana bayaran atau memaksa kurier pihak ketiga.",
+      },
+      {
+        question: "Bandar manakah yang disokong?",
+        answer:
+          "Hi!Town bermula secara aktif di Batu Pahat, Johor. Peniaga di bandar Johor berhampiran seperti Yong Peng, Kluang dan Muar boleh mendaftar awal melalui Niaga AI, dan cawangan akan dipaparkan apabila bandar dilancarkan serta syarat penerbitan dipenuhi.",
+      },
+    ],
+    bottomCtaTitle: "Bersedia menyambut lebih ramai pelanggan kejiranan?",
+    bottomCtaSubtitle:
+      "Mulakan pendaftaran perniagaan anda di Niaga AI atau aktifkan Hi!Town melalui Selling Methods dalam ruang kerja sedia ada anda.",
+    bottomBackHome: "Kembali ke Utama Hi!Town",
+  },
   deliveryStates: {
     pending_delivery: {
       label: "Menghantar permintaan anda…",
@@ -935,6 +1291,141 @@ const zh: Dictionary = {
       "依据马来西亚 PDPA（声明版本 2026-11-v1），您的联系方式仅分享给您主动提交咨询的指定门店。Hi!Town 不出售您的号码，也不处理线上银行卡收款。",
     aboutTitle: "关于 Hi!Town",
     aboutBody: "Hi!Town 连接马来西亚小镇社区与深受喜爱的邻里商家。好东西，就在身边。",
+  },
+  merchant: {
+    ctaLabel: "成为商家",
+    meCardBadge: "Hi!Town 0% 平台抽成",
+    meCardTitle: "在本地经营一家小店？",
+    meCardDesc: "将您的 Niaga AI 商品目录同步到 Hi!Town，让附近街坊轻松发现您的门店并直接发送咨询单。",
+    meCardCta: "成为商家",
+    homeBannerBadge: "本地商家招募",
+    homeBannerTitle: "让更多邻里在 Hi!Town 发现您的好店",
+    homeBannerDesc: "Hi!Town 平台 0% 交易抽成。继续在 Niaga AI 管理菜单，并与顾客直接沟通付款及自取或配送。",
+    homeBannerCta: "成为商家",
+    emptyTownPrompt: (townName) =>
+      `您在${townName}经营门店吗？欢迎成为首批入驻 Hi!Town 的本地商家。`,
+    emptyTownComingSoonPrompt: (townName) =>
+      `您在${townName}开店吗？欢迎先通过 Niaga AI 提前登记，待本镇开放后即可上线。`,
+    emptyTownCta: "成为商家",
+    pageBadge: "Hi!Town 本地商家入驻",
+    heroTitle: "您的门店，您的小镇，更多商机。",
+    heroSubtitle:
+      "Hi!Town 帮助本地茶室、烘焙坊、餐厅与社区好店被附近街坊看见——您只需继续在 Niaga AI 中统一管理商品、价格与顾客咨询，无需维护两套系统。",
+    heroPrimaryCta: "注册我的商家账号",
+    heroSecondaryCta: "已有 Niaga AI 账号？",
+    townSectionTitle: "选择门店所在小镇",
+    townLiveNotice: (townName) =>
+      `${townName}为当前已开放的首发小镇。符合条件并在 Niaga AI 发布 Hi!Town 销售渠道的门店可直接在此展示。`,
+    townComingSoonNotice: (townName) =>
+      `${townName}目前尚未对外正式开放浏览。当地商家仍可先通过 Niaga AI 提前注册，待该小镇开放且门店符合发布条件后即可上线。`,
+    townPickerHint: "下方 Niaga AI 注册链接会自动带上您当前所选的小镇参数。",
+    benefitsTitle: "为什么本地商家选择 Hi!Town",
+    benefitsSubtitle: "简单直接的本地曝光，无需重复维护商品系统",
+    benefits: [
+      {
+        id: "zero-commission",
+        title: "Hi!Town 0% 交易抽成",
+        description: "顾客通过 Hi!Town 发送咨询单，Hi!Town 平台不收取任何交易佣金。",
+      },
+      {
+        id: "local-discovery",
+        title: "本地门店与好物发现",
+        description: "让同镇街坊在手机上轻松浏览您的招牌美食、烘焙、生鲜或日用好物。",
+      },
+      {
+        id: "single-catalog",
+        title: "继续在 Niaga AI 管理菜单",
+        description: "商品、价格、规格与库存状态统一在 Niaga AI 更新，告别重复录单与多系统维护。",
+      },
+      {
+        id: "cashier-inquiries",
+        title: "咨询单直达 Niaga AI Cashier",
+        description: "来自 Hi!Town 的顾客咨询会直接进入 Niaga AI Cashier，方便门店团队及时跟进。",
+      },
+      {
+        id: "direct-arrangement",
+        title: "付款与配送由买卖双方直接约定",
+        description: "由您与顾客直接确认最终细节、收款方式及到店自取或店家配送安排。",
+      },
+    ],
+    termsNoteTitle: "透明说明",
+    termsNoteBody:
+      "Hi!Town 不收取平台交易抽成；相关 Niaga AI 订阅条款以及门店审核与发布资格规则仍适用。Hi!Town 不对销量作保证，亦不提供免费 Niaga AI 订阅承诺。",
+    pathsTitle: "两种加入方式",
+    pathsSubtitle: "根据您目前的门店情况选择对应路径",
+    newMerchantBadge: "首次使用 Niaga AI",
+    newMerchantTitle: "注册我的商家账号",
+    newMerchantDesc:
+      "还没有 Niaga AI 商家账号？先在 Niaga AI 创建您的门店工作区，随后即可配置商品目录并开启 Hi!Town 销售渠道。",
+    newMerchantCta: "注册我的商家账号",
+    newMerchantExternalHint: (townName) => `将在新标签页打开 niagaai.my（${townName}）`,
+    newMerchantConfirmNote: "商家注册流程、账号开通及小镇参数处理均由 Niaga AI 最终确认。",
+    existingMerchantBadge: "现有 Niaga AI 商家",
+    existingMerchantTitle: "已有 Niaga AI 账号？直接启用 Hi!Town",
+    existingMerchantDesc: "无需重新注册，直接在您现有的 Niaga AI 商家工作区中开启 Hi!Town：",
+    existingMerchantSteps: [
+      "登录您现有的 Niaga AI 商家工作区。",
+      "前往 Admin → Selling Methods（销售方式）。",
+      "选择并配置 Hi!Town 销售渠道。",
+      "选择要参与展示的门店与商品。",
+      "核对并确认对外公开的联系方式（电话 / WhatsApp）。",
+      "符合条件后发布门店，即可在 Hi!Town 对本地顾客展示。",
+    ],
+    existingMerchantSecurityNote:
+      "为保障您的账号安全，请勿在 Hi!Town 内输入 Niaga AI 登录密码。所有商家登录、商品编辑与发布操作均在 Niaga AI 内完成。",
+    howItWorksTitle: "入驻流程",
+    howItWorksSubtitle: "简单 3 步，开始接收本地顾客咨询",
+    howItWorksSteps: [
+      {
+        title: "在 Niaga AI 注册或连接现有门店",
+        description: "在 Niaga AI 注册新商家账号，或在现有商家工作区中启用 Hi!Town 渠道。",
+      },
+      {
+        title: "整理并发布商品目录",
+        description: "直接从 Niaga AI 商品库勾选门店、菜单项目、营业时间及公开联系方式。",
+      },
+      {
+        title: "接收本地顾客咨询单",
+        description: "顾客咨询将发送至 Niaga AI Cashier，由您直接与顾客确认订单、收款以及自取或配送方式。",
+      },
+    ],
+    faqTitle: "常见问题",
+    faqSubtitle: "加入前先了解清楚",
+    faqs: [
+      {
+        question: "Hi!Town 会收取交易抽成吗？",
+        answer:
+          "不会。Hi!Town 对平台上的顾客咨询收取 0% 交易抽成；不过 Niaga AI 订阅条款以及门店资格与发布规则仍适用。",
+      },
+      {
+        question: "入驻 Hi!Town 需要 Niaga AI 账号吗？",
+        answer:
+          "需要。Niaga AI 是商家账号、门店资料、商品目录、价格、上架状态与 Cashier 咨询处理的唯一数据源，避免您在两套系统重复管理商品。",
+      },
+      {
+        question: "我已经在用 Niaga AI 了，怎么加入 Hi!Town？",
+        answer:
+          "登录您现有的 Niaga AI 商家工作区，进入 Admin → Selling Methods，配置 Hi!Town 销售渠道，选择门店与商品，确认公开联系方式并在符合条件后发布门店即可。",
+      },
+      {
+        question: "顾客的咨询单会发送到哪里？",
+        answer:
+          "顾客在 Hi!Town 提交的咨询单会直接同步至 Niaga AI Cashier，您的团队可在收银端查看并直接联系顾客。",
+      },
+      {
+        question: "收款和配送如何安排？",
+        answer:
+          "收款以及到店自取或店家配送均由商家与顾客直接协商处理。Hi!Town 不托管货款，也不强制绑定第三方外送平台。",
+      },
+      {
+        question: "目前支持哪些小镇？",
+        answer:
+          "Hi!Town 首发开放柔佛峇株巴辖（Batu Pahat）。永平（Yong Peng）、居銮（Kluang）、麻坡（Muar）等周边柔佛小镇的商家也欢迎提前通过 Niaga AI 注册，待当地正式开放且门店符合发布条件后即可上线展示。",
+      },
+    ],
+    bottomCtaTitle: "准备好迎接更多同镇顾客了吗？",
+    bottomCtaSubtitle: "立即前往 Niaga AI 注册商家，或在现有工作区的 Selling Methods 中启用 Hi!Town。",
+    bottomBackHome: "返回 Hi!Town 首页",
   },
   deliveryStates: {
     pending_delivery: {

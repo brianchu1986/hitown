@@ -17,6 +17,12 @@ import {
   type NiagaMerchantOutlet,
 } from "@/lib/niaga-client";
 import { computeExtraChoiceSurchargeSen, normalizeTownId } from "@/lib/pricing";
+import { DICTIONARIES } from "@/lib/i18n";
+import {
+  buildBecomeMerchantHref,
+  buildMerchantRegisterUrl,
+  resolveKnownTown,
+} from "@/lib/merchant-onboarding";
 import {
   applyInquiryStatusUpdate,
   generateGuestAccessToken,
@@ -487,5 +493,64 @@ describe("Status Reconciliation, Transitions, Staging & Privacy", () => {
     assert.equal("customer_phone_e164" in publicView, false);
     assert.equal("customer_note" in publicView, false);
     assert.equal("delivery_area_note" in publicView, false);
+  });
+});
+
+describe("Merchant Recruitment & Onboarding (URLs & EN/BM/ZH i18n)", () => {
+  it("builds default and town-aware Niaga AI registration URLs safely", () => {
+    const prev = process.env.NEXT_PUBLIC_NIAGA_AI_REGISTER_URL;
+    delete process.env.NEXT_PUBLIC_NIAGA_AI_REGISTER_URL;
+    try {
+      assert.equal(
+        buildMerchantRegisterUrl(),
+        "https://niagaai.my/register?utm_source=hitown&utm_medium=marketplace&utm_campaign=merchant_onboarding&town=batu_pahat"
+      );
+      assert.equal(
+        buildMerchantRegisterUrl("batu-pahat"),
+        "https://niagaai.my/register?utm_source=hitown&utm_medium=marketplace&utm_campaign=merchant_onboarding&town=batu_pahat"
+      );
+      assert.equal(
+        buildMerchantRegisterUrl("muar"),
+        "https://niagaai.my/register?utm_source=hitown&utm_medium=marketplace&utm_campaign=merchant_onboarding&town=muar"
+      );
+      assert.equal(
+        buildMerchantRegisterUrl("kluang", "https://staging.niagaai.my/register"),
+        "https://staging.niagaai.my/register?utm_source=hitown&utm_medium=marketplace&utm_campaign=merchant_onboarding&town=kluang"
+      );
+      // Rejects unsafe non-HTTP schemes and falls back safely
+      assert.equal(
+        buildMerchantRegisterUrl("yong_peng", "javascript:alert(1)"),
+        "https://niagaai.my/register?utm_source=hitown&utm_medium=marketplace&utm_campaign=merchant_onboarding&town=yong_peng"
+      );
+      assert.equal(buildBecomeMerchantHref("batu-pahat"), "/become-a-merchant?town=batu_pahat");
+      assert.equal(resolveKnownTown("batu_pahat").is_coming_soon, false);
+      assert.equal(resolveKnownTown("muar").is_coming_soon, true);
+    } finally {
+      if (prev === undefined) delete process.env.NEXT_PUBLIC_NIAGA_AI_REGISTER_URL;
+      else process.env.NEXT_PUBLIC_NIAGA_AI_REGISTER_URL = prev;
+    }
+  });
+
+  it("provides complete EN, BM, and ZH translations for merchant onboarding", () => {
+    assert.equal(DICTIONARIES.en.merchant.ctaLabel, "Become a Merchant");
+    assert.equal(DICTIONARIES.bm.merchant.ctaLabel, "Sertai Sebagai Peniaga");
+    assert.equal(DICTIONARIES.zh.merchant.ctaLabel, "成为商家");
+    assert.equal(
+      DICTIONARIES.en.merchant.heroTitle,
+      "Your shop. Your town. More opportunities."
+    );
+
+    for (const locale of ["en", "bm", "zh"] as const) {
+      const m = DICTIONARIES[locale].merchant;
+      assert.ok(m.heroTitle.length > 0);
+      assert.ok(m.heroSubtitle.length > 0);
+      assert.equal(m.benefits.length, 5);
+      assert.equal(m.existingMerchantSteps.length, 6);
+      assert.equal(m.howItWorksSteps.length, 3);
+      assert.equal(m.faqs.length, 6);
+      assert.ok(m.emptyTownPrompt("Batu Pahat").includes("Batu Pahat"));
+      assert.ok(m.townLiveNotice("Batu Pahat").includes("Batu Pahat"));
+      assert.ok(m.townComingSoonNotice("Muar").includes("Muar"));
+    }
   });
 });

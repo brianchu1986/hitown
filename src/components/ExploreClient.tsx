@@ -1,8 +1,9 @@
 "use client";
 
 import React, { useEffect, useMemo, useState } from "react";
+import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { Bike, Search, ShoppingBag, Store, Utensils, X } from "lucide-react";
+import { ArrowRight, Bike, Search, ShoppingBag, Store, Utensils, X } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
 import { CustomizationModal } from "@/components/CustomizationModal";
 import { FloatingRequestBar } from "@/components/FloatingRequestBar";
@@ -10,6 +11,7 @@ import { ProductCard } from "@/components/ProductCard";
 import { ShopCard } from "@/components/ShopCard";
 import { TopHeader } from "@/components/TopHeader";
 import { pickLocalized } from "@/lib/i18n";
+import { buildBecomeMerchantHref, resolveKnownTown } from "@/lib/merchant-onboarding";
 import type {
   Category,
   FulfillmentMode,
@@ -119,6 +121,11 @@ export function ExploreClient({
     setFulfillment("all");
     setQuery("");
   };
+
+  const hasActiveFilters =
+    selectedCategory !== "all" || fulfillment !== "all" || query.trim().length > 0;
+  const activeTown = resolveKnownTown(townId, initialTowns);
+  const activeTownName = pickLocalized(activeTown.name, locale);
 
   const activeCount = useMemo(
     () => (viewMode === "products" ? products.length : merchantCards.length),
@@ -260,18 +267,47 @@ export function ExploreClient({
             ))}
           </div>
         ) : activeCount === 0 ? (
-          <div className="rounded-3xl bg-white p-8 text-center border border-[#003D2B]/10">
-            <h3 className="text-base font-extrabold text-[#003D2B]">
-              {t.explore.noResultsTitle}
-            </h3>
-            <p className="mt-1 text-xs text-[#667085]">{t.explore.noResultsBody}</p>
-            <button
-              type="button"
-              onClick={resetFilters}
-              className="mt-4 rounded-2xl px-4 py-2.5 text-xs font-extrabold btn-tactile-orange"
-            >
-              {t.explore.resetFilters}
-            </button>
+          <div className="rounded-3xl bg-white p-7 text-center border border-[#003D2B]/10 space-y-2.5">
+            {hasActiveFilters ? (
+              <>
+                <h3 className="text-base font-extrabold text-[#003D2B]">
+                  {t.explore.noResultsTitle}
+                </h3>
+                <p className="text-xs text-[#667085]">{t.explore.noResultsBody}</p>
+                <button
+                  type="button"
+                  onClick={resetFilters}
+                  className="mt-2 rounded-2xl px-4 py-2.5 text-xs font-extrabold btn-tactile-orange"
+                >
+                  {t.explore.resetFilters}
+                </button>
+              </>
+            ) : (
+              <>
+                <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-[#E8F3EC] text-[#003D2B]">
+                  <Store className="h-6 w-6" />
+                </div>
+                <h3 className="text-base font-extrabold text-[#003D2B]">
+                  {activeTown.is_coming_soon
+                    ? t.home.comingSoonTownTitle
+                    : t.home.liveEmptyTownTitle}
+                </h3>
+                <p className="text-xs text-[#667085] leading-relaxed">
+                  {activeTown.is_coming_soon
+                    ? t.merchant.emptyTownComingSoonPrompt(activeTownName)
+                    : t.merchant.emptyTownPrompt(activeTownName)}
+                </p>
+                <div className="pt-1">
+                  <Link
+                    href={buildBecomeMerchantHref(activeTown.id)}
+                    className="inline-flex items-center gap-1.5 rounded-2xl px-4 py-2.5 text-xs font-extrabold btn-tactile-orange"
+                  >
+                    <span>{t.merchant.emptyTownCta}</span>
+                    <ArrowRight className="h-3.5 w-3.5" />
+                  </Link>
+                </div>
+              </>
+            )}
           </div>
         ) : viewMode === "products" ? (
           <div className="grid grid-cols-2 gap-3">

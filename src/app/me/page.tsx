@@ -1,11 +1,13 @@
 "use client";
 
 import React, { useState } from "react";
-import { Check, Globe, MapPin, ShieldCheck, Trash2, Heart } from "lucide-react";
+import Link from "next/link";
+import { ArrowRight, Check, Globe, MapPin, ShieldCheck, Store, Trash2, Heart } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
 import { TopHeader } from "@/components/TopHeader";
 import { SEED_TOWNS } from "@/data/batu-pahat-seed";
 import { pickLocalized, PRIVACY_NOTICE_VERSION } from "@/lib/i18n";
+import { buildBecomeMerchantHref } from "@/lib/merchant-onboarding";
 import type { Locale } from "@/types/hitown";
 
 const LOCALE_OPTIONS: Array<{ id: Locale; title: string; subtitle: string }> = [
@@ -133,6 +135,33 @@ export default function MePage() {
           {cleared && (
             <p className="text-xs font-bold text-[#003D2B] text-center">{t.me.clearHistoryDone}</p>
           )}
+        </section>
+
+        {/* Become a Merchant */}
+        <section className="rounded-3xl bg-white p-4 border border-[#FF6500]/25 shadow-xs space-y-3">
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-[#FFF7E8] text-[#FF6500] border border-[#FF6500]/20">
+                <Store className="h-5 w-5" />
+              </div>
+              <div>
+                <span className="inline-block rounded-full bg-[#FFC400] px-2 py-0.5 text-[10px] font-extrabold text-[#003D2B]">
+                  {t.merchant.meCardBadge}
+                </span>
+                <h2 className="mt-0.5 text-sm font-extrabold text-[#003D2B]">
+                  {t.merchant.meCardTitle}
+                </h2>
+              </div>
+            </div>
+          </div>
+          <p className="text-xs text-[#667085] leading-relaxed">{t.merchant.meCardDesc}</p>
+          <Link
+            href={buildBecomeMerchantHref(townId)}
+            className="w-full inline-flex items-center justify-center gap-2 rounded-2xl px-4 py-3 text-xs font-extrabold btn-tactile-orange"
+          >
+            <span>{t.merchant.meCardCta}</span>
+            <ArrowRight className="h-4 w-4" />
+          </Link>
         </section>
 
         {/* Privacy Policy & PDPA */}

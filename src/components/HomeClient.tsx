@@ -24,6 +24,7 @@ import { ProductCard } from "@/components/ProductCard";
 import { ShopCard } from "@/components/ShopCard";
 import { TopHeader } from "@/components/TopHeader";
 import { pickLocalized } from "@/lib/i18n";
+import { buildBecomeMerchantHref } from "@/lib/merchant-onboarding";
 import { normalizeTownId } from "@/lib/pricing";
 import type {
   Category,
@@ -208,6 +209,19 @@ export function HomeClient({
               {t.home.switchToBatuPahat}
               <ArrowRight className="h-4 w-4" />
             </button>
+            <div className="mt-5 border-t border-[#003D2B]/10 pt-4 space-y-2.5">
+              <p className="text-xs text-[#667085] leading-relaxed">
+                {t.merchant.emptyTownComingSoonPrompt(pickLocalized(activeTown.name, locale))}
+              </p>
+              <Link
+                href={buildBecomeMerchantHref(activeTown.id)}
+                className="inline-flex items-center gap-1.5 rounded-2xl border border-[#003D2B]/15 bg-[#FFF7E8] px-4 py-2 text-xs font-extrabold text-[#003D2B] hover:border-[#FF6500] transition-colors"
+              >
+                <Store className="h-3.5 w-3.5 text-[#FF6500]" />
+                <span>{t.merchant.emptyTownCta}</span>
+                <ArrowRight className="h-3.5 w-3.5 text-[#FF6500]" />
+              </Link>
+            </div>
           </section>
         ) : (
           <>
@@ -394,15 +408,27 @@ export function HomeClient({
                   <p className="mt-1.5 text-xs text-[#667085] leading-relaxed">
                     {t.home.liveEmptyTownBody}
                   </p>
-                  <button
-                    type="button"
-                    disabled={refreshingLive}
-                    onClick={handleRefreshLive}
-                    className="mt-4 inline-flex items-center gap-2 rounded-2xl px-4 py-2.5 text-xs font-extrabold btn-tactile-orange disabled:opacity-60"
-                  >
-                    <RefreshCw className={`h-3.5 w-3.5 ${refreshingLive ? "animate-spin" : ""}`} />
-                    {t.home.liveEmptyRefreshCta}
-                  </button>
+                  <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
+                    <button
+                      type="button"
+                      disabled={refreshingLive}
+                      onClick={handleRefreshLive}
+                      className="inline-flex items-center gap-2 rounded-2xl px-4 py-2.5 text-xs font-extrabold btn-tactile-orange disabled:opacity-60"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${refreshingLive ? "animate-spin" : ""}`} />
+                      {t.home.liveEmptyRefreshCta}
+                    </button>
+                    <Link
+                      href={buildBecomeMerchantHref(activeTown.id)}
+                      className="inline-flex items-center gap-1.5 rounded-2xl border border-[#003D2B]/15 bg-[#FFF7E8] px-4 py-2.5 text-xs font-extrabold text-[#003D2B] hover:border-[#FF6500] transition-colors"
+                    >
+                      <Store className="h-3.5 w-3.5 text-[#FF6500]" />
+                      {t.merchant.emptyTownCta}
+                    </Link>
+                  </div>
+                  <p className="mt-3 text-[11px] text-[#667085] leading-relaxed">
+                    {t.merchant.emptyTownPrompt(pickLocalized(activeTown.name, locale))}
+                  </p>
                 </div>
               ) : (
                 <div className="space-y-3">
@@ -411,6 +437,33 @@ export function HomeClient({
                   ))}
                 </div>
               )}
+            </section>
+
+            {/* Tasteful Community Merchant Recruitment Banner */}
+            <section className="rounded-3xl bg-white p-4 border border-[#003D2B]/10 shadow-xs">
+              <div className="flex items-start gap-3">
+                <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-[#FFF7E8] text-[#FF6500] border border-[#FF6500]/20">
+                  <Store className="h-5 w-5" />
+                </div>
+                <div className="flex-1 min-w-0">
+                  <span className="inline-block rounded-full bg-[#E8F3EC] px-2.5 py-0.5 text-[10px] font-extrabold text-[#003D2B]">
+                    {t.merchant.homeBannerBadge}
+                  </span>
+                  <h3 className="mt-1 text-sm font-extrabold text-[#003D2B] leading-snug">
+                    {t.merchant.homeBannerTitle}
+                  </h3>
+                  <p className="mt-1 text-xs text-[#667085] leading-relaxed">
+                    {t.merchant.homeBannerDesc}
+                  </p>
+                  <Link
+                    href={buildBecomeMerchantHref(activeTown.id)}
+                    className="mt-3 inline-flex items-center gap-1.5 rounded-xl bg-[#003D2B] px-3.5 py-2 text-xs font-extrabold text-white hover:bg-[#004D36] transition-colors"
+                  >
+                    <span>{t.merchant.homeBannerCta}</span>
+                    <ArrowRight className="h-3.5 w-3.5 text-[#FFC400]" />
+                  </Link>
+                </div>
+              </div>
             </section>
           </>
         )}
