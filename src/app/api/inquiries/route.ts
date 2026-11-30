@@ -279,6 +279,8 @@ export async function POST(request: NextRequest) {
       items,
     });
 
+    const submissionBodyRaw = JSON.stringify(submission);
+
     const now = new Date().toISOString();
     const initialRecord: InquiryRecord = {
       hitown_inquiry_id: body.hitown_inquiry_id,
@@ -288,6 +290,7 @@ export async function POST(request: NextRequest) {
       issued_at: issuedAt,
       language,
       request_body_hash: requestBodyHash,
+      submission_body_raw: submissionBodyRaw,
       submission_payload: submission as unknown as Record<string, unknown>,
       merchant_id: outletCatalog.merchant.id,
       merchant_name: outletCatalog.merchant.merchant_name,
@@ -331,6 +334,7 @@ export async function POST(request: NextRequest) {
     const result = await executeInquirySubmission({
       initialRecord,
       submission,
+      submissionBodyRaw,
       requestBodyHash,
       merchant: outletCatalog.merchant,
       outlet: outletCatalog.outlet,

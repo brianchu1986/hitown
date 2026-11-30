@@ -258,6 +258,7 @@ export interface InquiryRecord {
   issued_at: string;
   language: OpenApiLanguage;
   request_body_hash?: string | null;
+  submission_body_raw?: string | null;
   submission_payload?: Record<string, unknown> | null;
   merchant_id: string;
   merchant_name: string;

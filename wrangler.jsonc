@@ -30,6 +30,7 @@
   }
   // Configure required secrets via `npx wrangler secret put <NAME>` (NEVER commit secret values):
   // - HITOWN_GATEWAY_AUTH_TOKEN
+  // - HITOWN_GUEST_TOKEN_SECRET (>= 32 chars, dedicated secret for sealing guest replay tokens)
   // - SUPABASE_SERVICE_ROLE_KEY
   // - NEXT_PUBLIC_SUPABASE_ANON_KEY (also needed at build time for client-side Supabase bundle)
 }

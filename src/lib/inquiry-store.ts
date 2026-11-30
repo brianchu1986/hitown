@@ -15,10 +15,12 @@ import type {
   PublicInquiryStatus,
 } from "@/types/hitown";
 
-// Valid v1.1 inquiry state transition graph
+// Reachable forward state transitions in the v1.1 inquiry lifecycle DAG.
+// Supports skipped intermediate statuses on authoritative polling recovery
+// (e.g., submitted -> confirmed -> completed) while strictly preventing regressions.
 const ALLOWED_TRANSITIONS: Record<MerchantInquiryStatus, ReadonlySet<MerchantInquiryStatus>> = {
-  submitted: new Set(["contacted", "confirmed", "cancelled", "expired"]),
-  contacted: new Set(["confirmed", "cancelled", "expired"]),
+  submitted: new Set(["contacted", "confirmed", "completed", "cancelled", "expired"]),
+  contacted: new Set(["confirmed", "completed", "cancelled", "expired"]),
   confirmed: new Set(["completed", "cancelled"]),
   completed: new Set(),
   cancelled: new Set(),
@@ -34,8 +36,9 @@ export function isValidStatusTransition(
 }
 
 /**
- * Thrown in live mode whenever durable Supabase persistence is unavailable or fails.
- * Live mode NEVER silently falls back to in-memory storage.
+ * Thrown in live mode whenever durable Supabase persistence or required atomic RPCs
+ * are unavailable, misconfigured, or fail. Live mode NEVER falls back to memory or
+ * non-atomic multi-statement writes.
  */
 export class DurablePersistenceError extends Error {
   readonly code: NiagaErrorCode = "TEMPORARILY_UNAVAILABLE";
@@ -153,49 +156,94 @@ export function verifyGuestAccessToken(token: string, expectedHash: string): boo
   return crypto.timingSafeEqual(a, b);
 }
 
-function getGuestTokenSealKey(): Buffer | null {
-  const secret = (
-    process.env.HITOWN_GUEST_TOKEN_SECRET ||
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
-    ""
-  ).trim();
-  if (!secret || secret.includes("your-supabase")) return null;
+function getDedicatedGuestTokenSecret(): string | null {
+  const secret = (process.env.HITOWN_GUEST_TOKEN_SECRET || "").trim();
+  if (secret.length < 32 || secret.includes("your-")) {
+    return null;
+  }
+  return secret;
+}
+
+function deriveSealKeyV2(secret: string): Buffer {
+  return crypto.createHash("sha256").update(`hitown:guest-token-seal:v2:${secret}`).digest();
+}
+
+function deriveLegacySealKeyV1(secret: string): Buffer {
   return crypto.createHash("sha256").update(`hitown:guest-token-seal:v1:${secret}`).digest();
 }
 
+/**
+ * Seals a guest tracking token with AES-256-GCM using the dedicated `HITOWN_GUEST_TOKEN_SECRET`.
+ * Returns null if `HITOWN_GUEST_TOKEN_SECRET` is not configured (live mode enforces presence).
+ */
 export function sealGuestAccessToken(token: string): string | null {
-  const key = getGuestTokenSealKey();
-  if (!key) return null;
+  const secret = getDedicatedGuestTokenSecret();
+  if (!secret) return null;
+  const key = deriveSealKeyV2(secret);
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
   const ciphertext = Buffer.concat([cipher.update(token, "utf8"), cipher.final()]);
   const tag = cipher.getAuthTag();
-  return `v1.${iv.toString("base64url")}.${tag.toString("base64url")}.${ciphertext.toString("base64url")}`;
+  return `v2.${iv.toString("base64url")}.${tag.toString("base64url")}.${ciphertext.toString("base64url")}`;
 }
 
+function tryDecryptAesGcm(
+  key: Buffer,
+  ivB64: string,
+  tagB64: string,
+  cipherB64: string
+): string | null {
+  try {
+    const iv = Buffer.from(ivB64, "base64url");
+    const tag = Buffer.from(tagB64, "base64url");
+    const ciphertext = Buffer.from(cipherB64, "base64url");
+    const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Unseals a sealed guest token.
+ * - `v2.` envelopes use `HITOWN_GUEST_TOKEN_SECRET`.
+ * - Legacy `v1.` envelopes preserve compatibility by checking `HITOWN_GUEST_TOKEN_SECRET`
+ *   and legacy `SUPABASE_SERVICE_ROLE_KEY` derivation.
+ * Always verifies the decrypted token against `expectedHash` (`guest_access_token_hash`) when provided.
+ */
 export function unsealGuestAccessToken(
   sealed: string | null | undefined,
   expectedHash?: string
 ): string | null {
   if (!sealed) return null;
-  const key = getGuestTokenSealKey();
-  if (!key) return null;
   const parts = sealed.split(".");
-  if (parts.length !== 4 || parts[0] !== "v1") return null;
-  try {
-    const iv = Buffer.from(parts[1], "base64url");
-    const tag = Buffer.from(parts[2], "base64url");
-    const ciphertext = Buffer.from(parts[3], "base64url");
-    const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
-    decipher.setAuthTag(tag);
-    const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
-    if (expectedHash && !verifyGuestAccessToken(plain, expectedHash)) {
-      return null;
+  if (parts.length !== 4) return null;
+  const [version, ivB64, tagB64, cipherB64] = parts;
+
+  const candidateKeys: Buffer[] = [];
+  const dedicated = getDedicatedGuestTokenSecret();
+  if (version === "v2") {
+    if (dedicated) candidateKeys.push(deriveSealKeyV2(dedicated));
+  } else if (version === "v1") {
+    if (dedicated) candidateKeys.push(deriveLegacySealKeyV1(dedicated));
+    const legacySvc = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
+    if (legacySvc && !legacySvc.includes("your-supabase")) {
+      candidateKeys.push(deriveLegacySealKeyV1(legacySvc));
     }
-    return plain;
-  } catch {
+  } else {
     return null;
   }
+
+  for (const key of candidateKeys) {
+    const plain = tryDecryptAesGcm(key, ivB64, tagB64, cipherB64);
+    if (!plain) continue;
+    if (expectedHash && !verifyGuestAccessToken(plain, expectedHash)) {
+      continue;
+    }
+    return plain;
+  }
+  return null;
 }
 
 function canonicalizeJson(value: unknown): unknown {
@@ -221,7 +269,7 @@ export function computeCanonicalInquiryHash(payload: Record<string, unknown>): s
 }
 
 // ============================================================================
-// Pluggable Durable Persistence Adapter (Supabase in live mode; injectable in tests)
+// Pluggable Durable Persistence Adapter (Supabase RPCs in live mode)
 // ============================================================================
 
 export type ReserveInquiryResult =
@@ -243,6 +291,7 @@ export interface ReserveInquiryParams {
   record: InquiryRecord;
   guestAccessToken: string;
   requestBodyHash: string;
+  submissionBodyRaw: string;
   submissionPayload: Record<string, unknown>;
   merchant?: Merchant;
   outlet?: Outlet;
@@ -306,21 +355,8 @@ export function setLiveInquiryAdapterForTests(
   customLiveAdapterForTests = adapter;
 }
 
-function isRpcMissingError(error: { code?: string; message?: string } | null | undefined): boolean {
-  if (!error) return false;
-  return (
-    error.code === "PGRST202" ||
-    error.code === "42883" ||
-    (typeof error.message === "string" && error.message.includes("Could not find the function"))
-  );
-}
-
 function isNotFoundRowError(error: { code?: string } | null | undefined): boolean {
   return Boolean(error && error.code === "PGRST116");
-}
-
-function isUniqueViolationError(error: { code?: string } | null | undefined): boolean {
-  return Boolean(error && error.code === "23505");
 }
 
 function mapSupabaseInquiryRow(row: Record<string, unknown>): InquiryRecord {
@@ -331,8 +367,7 @@ function mapSupabaseInquiryRow(row: Record<string, unknown>): InquiryRecord {
     | undefined;
   const snapshotChannels = row.contact_channels_snapshot as ContactChannels | null | undefined;
   const hasSnapshotChannels =
-    snapshotChannels &&
-    Boolean(snapshotChannels.whatsapp_e164 || snapshotChannels.phone_e164);
+    snapshotChannels && Boolean(snapshotChannels.whatsapp_e164 || snapshotChannels.phone_e164);
 
   const itemsRaw = Array.isArray(row.inquiry_items)
     ? (row.inquiry_items as Record<string, unknown>[])
@@ -349,6 +384,8 @@ function mapSupabaseInquiryRow(row: Record<string, unknown>): InquiryRecord {
     issued_at: String(row.issued_at || row.created_at),
     language: ((row.language as OpenApiLanguage) || "en") as OpenApiLanguage,
     request_body_hash: row.request_body_hash ? String(row.request_body_hash) : null,
+    submission_body_raw:
+      typeof row.submission_body_raw === "string" ? row.submission_body_raw : null,
     submission_payload:
       row.submission_payload && typeof row.submission_payload === "object"
         ? (row.submission_payload as Record<string, unknown>)
@@ -466,7 +503,9 @@ async function ensureMerchantOutletExistsInSupabase(
     { onConflict: "id" }
   );
   if (mRes.error) {
-    throw new DurablePersistenceError("Unable to persist merchant cache before inquiry reservation.");
+    throw new DurablePersistenceError(
+      "Unable to persist merchant cache before inquiry reservation."
+    );
   }
 
   const oRes = await supabase.from("outlets").upsert(
@@ -498,17 +537,42 @@ async function ensureMerchantOutletExistsInSupabase(
   }
 }
 
-function createSupabaseDurableAdapter(supabase: SupabaseClient): DurableInquiryPersistenceAdapter {
+/**
+ * Strict live-mode Supabase adapter.
+ * Requires atomic Postgres RPCs from `202611300001_durable_inquiry_rpcs.sql` and a
+ * dedicated `HITOWN_GUEST_TOKEN_SECRET`. Never falls back to non-atomic multi-statement
+ * writes or in-memory storage.
+ */
+export function createSupabaseDurableAdapter(
+  supabase: SupabaseClient
+): DurableInquiryPersistenceAdapter {
   return {
     async reserveInquiry(params) {
-      const { record, guestAccessToken, requestBodyHash, submissionPayload, merchant, outlet } =
-        params;
-      const tokenHash = hashGuestAccessToken(guestAccessToken);
-      const tokenSealed = sealGuestAccessToken(guestAccessToken);
+      const {
+        record,
+        guestAccessToken,
+        requestBodyHash,
+        submissionBodyRaw,
+        submissionPayload,
+        merchant,
+        outlet,
+      } = params;
 
+      if (!submissionBodyRaw) {
+        throw new DurablePersistenceError("Serialized inquiry submission bytes are required.");
+      }
+
+      const tokenSealed = sealGuestAccessToken(guestAccessToken);
+      if (!tokenSealed) {
+        throw new DurablePersistenceError(
+          "HITOWN_GUEST_TOKEN_SECRET (>= 32 chars) must be configured in live mode."
+        );
+      }
+
+      const tokenHash = hashGuestAccessToken(guestAccessToken);
       await ensureMerchantOutletExistsInSupabase(supabase, merchant, outlet);
 
-      // 1. Primary path: single-transaction Postgres RPC (`202611300001_durable_inquiry_rpcs.sql`)
+      // Strictly require atomic single-transaction Postgres RPC (NO PGRST202 fallback!)
       const rpcRes = await supabase.rpc("hitown_reserve_inquiry", {
         p_inquiry: {
           hitown_inquiry_id: record.hitown_inquiry_id,
@@ -546,202 +610,56 @@ function createSupabaseDurableAdapter(supabase: SupabaseClient): DurableInquiryP
         },
         p_items: record.items,
         p_guest_token_sealed: tokenSealed,
+        p_submission_body_raw: submissionBodyRaw,
       });
 
-      if (!rpcRes.error && rpcRes.data && typeof rpcRes.data === "object") {
-        const payload = rpcRes.data as Record<string, unknown>;
-        const outcome = String(payload.outcome || "");
-        if (outcome === "idempotency_conflict") {
-          return { outcome: "idempotency_conflict" };
-        }
-        if (outcome === "idempotent_replay") {
-          const loaded = await fetchFullSupabaseInquiryRow(supabase, {
-            hitownInquiryId: String(payload.hitown_inquiry_id || record.hitown_inquiry_id),
-          });
-          if (loaded.error || !loaded.row) {
-            throw new DurablePersistenceError("Unable to load replayed inquiry from database.");
-          }
-          const mapped = mapSupabaseInquiryRow(loaded.row);
-          const unsealed = unsealGuestAccessToken(
-            payload.guest_token_sealed ? String(payload.guest_token_sealed) : null,
-            String(loaded.row.guest_access_token_hash || "")
-          );
-          return {
-            outcome: "idempotent_replay",
-            inquiry: mapped,
-            guest_access_token: unsealed,
-          };
-        }
-        if (outcome === "created") {
-          return {
-            outcome: "created",
-            inquiry: {
-              ...record,
-              request_body_hash: requestBodyHash,
-              submission_payload: submissionPayload,
-            },
-            guest_access_token: guestAccessToken,
-          };
-        }
-      }
-
-      if (rpcRes.error && !isRpcMissingError(rpcRes.error)) {
-        throw new DurablePersistenceError("Failed to atomically reserve inquiry in database.");
-      }
-
-      // 2. Schema-compatible fallback ONLY when RPC migration (`202611300001`) has not yet been applied
-      //    Uses strict error checking + compensating cascade rollback so partial writes cannot survive.
-      const existingByKey = await fetchFullSupabaseInquiryRow(supabase, {
-        idempotencyKey: record.idempotency_key,
-      });
-      if (existingByKey.error) {
-        throw new DurablePersistenceError("Unable to verify inquiry idempotency in database.");
-      }
-      if (existingByKey.row) {
-        const existingHash = String(existingByKey.row.request_body_hash || "");
-        const existingInquiryId = String(existingByKey.row.hitown_inquiry_id || "");
-        if (
-          existingHash &&
-          existingHash === requestBodyHash &&
-          existingInquiryId === record.hitown_inquiry_id
-        ) {
-          return {
-            outcome: "idempotent_replay",
-            inquiry: mapSupabaseInquiryRow(existingByKey.row),
-            guest_access_token: null,
-          };
-        }
-        return { outcome: "idempotency_conflict" };
-      }
-
-      const existingById = await fetchFullSupabaseInquiryRow(supabase, {
-        hitownInquiryId: record.hitown_inquiry_id,
-      });
-      if (existingById.error) {
-        throw new DurablePersistenceError("Unable to verify inquiry reference in database.");
-      }
-      if (existingById.row) {
-        return { outcome: "idempotency_conflict" };
-      }
-
-      const { data: inserted, error: insertErr } = await supabase
-        .from("inquiries")
-        .insert({
-          hitown_inquiry_id: record.hitown_inquiry_id,
-          niaga_inquiry_id: record.niaga_inquiry_id || null,
-          idempotency_key: record.idempotency_key,
-          catalog_version: record.catalog_version,
-          issued_at: record.issued_at,
-          language: record.language,
-          request_body_hash: requestBodyHash,
-          merchant_id: record.merchant_id,
-          outlet_id: record.outlet_id,
-          town_id: record.town_id,
-          customer_name: record.customer_name,
-          customer_phone_e164: record.customer_phone_e164,
-          fulfillment_mode: record.fulfillment_mode,
-          preferred_pickup_time: record.preferred_pickup_time || null,
-          delivery_area_note: record.delivery_area_note || null,
-          customer_note: record.customer_note || null,
-          estimated_subtotal_sen: record.estimated_subtotal_sen,
-          currency: record.currency,
-          privacy_notice_version: record.privacy_notice_version,
-          privacy_consented_at: record.privacy_consented_at,
-          marketing_opt_in: record.marketing_opt_in,
-          guest_access_token_hash: tokenHash,
-          delivery_state: record.delivery_state,
-          merchant_status: record.merchant_status,
-          status_version: record.status_version,
-          customer_visible_note: record.customer_visible_note || null,
-          last_error_code: record.last_error_code || null,
-        })
-        .select("id")
-        .single();
-
-      if (insertErr) {
-        if (isUniqueViolationError(insertErr)) {
-          const raced = await fetchFullSupabaseInquiryRow(supabase, {
-            idempotencyKey: record.idempotency_key,
-          });
-          if (!raced.error && raced.row) {
-            const racedHash = String(raced.row.request_body_hash || "");
-            const racedId = String(raced.row.hitown_inquiry_id || "");
-            if (racedHash && racedHash === requestBodyHash && racedId === record.hitown_inquiry_id) {
-              return {
-                outcome: "idempotent_replay",
-                inquiry: mapSupabaseInquiryRow(raced.row),
-                guest_access_token: null,
-              };
-            }
-          }
-          return { outcome: "idempotency_conflict" };
-        }
-        throw new DurablePersistenceError("Failed to persist new inquiry header.");
-      }
-
-      if (!inserted?.id) {
-        throw new DurablePersistenceError("Database did not return persisted inquiry identifier.");
-      }
-
-      const [itemsRes, historyRes, jobRes] = await Promise.all([
-        supabase.from("inquiry_items").insert(
-          record.items.map((item) => ({
-            inquiry_id: inserted.id,
-            product_id: item.product_id,
-            product_name_snapshot: item.product_name_snapshot,
-            unit_price_sen: item.unit_price_sen,
-            quantity: item.quantity,
-            selected_options: item.selected_options,
-            line_subtotal_sen: item.line_subtotal_sen,
-            item_note: item.item_note || null,
-          }))
-        ),
-        supabase.from("inquiry_status_history").insert(
-          record.status_history.map((entry) => ({
-            inquiry_id: inserted.id,
-            status: entry.status,
-            status_version: entry.status_version,
-            source: entry.source,
-            customer_visible_note: entry.customer_visible_note || null,
-            recorded_at: entry.recorded_at,
-          }))
-        ),
-        supabase.from("inquiry_delivery_jobs").insert({
-          inquiry_id: inserted.id,
-          idempotency_key: record.idempotency_key,
-          attempt_count: 1,
-          state:
-            record.delivery_state === "delivered"
-              ? "delivered"
-              : record.delivery_state === "delivery_uncertain"
-              ? "uncertain"
-              : record.delivery_state === "delivery_failed"
-              ? "failed"
-              : "in_flight",
-          last_error_code: record.last_error_code || null,
-        }),
-      ]);
-
-      if (itemsRes.error || historyRes.error || jobRes.error) {
-        // Compensating cascade delete prevents partial writes from surviving
-        await supabase.from("inquiries").delete().eq("id", inserted.id);
+      if (rpcRes.error || !rpcRes.data || typeof rpcRes.data !== "object") {
         throw new DurablePersistenceError(
-          "Failed to persist inquiry line items or audit rows; reservation rolled back."
+          "Required atomic inquiry reservation RPC is unavailable or failed."
         );
       }
 
-      return {
-        outcome: "created",
-        inquiry: {
-          ...record,
-          request_body_hash: requestBodyHash,
-          submission_payload: submissionPayload,
-        },
-        guest_access_token: guestAccessToken,
-      };
+      const payload = rpcRes.data as Record<string, unknown>;
+      const outcome = String(payload.outcome || "");
+      if (outcome === "idempotency_conflict") {
+        return { outcome: "idempotency_conflict" };
+      }
+      if (outcome === "idempotent_replay") {
+        const loaded = await fetchFullSupabaseInquiryRow(supabase, {
+          hitownInquiryId: String(payload.hitown_inquiry_id || record.hitown_inquiry_id),
+        });
+        if (loaded.error || !loaded.row) {
+          throw new DurablePersistenceError("Unable to load replayed inquiry from database.");
+        }
+        const mapped = mapSupabaseInquiryRow(loaded.row);
+        const unsealed = unsealGuestAccessToken(
+          payload.guest_token_sealed ? String(payload.guest_token_sealed) : null,
+          String(loaded.row.guest_access_token_hash || "")
+        );
+        return {
+          outcome: "idempotent_replay",
+          inquiry: mapped,
+          guest_access_token: unsealed,
+        };
+      }
+      if (outcome === "created") {
+        return {
+          outcome: "created",
+          inquiry: {
+            ...record,
+            request_body_hash: requestBodyHash,
+            submission_body_raw: submissionBodyRaw,
+            submission_payload: submissionPayload,
+          },
+          guest_access_token: guestAccessToken,
+        };
+      }
+
+      throw new DurablePersistenceError("Unexpected response from atomic inquiry reservation RPC.");
     },
 
     async finalizeInquiryDelivery(params) {
+      // Strictly require atomic single-transaction Postgres RPC (NO PGRST202 fallback!)
       const rpcRes = await supabase.rpc("hitown_finalize_inquiry_delivery", {
         p_hitown_inquiry_id: params.hitownInquiryId,
         p_delivery_state: params.deliveryState,
@@ -756,106 +674,24 @@ function createSupabaseDurableAdapter(supabase: SupabaseClient): DurableInquiryP
         p_source: params.source ?? "consumer_submit",
       });
 
-      if (!rpcRes.error && rpcRes.data) {
-        const loaded = await fetchFullSupabaseInquiryRow(supabase, {
-          hitownInquiryId: params.hitownInquiryId,
-        });
-        if (loaded.error || !loaded.row) {
-          throw new DurablePersistenceError("Unable to reload finalized inquiry from database.");
-        }
-        return mapSupabaseInquiryRow(loaded.row);
+      if (rpcRes.error || !rpcRes.data || typeof rpcRes.data !== "object") {
+        throw new DurablePersistenceError(
+          "Required atomic inquiry finalization RPC is unavailable or failed."
+        );
       }
 
-      if (rpcRes.error && !isRpcMissingError(rpcRes.error)) {
-        throw new DurablePersistenceError("Failed to finalize inquiry delivery state in database.");
+      const payload = rpcRes.data as Record<string, unknown>;
+      if (payload.outcome !== "updated") {
+        throw new DurablePersistenceError("Unable to locate reserved inquiry for finalization.");
       }
 
-      // Strict table fallback when RPC migration is pending
       const loaded = await fetchFullSupabaseInquiryRow(supabase, {
         hitownInquiryId: params.hitownInquiryId,
       });
       if (loaded.error || !loaded.row) {
-        throw new DurablePersistenceError("Unable to locate reserved inquiry for finalization.");
+        throw new DurablePersistenceError("Unable to reload finalized inquiry from database.");
       }
-
-      const rowId = String(loaded.row.id);
-      const currentVersion = Number(loaded.row.status_version);
-      const currentDelivery = String(loaded.row.delivery_state);
-      const nowIso = new Date().toISOString();
-
-      const shouldAdvanceStatus =
-        params.statusVersion !== undefined &&
-        params.statusVersion > currentVersion &&
-        params.merchantStatus !== undefined;
-
-      const updateFields: Record<string, unknown> = {
-        delivery_state: currentDelivery === "delivered" ? "delivered" : params.deliveryState,
-        last_error_code: params.deliveryState === "delivered" ? null : params.lastErrorCode ?? null,
-      };
-      if (params.niagaInquiryId) {
-        updateFields.niaga_inquiry_id = params.niagaInquiryId;
-      }
-      if (params.estimatedSubtotalSen !== undefined) {
-        updateFields.estimated_subtotal_sen = params.estimatedSubtotalSen;
-      }
-      if (shouldAdvanceStatus) {
-        updateFields.merchant_status = params.merchantStatus;
-        updateFields.status_version = params.statusVersion;
-      }
-      if (
-        params.customerVisibleNote !== undefined &&
-        (params.statusVersion === undefined || params.statusVersion >= currentVersion)
-      ) {
-        updateFields.customer_visible_note = params.customerVisibleNote;
-      }
-
-      const updRes = await supabase.from("inquiries").update(updateFields).eq("id", rowId);
-      if (updRes.error) {
-        throw new DurablePersistenceError("Failed to update inquiry delivery state in database.");
-      }
-
-      if (shouldAdvanceStatus && params.merchantStatus && params.statusVersion) {
-        const histRes = await supabase.from("inquiry_status_history").insert({
-          inquiry_id: rowId,
-          status: params.merchantStatus,
-          status_version: params.statusVersion,
-          source: params.source || "niaga_sync",
-          customer_visible_note: params.customerVisibleNote ?? null,
-          recorded_at: nowIso,
-        });
-        if (histRes.error && !isUniqueViolationError(histRes.error)) {
-          throw new DurablePersistenceError("Failed to append inquiry status history.");
-        }
-      }
-
-      const jobState =
-        currentDelivery === "delivered" || params.deliveryState === "delivered"
-          ? "delivered"
-          : params.deliveryState === "delivery_uncertain"
-          ? "uncertain"
-          : params.deliveryState === "delivery_failed"
-          ? "failed"
-          : "in_flight";
-
-      const jobRes = await supabase
-        .from("inquiry_delivery_jobs")
-        .update({
-          state: jobState,
-          last_http_status: params.lastHttpStatus ?? null,
-          last_error_code: jobState === "delivered" ? null : params.lastErrorCode ?? null,
-        })
-        .eq("inquiry_id", rowId);
-      if (jobRes.error) {
-        throw new DurablePersistenceError("Failed to update inquiry delivery job state.");
-      }
-
-      const refreshed = await fetchFullSupabaseInquiryRow(supabase, {
-        hitownInquiryId: params.hitownInquiryId,
-      });
-      if (refreshed.error || !refreshed.row) {
-        throw new DurablePersistenceError("Failed to reload finalized inquiry.");
-      }
-      return mapSupabaseInquiryRow(refreshed.row);
+      return mapSupabaseInquiryRow(loaded.row);
     },
 
     async getAuthorizedInquiry(hitownInquiryId, guestAccessToken) {
@@ -879,6 +715,7 @@ function createSupabaseDurableAdapter(supabase: SupabaseClient): DurableInquiryP
     },
 
     async applyStatusUpdate(params) {
+      // Strictly require atomic single-transaction Postgres RPC (NO PGRST202 fallback!)
       const rpcRes = await supabase.rpc("hitown_apply_inquiry_status", {
         p_hitown_inquiry_id: params.hitownInquiryId ?? null,
         p_niaga_inquiry_id: params.niagaInquiryId ?? null,
@@ -892,153 +729,32 @@ function createSupabaseDurableAdapter(supabase: SupabaseClient): DurableInquiryP
         p_signature_valid: Boolean(params.signatureValid),
       });
 
-      if (!rpcRes.error && rpcRes.data && typeof rpcRes.data === "object") {
-        const resObj = rpcRes.data as Record<string, unknown>;
-        const outcome = String(resObj.outcome || "");
-        if (outcome === "duplicate_event") return { outcome: "duplicate_event" };
-        if (outcome === "staged_unknown") return { outcome: "staged_unknown" };
-        if (outcome === "stale_version") return { outcome: "stale_version" };
-        if (outcome === "invalid_transition") return { outcome: "invalid_transition" };
-        if (outcome === "applied") {
-          const targetId = String(resObj.hitown_inquiry_id || params.hitownInquiryId || "");
-          if (targetId) {
-            const refreshed = await fetchFullSupabaseInquiryRow(supabase, {
-              hitownInquiryId: targetId,
-            });
-            if (!refreshed.error && refreshed.row) {
-              return { outcome: "applied", inquiry: mapSupabaseInquiryRow(refreshed.row) };
-            }
-          }
-          return { outcome: "applied" };
-        }
+      if (rpcRes.error || !rpcRes.data || typeof rpcRes.data !== "object") {
+        throw new DurablePersistenceError(
+          "Required atomic inquiry status RPC is unavailable or failed."
+        );
       }
 
-      if (rpcRes.error && !isRpcMissingError(rpcRes.error)) {
-        throw new DurablePersistenceError("Failed to apply inquiry status update in database.");
-      }
-
-      // Strict table fallback when RPC migration is pending
-      const nowIso = new Date().toISOString();
-      if (params.eventId) {
-        const evtRes = await supabase.from("webhook_events").insert({
-          event_id: params.eventId,
-          event_type: "inquiry.status_updated",
-          signature_valid: Boolean(params.signatureValid),
-          payload: params.rawPayload || {},
-          processing_status: "received",
-          received_at: nowIso,
-        });
-        if (evtRes.error) {
-          if (isUniqueViolationError(evtRes.error)) {
-            return { outcome: "duplicate_event" };
-          }
-          throw new DurablePersistenceError("Failed to record webhook event deduplication row.");
-        }
-      }
-
-      const loaded = await fetchFullSupabaseInquiryRow(supabase, {
-        hitownInquiryId: params.hitownInquiryId,
-        niagaInquiryId: params.hitownInquiryId ? undefined : params.niagaInquiryId,
-      });
-      if (loaded.error) {
-        throw new DurablePersistenceError("Failed to read inquiry for status reconciliation.");
-      }
-      if (!loaded.row) {
-        return { outcome: "staged_unknown" };
-      }
-
-      const rowId = String(loaded.row.id);
-      const currentVersion = Number(loaded.row.status_version);
-      const currentStatus = loaded.row.merchant_status as MerchantInquiryStatus;
-      const currentDelivery = String(loaded.row.delivery_state);
-
-      if (params.statusVersion < currentVersion) {
-        return { outcome: "stale_version", inquiry: mapSupabaseInquiryRow(loaded.row) };
-      }
-
-      if (params.statusVersion === currentVersion) {
-        if (currentDelivery !== "delivered" && (params.deliveryState || "delivered") === "delivered") {
-          const recRes = await supabase
-            .from("inquiries")
-            .update({
-              niaga_inquiry_id: params.niagaInquiryId || loaded.row.niaga_inquiry_id || null,
-              delivery_state: "delivered",
-              last_error_code: null,
-            })
-            .eq("id", rowId);
-          if (recRes.error) {
-            throw new DurablePersistenceError("Failed to persist recovered delivery state.");
-          }
-          await supabase
-            .from("inquiry_delivery_jobs")
-            .update({ state: "delivered", last_error_code: null })
-            .eq("inquiry_id", rowId);
+      const resObj = rpcRes.data as Record<string, unknown>;
+      const outcome = String(resObj.outcome || "");
+      if (outcome === "duplicate_event") return { outcome: "duplicate_event" };
+      if (outcome === "staged_unknown") return { outcome: "staged_unknown" };
+      if (outcome === "stale_version") return { outcome: "stale_version" };
+      if (outcome === "invalid_transition") return { outcome: "invalid_transition" };
+      if (outcome === "applied") {
+        const targetId = String(resObj.hitown_inquiry_id || params.hitownInquiryId || "");
+        if (targetId) {
           const refreshed = await fetchFullSupabaseInquiryRow(supabase, {
-            hitownInquiryId: String(loaded.row.hitown_inquiry_id),
+            hitownInquiryId: targetId,
           });
-          return {
-            outcome: "applied",
-            inquiry: refreshed.row ? mapSupabaseInquiryRow(refreshed.row) : undefined,
-          };
+          if (!refreshed.error && refreshed.row) {
+            return { outcome: "applied", inquiry: mapSupabaseInquiryRow(refreshed.row) };
+          }
         }
-        return { outcome: "stale_version", inquiry: mapSupabaseInquiryRow(loaded.row) };
+        return { outcome: "applied" };
       }
 
-      if (!isValidStatusTransition(currentStatus, params.merchantStatus)) {
-        return { outcome: "invalid_transition", inquiry: mapSupabaseInquiryRow(loaded.row) };
-      }
-
-      // Guard against concurrent regression with `.lt("status_version", params.statusVersion)`
-      const updRes = await supabase
-        .from("inquiries")
-        .update({
-          niaga_inquiry_id: params.niagaInquiryId || loaded.row.niaga_inquiry_id || null,
-          merchant_status: params.merchantStatus,
-          status_version: params.statusVersion,
-          delivery_state: params.deliveryState || "delivered",
-          customer_visible_note:
-            params.customerVisibleNote !== undefined
-              ? params.customerVisibleNote
-              : (loaded.row.customer_visible_note as string | null),
-          last_error_code: null,
-        })
-        .eq("id", rowId)
-        .lt("status_version", params.statusVersion)
-        .select("id");
-
-      if (updRes.error) {
-        throw new DurablePersistenceError("Failed to update inquiry status version in database.");
-      }
-      if (!updRes.data || updRes.data.length === 0) {
-        return { outcome: "stale_version" };
-      }
-
-      const histRes = await supabase.from("inquiry_status_history").insert({
-        inquiry_id: rowId,
-        status: params.merchantStatus,
-        status_version: params.statusVersion,
-        source: params.source,
-        customer_visible_note: params.customerVisibleNote ?? null,
-        recorded_at: nowIso,
-      });
-      if (histRes.error && !isUniqueViolationError(histRes.error)) {
-        throw new DurablePersistenceError("Failed to persist inquiry status history row.");
-      }
-
-      if (params.eventId) {
-        await supabase
-          .from("webhook_events")
-          .update({ processing_status: "processed", processed_at: nowIso })
-          .eq("event_id", params.eventId);
-      }
-
-      const refreshed = await fetchFullSupabaseInquiryRow(supabase, {
-        hitownInquiryId: String(loaded.row.hitown_inquiry_id),
-      });
-      return {
-        outcome: "applied",
-        inquiry: refreshed.row ? mapSupabaseInquiryRow(refreshed.row) : undefined,
-      };
+      throw new DurablePersistenceError("Unexpected response from atomic inquiry status RPC.");
     },
   };
 }
@@ -1101,6 +817,7 @@ export async function reserveInquiryBeforeSubmission(
   const recordWithSnapshot: InquiryRecord = {
     ...params.record,
     request_body_hash: params.requestBodyHash,
+    submission_body_raw: params.submissionBodyRaw,
     submission_payload: params.submissionPayload,
   };
 
@@ -1140,7 +857,8 @@ export async function finalizeInquiryDelivery(
   const shouldAdvance =
     params.statusVersion !== undefined &&
     params.statusVersion > env.record.status_version &&
-    params.merchantStatus !== undefined;
+    params.merchantStatus !== undefined &&
+    isValidStatusTransition(env.record.merchant_status, params.merchantStatus);
 
   const updated: InquiryRecord = {
     ...env.record,
@@ -1188,6 +906,9 @@ export async function saveNewInquiry(
   requestBodyHash = ""
 ): Promise<InquiryRecord> {
   if (isLiveMode()) {
+    const rawBody =
+      record.submission_body_raw ||
+      JSON.stringify(record.submission_payload || { hitown_inquiry_id: record.hitown_inquiry_id });
     const reserved = await reserveInquiryBeforeSubmission({
       record,
       guestAccessToken,
@@ -1197,6 +918,7 @@ export async function saveNewInquiry(
           hitown_inquiry_id: record.hitown_inquiry_id,
           idempotency_key: record.idempotency_key,
         }),
+      submissionBodyRaw: rawBody,
       submissionPayload: record.submission_payload || {},
     });
     if (reserved.outcome === "idempotency_conflict") {

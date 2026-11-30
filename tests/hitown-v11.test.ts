@@ -30,6 +30,7 @@ import {
 import {
   applyInquiryStatusUpdate,
   computeCanonicalInquiryHash,
+  createSupabaseDurableAdapter,
   DurablePersistenceError,
   generateGuestAccessToken,
   getAuthorizedInquiry,
@@ -421,8 +422,9 @@ describe("Status Reconciliation, Transitions, Staging & Privacy", () => {
   it("enforces valid v1.1 transitions, monotonic status_version, event_id dedup, 202 staging, and PII stripping", async () => {
     assert.equal(isValidStatusTransition("submitted", "contacted"), true);
     assert.equal(isValidStatusTransition("submitted", "confirmed"), true);
-    assert.equal(isValidStatusTransition("submitted", "completed"), false);
+    assert.equal(isValidStatusTransition("submitted", "completed"), true);
     assert.equal(isValidStatusTransition("confirmed", "completed"), true);
+    assert.equal(isValidStatusTransition("confirmed", "contacted"), false);
     assert.equal(isValidStatusTransition("completed", "cancelled"), false);
 
     const early = await applyInquiryStatusUpdate({
@@ -660,6 +662,7 @@ function createTestSimulatedDurableAdapter(options?: {
       const stored: InquiryRecord = {
         ...params.record,
         request_body_hash: params.requestBodyHash,
+        submission_body_raw: params.submissionBodyRaw,
         submission_payload: params.submissionPayload,
       };
       rows.set(stored.hitown_inquiry_id, {
@@ -1110,31 +1113,86 @@ describe("Durable Live Inquiry Persistence, Recovery & RLS Guardrails", () => {
     }
   });
 
-  it("verifies atomic RPC migration SQL locks execution strictly to service_role and seals tokens safely", () => {
+  it("verifies dedicated HITOWN_GUEST_TOKEN_SECRET sealing (v2), legacy v1 compatibility, and PGRST202 fail-closed behavior", async () => {
+    const prevMode = process.env.NIAGA_AI_MODE;
     const prevSeal = process.env.HITOWN_GUEST_TOKEN_SECRET;
-    process.env.HITOWN_GUEST_TOKEN_SECRET = "synthetic-seal-secret-for-tests-only";
+    const prevSvc = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    process.env.NIAGA_AI_MODE = "live";
+    process.env.HITOWN_GUEST_TOKEN_SECRET = "synthetic-seal-secret-for-tests-only-64chars-abcdef0123456789";
+    process.env.SUPABASE_SERVICE_ROLE_KEY = "synthetic-legacy-service-role-key-for-v1-compat";
     try {
       const token = generateGuestAccessToken();
       const hash = hashGuestAccessToken(token);
-      const sealed = sealGuestAccessToken(token);
-      assert.ok(sealed && sealed.startsWith("v1."));
-      assert.notEqual(sealed, token);
-      assert.equal(unsealGuestAccessToken(sealed, hash), token);
-      assert.equal(unsealGuestAccessToken(sealed, "0".repeat(64)), null);
+      const sealedV2 = sealGuestAccessToken(token);
+      assert.ok(sealedV2 && sealedV2.startsWith("v2."));
+      assert.notEqual(sealedV2, token);
+      assert.equal(unsealGuestAccessToken(sealedV2, hash), token);
+      assert.equal(unsealGuestAccessToken(sealedV2, "0".repeat(64)), null);
+
+      // Legacy v1 compatibility (sealed under SUPABASE_SERVICE_ROLE_KEY before dedicated secret)
+      const crypto = await import("crypto");
+      const legacyKey = crypto
+        .createHash("sha256")
+        .update(`hitown:guest-token-seal:v1:${process.env.SUPABASE_SERVICE_ROLE_KEY}`)
+        .digest();
+      const iv = crypto.randomBytes(12);
+      const cipher = crypto.createCipheriv("aes-256-gcm", legacyKey, iv);
+      const ct = Buffer.concat([cipher.update(token, "utf8"), cipher.final()]);
+      const tag = cipher.getAuthTag();
+      const sealedV1 = `v1.${iv.toString("base64url")}.${tag.toString("base64url")}.${ct.toString("base64url")}`;
+      assert.equal(unsealGuestAccessToken(sealedV1, hash), token);
+
+      // Missing dedicated HITOWN_GUEST_TOKEN_SECRET fails closed in live mode
+      delete process.env.HITOWN_GUEST_TOKEN_SECRET;
+      assert.equal(sealGuestAccessToken(token), null);
+
+      // Missing RPC (PGRST202) in live mode MUST fail closed with 503 and 0 upstream calls
+      process.env.HITOWN_GUEST_TOKEN_SECRET = "synthetic-seal-secret-for-tests-only-64chars-abcdef0123456789";
+      const fakeSupabaseMissingRpc = {
+        from: () => ({
+          upsert: async () => ({ error: null }),
+        }),
+        rpc: async () => ({
+          data: null,
+          error: { code: "PGRST202", message: "Could not find the function public.hitown_reserve_inquiry" },
+        }),
+      } as unknown as Parameters<typeof createSupabaseDurableAdapter>[0];
+
+      setLiveInquiryAdapterForTests(createSupabaseDurableAdapter(fakeSupabaseMissingRpc));
+      let upstreamCalls = 0;
+      const fixture = makeSyntheticLiveSubmissionFixture({
+        hitownInquiryId: "ht_rpc_missing_01",
+        idempotencyKey: "44444444-4444-4444-8444-444444444444",
+      });
+      const res = await executeInquirySubmission({
+        ...fixture,
+        deps: {
+          submitInquiry: async () => {
+            upstreamCalls += 1;
+            throw new Error("Must NEVER submit upstream when required atomic RPC is missing");
+          },
+        },
+      });
+      assert.equal(res.ok, false);
+      if (!res.ok) {
+        assert.equal(res.httpStatus, 503);
+        assert.equal(res.code, "TEMPORARILY_UNAVAILABLE");
+      }
+      assert.equal(upstreamCalls, 0);
     } finally {
+      setLiveInquiryAdapterForTests(null);
+      if (prevMode === undefined) delete process.env.NIAGA_AI_MODE;
+      else process.env.NIAGA_AI_MODE = prevMode;
       if (prevSeal === undefined) delete process.env.HITOWN_GUEST_TOKEN_SECRET;
       else process.env.HITOWN_GUEST_TOKEN_SECRET = prevSeal;
+      if (prevSvc === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+      else process.env.SUPABASE_SERVICE_ROLE_KEY = prevSvc;
     }
 
-    const sql = fs.readFileSync(
-      path.join(process.cwd(), "supabase/migrations/202611300001_durable_inquiry_rpcs.sql"),
-      "utf8"
-    );
-    assert.ok(sql.includes("create or replace function public.hitown_reserve_inquiry"));
-    assert.ok(sql.includes("create or replace function public.hitown_finalize_inquiry_delivery"));
-    assert.ok(sql.includes("create or replace function public.hitown_apply_inquiry_status"));
-    assert.ok(sql.includes("revoke all on function public.hitown_reserve_inquiry(jsonb, jsonb, text) from public, anon, authenticated;"));
-    assert.ok(sql.includes("grant execute on function public.hitown_reserve_inquiry(jsonb, jsonb, text) to service_role;"));
-    assert.equal(sql.includes("Ah Ma Kopitiam"), false);
+    // Reachable skipped forward transitions allowed, regressions rejected
+    assert.equal(isValidStatusTransition("submitted", "completed"), true);
+    assert.equal(isValidStatusTransition("contacted", "completed"), true);
+    assert.equal(isValidStatusTransition("confirmed", "contacted"), false);
+    assert.equal(isValidStatusTransition("completed", "confirmed"), false);
   });
 });

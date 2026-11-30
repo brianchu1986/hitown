@@ -86,6 +86,7 @@ function mergeContactChannels(
 export async function executeInquirySubmission(params: {
   initialRecord: InquiryRecord;
   submission: NiagaInquirySubmission;
+  submissionBodyRaw?: string;
   requestBodyHash: string;
   merchant: Merchant;
   outlet: Outlet;
@@ -102,17 +103,21 @@ export async function executeInquirySubmission(params: {
 
   const freshGuestToken = generateGuestAccessToken();
   const submissionObject = params.submission as unknown as Record<string, unknown>;
+  // Serialize exact upstream bytes ONCE before atomic reservation and first submission
+  const submissionBodyRaw = params.submissionBodyRaw ?? JSON.stringify(params.submission);
 
-  // Step 1: Durably reserve inquiry BEFORE any upstream Niaga AI call
+  // Step 1: Durably reserve inquiry + exact serialized bytes BEFORE any upstream Niaga AI call
   let reserved;
   try {
     reserved = await reserveInquiryBeforeSubmission({
       record: {
         ...params.initialRecord,
         delivery_state: "pending_delivery",
+        submission_body_raw: submissionBodyRaw,
       },
       guestAccessToken: freshGuestToken,
       requestBodyHash: params.requestBodyHash,
+      submissionBodyRaw,
       submissionPayload: submissionObject,
       merchant: params.merchant,
       outlet: params.outlet,
@@ -240,11 +245,22 @@ export async function executeInquirySubmission(params: {
       };
     }
 
-    // Safely submit exact stored immutable submission payload with original Idempotency-Key
+    // Safely submit the EXACT stored serialized bytes (NEVER re-serializing JSONB!)
+    if (!existing.submission_body_raw) {
+      return {
+        ok: false,
+        httpStatus: 503,
+        code: "TEMPORARILY_UNAVAILABLE",
+        message: "Stored immutable request bytes are unavailable for safe retry.",
+        retryable: true,
+        deliveryState: "delivery_uncertain",
+      };
+    }
+
     const storedSubmission =
       (existing.submission_payload as unknown as NiagaInquirySubmission | null) ||
-      params.submission;
-    const storedBytes = new TextEncoder().encode(JSON.stringify(storedSubmission));
+      (JSON.parse(existing.submission_body_raw) as NiagaInquirySubmission);
+    const storedBytes = new TextEncoder().encode(existing.submission_body_raw);
     const retryResult = await submitFn(storedSubmission, existing.idempotency_key, storedBytes);
     return finalizeUpstreamOutcome({
       hitownInquiryId: existing.hitown_inquiry_id,
@@ -255,8 +271,8 @@ export async function executeInquirySubmission(params: {
     });
   }
 
-  // Step 3: Fresh reservation created -> submit exact immutable bytes to Niaga AI
-  const niagaBytes = new TextEncoder().encode(JSON.stringify(params.submission));
+  // Step 3: Fresh reservation created -> submit exact preserved serialized bytes to Niaga AI
+  const niagaBytes = new TextEncoder().encode(submissionBodyRaw);
   const niagaResult = await submitFn(
     params.submission,
     params.initialRecord.idempotency_key,
