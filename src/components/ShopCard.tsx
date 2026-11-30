@@ -11,7 +11,7 @@ interface ShopCardProps {
   card: MerchantOutletCard;
 }
 
-export function ShopCard({ card }: ShopCardProps) {
+export const ShopCard = React.memo(function ShopCard({ card }: ShopCardProps) {
   const { locale, t } = useApp();
   const { merchant, outlet } = card;
 
@@ -31,6 +31,8 @@ export function ShopCard({ card }: ShopCardProps) {
         <img
           src={merchant.cover_image_url}
           alt={merchant.merchant_name}
+          loading="lazy"
+          decoding="async"
           className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
         />
       </div>
@@ -92,4 +94,4 @@ export function ShopCard({ card }: ShopCardProps) {
       </div>
     </Link>
   );
-}
+});

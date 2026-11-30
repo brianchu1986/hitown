@@ -81,6 +81,7 @@ export function OutletCatalogClient({
         <img
           src={merchant.cover_image_url}
           alt={merchant.merchant_name}
+          decoding="async"
           className="h-full w-full object-cover"
         />
         <div className="absolute inset-0 bg-gradient-to-t from-[#003D2B]/90 via-[#003D2B]/25 to-black/25" />
@@ -253,6 +254,8 @@ export function OutletCatalogClient({
                         <img
                           src={product.image_url}
                           alt={pickLocalized(product.name, locale)}
+                          loading="lazy"
+                          decoding="async"
                           className="h-full w-full object-cover"
                         />
                         {!product.is_available && (

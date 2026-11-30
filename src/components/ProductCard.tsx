@@ -13,7 +13,11 @@ interface ProductCardProps {
   compact?: boolean;
 }
 
-export function ProductCard({ product, onQuickAdd, compact = false }: ProductCardProps) {
+export const ProductCard = React.memo(function ProductCard({
+  product,
+  onQuickAdd,
+  compact = false,
+}: ProductCardProps) {
   const { locale, t } = useApp();
   const hasOptions = product.option_groups.some((g) => g.is_available);
   const canOrder = product.is_available && product.accepting_inquiries;
@@ -31,6 +35,8 @@ export function ProductCard({ product, onQuickAdd, compact = false }: ProductCar
         <img
           src={product.image_url}
           alt={pickLocalized(product.name, locale)}
+          loading="lazy"
+          decoding="async"
           className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
         />
         {product.badge_label && (
@@ -102,4 +108,4 @@ export function ProductCard({ product, onQuickAdd, compact = false }: ProductCar
       </div>
     </div>
   );
-}
+});

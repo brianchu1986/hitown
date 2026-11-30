@@ -13,6 +13,7 @@ export default async function DealsPage() {
       towns={catalog.towns}
       dealProducts={dealProducts}
       merchantCards={catalog.merchantCards}
+      initialLiveSyncError={catalog.liveSyncError}
     />
   );
 }

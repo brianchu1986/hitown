@@ -3,6 +3,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { Minus, Plus, X, Check } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
+import { CustomizationOptionsSkeleton, Skeleton } from "@/components/Skeletons";
 import { formatMYR, pickLocalized } from "@/lib/i18n";
 import { computeExtraChoiceSurchargeSen } from "@/lib/pricing";
 import type { Merchant, Outlet, Product, SelectedOptionSnapshot } from "@/types/hitown";
@@ -11,6 +12,7 @@ interface CustomizationModalProps {
   product: Product | null;
   merchant: Merchant;
   outlet: Outlet;
+  loading?: boolean;
   onClose: () => void;
 }
 
@@ -18,14 +20,17 @@ export function CustomizationModal({
   product,
   merchant,
   outlet,
+  loading = false,
   onClose,
 }: CustomizationModalProps) {
   const { locale, t, addItemToCart } = useApp();
   const [quantity, setQuantity] = useState(1);
   const [itemNote, setItemNote] = useState("");
   const [selections, setSelections] = useState<Record<string, string[]>>({});
+  const [imageLoaded, setImageLoaded] = useState(false);
 
   useEffect(() => {
+    setImageLoaded(false);
     if (!product) return;
     setQuantity(1);
     setItemNote("");
@@ -124,11 +129,17 @@ export function CustomizationModal({
         onClick={(e) => e.stopPropagation()}
       >
         {/* Top photo header */}
-        <div className="relative h-44 w-full shrink-0 bg-[#E8F3EC]">
+        <div className="relative h-44 w-full shrink-0 bg-[#E8F3EC] overflow-hidden">
+          {!imageLoaded && <Skeleton className="absolute inset-0 h-full w-full rounded-none" />}
           <img
             src={product.image_url}
             alt={pickLocalized(product.name, locale)}
-            className="h-full w-full object-cover"
+            decoding="async"
+            onLoad={() => setImageLoaded(true)}
+            onError={() => setImageLoaded(true)}
+            className={`h-full w-full object-cover transition-opacity duration-200 ${
+              imageLoaded ? "opacity-100" : "opacity-0"
+            }`}
           />
           <div className="absolute inset-0 bg-gradient-to-t from-black/50 via-transparent to-black/20" />
           <button
@@ -158,9 +169,15 @@ export function CustomizationModal({
             </span>
           </div>
 
-          {product.option_groups
-            .filter((g) => g.is_available)
-            .map((group) => {
+          {loading ? (
+            <div className="space-y-2">
+              <p className="text-xs font-bold text-[#667085]">{t.states.loadingOptions}</p>
+              <CustomizationOptionsSkeleton />
+            </div>
+          ) : (
+            product.option_groups
+              .filter((g) => g.is_available)
+              .map((group) => {
               const selectedIds = selections[group.group_id] || [];
               const required = group.min_selections > 0;
               return (
@@ -237,7 +254,8 @@ export function CustomizationModal({
                   </div>
                 </div>
               );
-            })}
+            })
+          )}
 
           {/* Optional note for merchant */}
           <div className="rounded-2xl bg-white p-3.5 border border-[#003D2B]/8">
@@ -283,7 +301,7 @@ export function CustomizationModal({
 
           <button
             type="button"
-            disabled={!isValid}
+            disabled={!isValid || loading}
             onClick={handleConfirm}
             className="flex-1 rounded-2xl px-4 py-3 text-sm font-extrabold btn-tactile-orange disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-between"
           >

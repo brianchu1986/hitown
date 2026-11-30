@@ -4,6 +4,7 @@ import React from "react";
 import Link from "next/link";
 import { ArrowRight, Bike, ChevronRight, Lock, ReceiptText, ShoppingBag } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
+import { InquiryCardSkeleton } from "@/components/Skeletons";
 import { TopHeader } from "@/components/TopHeader";
 import { formatMYR } from "@/lib/i18n";
 import type { MerchantInquiryStatus } from "@/types/hitown";
@@ -18,7 +19,7 @@ const STATUS_BADGE_STYLES: Record<MerchantInquiryStatus, string> = {
 };
 
 export default function RequestsListPage() {
-  const { t, guestInquiries, cart, cartItemCount, cartSubtotalSen } = useApp();
+  const { hydrated, t, guestInquiries, cart, cartItemCount, cartSubtotalSen } = useApp();
 
   return (
     <div className="min-h-dvh bg-[#FFF7E8]">
@@ -50,7 +51,12 @@ export default function RequestsListPage() {
           </Link>
         )}
 
-        {guestInquiries.length === 0 ? (
+        {!hydrated ? (
+          <div className="space-y-3" aria-busy="true">
+            <InquiryCardSkeleton />
+            <InquiryCardSkeleton />
+          </div>
+        ) : guestInquiries.length === 0 ? (
           <div className="rounded-3xl bg-white p-8 text-center border border-[#003D2B]/10 shadow-xs">
             <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-[#E8F3EC] text-[#003D2B]">
               <ReceiptText className="h-7 w-7" />

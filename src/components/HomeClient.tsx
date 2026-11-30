@@ -1,9 +1,10 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useCallback, useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
+  AlertCircle,
   Apple,
   ArrowRight,
   Coffee,
@@ -16,12 +17,14 @@ import {
   MapPin,
   RefreshCw,
   Store,
+  WifiOff,
 } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
 import { CustomizationModal } from "@/components/CustomizationModal";
 import { FloatingRequestBar } from "@/components/FloatingRequestBar";
 import { ProductCard } from "@/components/ProductCard";
 import { ShopCard } from "@/components/ShopCard";
+import { MerchantCardSkeleton, ProductCardSkeleton } from "@/components/Skeletons";
 import { TopHeader } from "@/components/TopHeader";
 import { pickLocalized } from "@/lib/i18n";
 import { buildBecomeMerchantHref } from "@/lib/merchant-onboarding";
@@ -43,6 +46,7 @@ interface HomeClientProps {
   merchantCards: MerchantOutletCard[];
   products: ProductWithOutlet[];
   source?: "live" | "supabase" | "seed";
+  initialLiveSyncError?: string;
 }
 
 const CATEGORY_ICONS = {
@@ -67,6 +71,7 @@ export function HomeClient({
   collections,
   merchantCards: initialMerchantCards,
   products: initialProducts,
+  initialLiveSyncError,
 }: HomeClientProps) {
   const router = useRouter();
   const { locale, t, townId, setTownId, visitedOutletIds, addItemToCart } = useApp();
@@ -74,6 +79,9 @@ export function HomeClient({
   const [merchantCards, setMerchantCards] = useState(initialMerchantCards);
   const [products, setProducts] = useState(initialProducts);
   const [refreshingLive, setRefreshingLive] = useState(false);
+  const [catalogError, setCatalogError] = useState<"network" | "unavailable" | null>(
+    initialLiveSyncError ? "unavailable" : null
+  );
   const [customizingTarget, setCustomizingTarget] = useState<{
     product: ProductWithOutlet;
     merchant: Merchant;
@@ -99,21 +107,34 @@ export function HomeClient({
     [merchantCards, normalizedTownId]
   );
 
-  const handleRefreshLive = async () => {
+  const handleRefreshLive = useCallback(async () => {
     setRefreshingLive(true);
     try {
       const res = await fetch(`/api/catalog?town=${encodeURIComponent(normalizedTownId)}&refresh=1`, {
         cache: "no-store",
       });
-      if (res.ok) {
-        const data = await res.json();
-        setMerchantCards(data.merchantCards || []);
-        setProducts(data.products || []);
+      if (!res.ok) {
+        setCatalogError("unavailable");
+        return;
       }
+      const data = await res.json();
+      if (data.liveSyncError) {
+        setCatalogError("unavailable");
+      } else {
+        setCatalogError(null);
+      }
+      if (Array.isArray(data.merchantCards)) {
+        setMerchantCards(data.merchantCards);
+      }
+      if (Array.isArray(data.products)) {
+        setProducts(data.products);
+      }
+    } catch {
+      setCatalogError("network");
     } finally {
       setRefreshingLive(false);
     }
-  };
+  }, [normalizedTownId]);
 
   const explorerGoal = 5;
   const explorerCount = Math.min(explorerGoal, visitedOutletIds.length);
@@ -125,26 +146,29 @@ export function HomeClient({
     router.push(q ? `/explore?q=${encodeURIComponent(q)}` : "/explore");
   };
 
-  const handleQuickAdd = (product: ProductWithOutlet) => {
-    const match = merchantCards.find((c) => c.outlet.id === product.outlet_id);
-    if (!match) return;
-    const hasOptions = product.option_groups.some((g) => g.is_available);
-    if (hasOptions) {
-      setCustomizingTarget({
-        product,
-        merchant: match.merchant,
-        outlet: match.outlet,
-      });
-    } else {
-      addItemToCart({
-        merchant: match.merchant,
-        outlet: match.outlet,
-        product,
-        quantity: 1,
-        selectedOptions: [],
-      });
-    }
-  };
+  const handleQuickAdd = useCallback(
+    (product: ProductWithOutlet) => {
+      const match = merchantCards.find((c) => c.outlet.id === product.outlet_id);
+      if (!match) return;
+      const hasOptions = product.option_groups.some((g) => g.is_available);
+      if (hasOptions) {
+        setCustomizingTarget({
+          product,
+          merchant: match.merchant,
+          outlet: match.outlet,
+        });
+      } else {
+        addItemToCart({
+          merchant: match.merchant,
+          outlet: match.outlet,
+          product,
+          quantity: 1,
+          selectedOptions: [],
+        });
+      }
+    },
+    [merchantCards, addItemToCart]
+  );
 
   return (
     <div className="min-h-dvh bg-[#FFF7E8]">
@@ -348,7 +372,20 @@ export function HomeClient({
             )}
 
             {/* Product-First Shelf: Popular Near You Today */}
-            {popularProducts.length > 0 && (
+            {refreshingLive && popularProducts.length === 0 && catalogError !== null ? (
+              <section aria-busy="true">
+                <div className="mb-2.5 space-y-1">
+                  <h2 className="text-base font-extrabold text-[#003D2B]">
+                    {t.home.popularTitle}
+                  </h2>
+                  <p className="text-xs text-[#667085]">{t.states.initialLoading}</p>
+                </div>
+                <div className="-mx-4 flex gap-3 overflow-x-auto px-4 pb-2 no-scrollbar">
+                  <ProductCardSkeleton compact />
+                  <ProductCardSkeleton compact />
+                </div>
+              </section>
+            ) : popularProducts.length > 0 ? (
               <section>
                 <div className="flex items-end justify-between gap-2 mb-2.5">
                   <div>
@@ -376,9 +413,9 @@ export function HomeClient({
                   ))}
                 </div>
               </section>
-            )}
+            ) : null}
 
-            {/* Merchant-First Shelf: Shops in Town (or authentic empty live state) */}
+            {/* Merchant-First Shelf: Shops in Town (explicit loading, refresh, error, and empty states) */}
             <section>
               <div className="flex items-end justify-between gap-2 mb-3">
                 <div>
@@ -387,17 +424,60 @@ export function HomeClient({
                   </h2>
                   <p className="text-xs text-[#667085]">{t.home.shopsSubtitle}</p>
                 </div>
-                {townMerchants.length > 0 && (
-                  <Link
-                    href="/explore?view=shops"
-                    className="shrink-0 text-xs font-extrabold text-[#FF6500]"
-                  >
-                    {t.common.viewAll}
-                  </Link>
-                )}
+                <div className="flex items-center gap-2 shrink-0">
+                  {refreshingLive && townMerchants.length > 0 && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-[#E8F3EC] px-2.5 py-1 text-[10px] font-extrabold text-[#003D2B]">
+                      <RefreshCw className="h-3 w-3 animate-spin" />
+                      {t.states.backgroundRefreshing}
+                    </span>
+                  )}
+                  {townMerchants.length > 0 && (
+                    <Link
+                      href="/explore?view=shops"
+                      className="text-xs font-extrabold text-[#FF6500]"
+                    >
+                      {t.common.viewAll}
+                    </Link>
+                  )}
+                </div>
               </div>
 
-              {townMerchants.length === 0 ? (
+              {refreshingLive && townMerchants.length === 0 ? (
+                <div className="space-y-3" aria-busy="true">
+                  <p className="text-xs font-semibold text-[#667085]">{t.states.initialLoading}</p>
+                  <MerchantCardSkeleton />
+                  <MerchantCardSkeleton />
+                </div>
+              ) : catalogError && townMerchants.length === 0 ? (
+                <div className="rounded-3xl bg-white p-6 text-center border border-[#FF6500]/20 shadow-xs space-y-2.5">
+                  <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-[#FFF7E8] text-[#FF6500]">
+                    {catalogError === "network" ? (
+                      <WifiOff className="h-6 w-6" />
+                    ) : (
+                      <AlertCircle className="h-6 w-6" />
+                    )}
+                  </div>
+                  <h3 className="text-base font-extrabold text-[#003D2B]">
+                    {catalogError === "network"
+                      ? t.states.networkErrorTitle
+                      : t.states.catalogUnavailableTitle}
+                  </h3>
+                  <p className="text-xs text-[#667085] leading-relaxed">
+                    {catalogError === "network"
+                      ? t.states.networkErrorBody
+                      : t.states.catalogUnavailableBody}
+                  </p>
+                  <button
+                    type="button"
+                    disabled={refreshingLive}
+                    onClick={handleRefreshLive}
+                    className="mt-2 inline-flex items-center gap-2 rounded-2xl px-4 py-2.5 text-xs font-extrabold btn-tactile-orange disabled:opacity-60"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${refreshingLive ? "animate-spin" : ""}`} />
+                    {t.states.retryCta}
+                  </button>
+                </div>
+              ) : townMerchants.length === 0 ? (
                 <div className="rounded-3xl bg-white p-6 text-center border border-[#003D2B]/10 shadow-xs">
                   <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-[#E8F3EC] text-[#003D2B]">
                     <Store className="h-6 w-6" />
@@ -432,6 +512,22 @@ export function HomeClient({
                 </div>
               ) : (
                 <div className="space-y-3">
+                  {catalogError && (
+                    <div className="rounded-2xl bg-[#FFF7E8] border border-[#FF6500]/25 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs text-[#003D2B]">
+                      <span className="font-semibold">
+                        {catalogError === "network"
+                          ? t.states.networkErrorTitle
+                          : t.states.catalogUnavailableTitle}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleRefreshLive}
+                        className="shrink-0 font-extrabold text-[#FF6500] hover:underline"
+                      >
+                        {t.states.retryCta}
+                      </button>
+                    </div>
+                  )}
                   {townMerchants.map((card) => (
                     <ShopCard key={card.outlet.id} card={card} />
                   ))}

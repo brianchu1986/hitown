@@ -25,7 +25,11 @@ import { useApp } from "@/components/AppProvider";
 import { TopHeader } from "@/components/TopHeader";
 import { SEED_TOWNS } from "@/data/batu-pahat-seed";
 import { pickLocalized } from "@/lib/i18n";
-import { buildMerchantRegisterUrl, resolveKnownTown } from "@/lib/merchant-onboarding";
+import {
+  buildMerchantRegisterUrl,
+  PUBLIC_MERCHANT_LISTING_URL_PATTERN,
+  resolveKnownTown,
+} from "@/lib/merchant-onboarding";
 import { normalizeTownId } from "@/lib/pricing";
 
 const BENEFIT_ICONS: Record<string, React.ComponentType<{ className?: string }>> = {
@@ -290,6 +294,14 @@ export function BecomeMerchantClient() {
                 </li>
               ))}
             </ol>
+
+            <div className="rounded-2xl bg-[#E8F3EC]/70 border border-[#003D2B]/12 p-3 space-y-1.5">
+              <p className="text-[11px] font-extrabold text-[#003D2B]">{m.publicListingLabel}</p>
+              <p className="text-[11px] text-[#003D2B]/85 leading-relaxed">{m.publicListingHint}</p>
+              <code className="block rounded-xl bg-white px-3 py-2 text-[11px] font-bold text-[#003D2B] border border-[#003D2B]/10 break-all">
+                {PUBLIC_MERCHANT_LISTING_URL_PATTERN}
+              </code>
+            </div>
 
             <div className="rounded-2xl bg-[#FFF7E8] border border-[#003D2B]/10 p-3 flex items-start gap-2">
               <ShieldCheck className="h-4 w-4 text-[#003D2B] shrink-0 mt-0.5" />

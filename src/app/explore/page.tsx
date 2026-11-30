@@ -1,5 +1,6 @@
 import React, { Suspense } from "react";
 import { ExploreClient } from "@/components/ExploreClient";
+import { ExplorePageSkeleton } from "@/components/Skeletons";
 import { getCatalogData } from "@/lib/catalog";
 
 export const dynamic = "force-dynamic";
@@ -8,12 +9,13 @@ export default async function ExplorePage() {
   const catalog = await getCatalogData({ townId: "batu_pahat" });
 
   return (
-    <Suspense fallback={<div className="min-h-dvh bg-[#FFF7E8]" />}>
+    <Suspense fallback={<ExplorePageSkeleton />}>
       <ExploreClient
         initialTowns={catalog.towns}
         initialCategories={catalog.categories}
         initialMerchantCards={catalog.merchantCards}
         initialProducts={catalog.products}
+        initialLiveSyncError={catalog.liveSyncError}
       />
     </Suspense>
   );

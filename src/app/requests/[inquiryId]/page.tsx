@@ -17,8 +17,10 @@ import {
   RefreshCw,
   ShoppingBag,
   Sparkles,
+  WifiOff,
 } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
+import { StatusTimelineSkeleton } from "@/components/Skeletons";
 import { formatMYR } from "@/lib/i18n";
 import type { MerchantInquiryStatus, NiagaErrorCode, PublicInquiryStatus } from "@/types/hitown";
 
@@ -61,12 +63,14 @@ export default function InquiryDetailPage() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [errorCode, setErrorCode] = useState<NiagaErrorCode | null>(null);
+  const [isNetworkError, setIsNetworkError] = useState(false);
   const [copied, setCopied] = useState(false);
 
   const fetchInquiry = useCallback(
     async (opts?: { demoAdvance?: boolean; silent?: boolean }) => {
       if (!accessToken) {
         setLoading(false);
+        setIsNetworkError(false);
         setErrorCode("UNAUTHORIZED_TOKEN");
         return;
       }
@@ -87,6 +91,7 @@ export default function InquiryDetailPage() {
         const data = await res.json();
 
         if (!res.ok) {
+          setIsNetworkError(false);
           setErrorCode(
             (data.error?.code as NiagaErrorCode) ||
               (data.error_code as NiagaErrorCode) ||
@@ -101,6 +106,7 @@ export default function InquiryDetailPage() {
           setApiMode(data.mode);
         }
         setErrorCode(null);
+        setIsNetworkError(false);
 
         // Ensure private token & latest status are synced into local guest history
         const existingLocal = getTokenForInquiry(loaded.hitown_inquiry_id);
@@ -128,7 +134,8 @@ export default function InquiryDetailPage() {
           });
         }
       } catch {
-        setErrorCode("INTERNAL_ERROR");
+        setIsNetworkError(true);
+        setErrorCode("TEMPORARILY_UNAVAILABLE");
       } finally {
         setLoading(false);
         setRefreshing(false);
@@ -198,17 +205,17 @@ export default function InquiryDetailPage() {
 
       <div className="px-4 pt-4 space-y-4">
         {loading ? (
-          <div className="rounded-3xl bg-white p-10 text-center border border-[#003D2B]/10">
-            <Loader2 className="mx-auto h-7 w-7 animate-spin text-[#FF6500]" />
-            <p className="mt-3 text-xs font-bold text-[#667085]">
-              {t.deliveryStates.pending_delivery.label}
-            </p>
+          <div className="space-y-3" aria-busy="true">
+            <p className="text-xs font-bold text-[#667085]">{t.states.loadingInquiry}</p>
+            <StatusTimelineSkeleton />
           </div>
-        ) : errorCode || !inquiry ? (
+        ) : (errorCode || !inquiry) && !inquiry ? (
           <div className="rounded-3xl bg-white p-6 text-center border border-[#003D2B]/10 space-y-3">
             <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-[#FFF7E8] text-[#FF6500]">
               {errorCode === "UNAUTHORIZED_TOKEN" ? (
                 <Lock className="h-6 w-6" />
+              ) : isNetworkError ? (
+                <WifiOff className="h-6 w-6" />
               ) : (
                 <AlertCircle className="h-6 w-6" />
               )}
@@ -216,20 +223,59 @@ export default function InquiryDetailPage() {
             <h2 className="text-base font-extrabold text-[#003D2B]">
               {errorCode === "UNAUTHORIZED_TOKEN"
                 ? t.requests.missingTokenTitle
+                : isNetworkError
+                ? t.states.networkErrorTitle
                 : t.requests.detailTitle}
             </h2>
             <p className="text-xs text-[#667085] leading-relaxed">
-              {errorCode ? t.errors[errorCode] : t.requests.missingTokenBody}
+              {isNetworkError
+                ? t.states.networkErrorBody
+                : errorCode
+                ? t.errors[errorCode]
+                : t.requests.missingTokenBody}
             </p>
-            <Link
-              href="/requests"
-              className="inline-flex rounded-2xl px-5 py-2.5 text-xs font-extrabold btn-tactile-orange"
-            >
-              {t.requests.title}
-            </Link>
+            <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+              {errorCode !== "UNAUTHORIZED_TOKEN" && accessToken && (
+                <button
+                  type="button"
+                  onClick={() => fetchInquiry()}
+                  disabled={refreshing}
+                  className="inline-flex items-center gap-1.5 rounded-2xl px-4 py-2.5 text-xs font-extrabold btn-tactile-orange disabled:opacity-60"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
+                  {t.states.retryCta}
+                </button>
+              )}
+              <Link
+                href="/requests"
+                className="inline-flex rounded-2xl border border-[#003D2B]/15 bg-[#FFF7E8] px-4 py-2.5 text-xs font-extrabold text-[#003D2B]"
+              >
+                {t.requests.title}
+              </Link>
+            </div>
           </div>
-        ) : (
+        ) : inquiry ? (
           <>
+            {refreshing && (
+              <div className="flex items-center justify-center gap-1.5 rounded-2xl bg-[#E8F3EC] px-3 py-2 text-[11px] font-extrabold text-[#003D2B]">
+                <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                {t.states.backgroundRefreshing}
+              </div>
+            )}
+            {errorCode && (
+              <div className="rounded-2xl bg-[#FFF7E8] border border-[#FF6500]/25 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs text-[#003D2B]">
+                <span className="font-semibold">
+                  {isNetworkError ? t.states.networkErrorTitle : t.errors[errorCode]}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => fetchInquiry()}
+                  className="shrink-0 font-extrabold text-[#FF6500] hover:underline"
+                >
+                  {t.states.retryCta}
+                </button>
+              </div>
+            )}
             {/* Internal Delivery State Card */}
             <section
               className={`rounded-3xl p-4 border ${
@@ -482,7 +528,7 @@ export default function InquiryDetailPage() {
               </button>
             </section>
           </>
-        )}
+        ) : null}
       </div>
     </div>
   );

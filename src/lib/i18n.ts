@@ -233,6 +233,8 @@ export interface Dictionary {
     existingMerchantDesc: string;
     existingMerchantSteps: string[];
     existingMerchantSecurityNote: string;
+    publicListingLabel: string;
+    publicListingHint: string;
     howItWorksTitle: string;
     howItWorksSubtitle: string;
     howItWorksSteps: Array<{
@@ -248,6 +250,17 @@ export interface Dictionary {
     bottomCtaTitle: string;
     bottomCtaSubtitle: string;
     bottomBackHome: string;
+  };
+  states: {
+    initialLoading: string;
+    backgroundRefreshing: string;
+    networkErrorTitle: string;
+    networkErrorBody: string;
+    catalogUnavailableTitle: string;
+    catalogUnavailableBody: string;
+    retryCta: string;
+    loadingOptions: string;
+    loadingInquiry: string;
   };
   deliveryStates: Record<DeliveryState, { label: string; description: string }>;
   merchantStatuses: Record<MerchantInquiryStatus, { label: string; description: string }>;
@@ -518,15 +531,18 @@ const en: Dictionary = {
     existingMerchantDesc:
       "No new account needed. Enable Hi!Town directly inside your existing Niaga AI merchant workspace:",
     existingMerchantSteps: [
-      "Sign in to your existing Niaga AI merchant workspace.",
-      "Open Admin → Selling Methods.",
-      "Select and configure the Hi!Town sales channel.",
-      "Choose your participating outlet and products to display.",
-      "Review and approve your public contact details (phone / WhatsApp).",
-      "Publish your outlet once eligible so locals can find you on Hi!Town.",
+      "Sign in to your existing Niaga AI workspace.",
+      "Open Admin → Selling Methods → Configure Hi!Town.",
+      "Select your outlet and products.",
+      "Approve public contact details.",
+      "Publish the outlet.",
+      "Enable inquiries when ready.",
     ],
     existingMerchantSecurityNote:
       "For your security, never enter your Niaga AI password inside Hi!Town. All merchant login, catalog edits, and publication settings stay inside Niaga AI.",
+    publicListingLabel: "Public outlet listing URL format",
+    publicListingHint:
+      "Once your outlet is published in Niaga AI, customers can open and share your storefront directly at:",
     howItWorksTitle: "How it works",
     howItWorksSubtitle: "From setup to local customer inquiries in 3 steps",
     howItWorksSteps: [
@@ -584,6 +600,19 @@ const en: Dictionary = {
     bottomCtaSubtitle:
       "Start your business setup on Niaga AI or activate Hi!Town from Selling Methods in your existing workspace.",
     bottomBackHome: "Back to Hi!Town Home",
+  },
+  states: {
+    initialLoading: "Loading local shops…",
+    backgroundRefreshing: "Refreshing latest menu…",
+    networkErrorTitle: "Couldn't reach Hi!Town right now",
+    networkErrorBody:
+      "Please check your internet connection and tap Try Again to reload local shops.",
+    catalogUnavailableTitle: "Catalog temporarily unavailable",
+    catalogUnavailableBody:
+      "Live merchant sync is briefly unavailable right now. Please try again in a moment.",
+    retryCta: "Try Again",
+    loadingOptions: "Loading item options…",
+    loadingInquiry: "Loading your request status…",
   },
   deliveryStates: {
     pending_delivery: {
@@ -950,15 +979,18 @@ const bm: Dictionary = {
     existingMerchantDesc:
       "Tidak perlu akaun baharu. Aktifkan Hi!Town terus dari ruang kerja peniaga Niaga AI sedia ada anda:",
     existingMerchantSteps: [
-      "Log masuk ke ruang kerja peniaga Niaga AI sedia ada anda.",
-      "Pergi ke Admin → Selling Methods.",
-      "Pilih dan tetapkan saluran jualan Hi!Town.",
-      "Pilih cawangan serta produk yang ingin dipaparkan.",
-      "Semak dan sahkan maklumat hubungan awam anda (telefon / WhatsApp).",
-      "Terbitkan cawangan apabila layak supaya penduduk setempat dapat menemui kedai anda di Hi!Town.",
+      "Log masuk ke ruang kerja Niaga AI sedia ada anda.",
+      "Buka Admin → Selling Methods → Konfigurasi Hi!Town.",
+      "Pilih cawangan dan produk anda.",
+      "Sahkan maklumat hubungan awam anda.",
+      "Terbitkan cawangan anda.",
+      "Aktifkan pertanyaan pelanggan apabila sedia.",
     ],
     existingMerchantSecurityNote:
       "Demi keselamatan anda, jangan masukkan kata laluan Niaga AI anda di dalam Hi!Town. Semua log masuk peniaga, suntingan katalog dan penerbitan kekal di dalam Niaga AI.",
+    publicListingLabel: "Format pautan awam kedai anda",
+    publicListingHint:
+      "Selepas cawangan diterbitkan di Niaga AI, pelanggan boleh membuka dan berkongsi halaman kedai anda terus di:",
     howItWorksTitle: "Cara ia berfungsi",
     howItWorksSubtitle: "Dari pendaftaran hingga menerima permintaan pelanggan dalam 3 langkah",
     howItWorksSteps: [
@@ -1016,6 +1048,19 @@ const bm: Dictionary = {
     bottomCtaSubtitle:
       "Mulakan pendaftaran perniagaan anda di Niaga AI atau aktifkan Hi!Town melalui Selling Methods dalam ruang kerja sedia ada anda.",
     bottomBackHome: "Kembali ke Utama Hi!Town",
+  },
+  states: {
+    initialLoading: "Memuatkan kedai tempatan…",
+    backgroundRefreshing: "Mengemas kini menu terkini…",
+    networkErrorTitle: "Tidak dapat menyambung ke Hi!Town sekarang",
+    networkErrorBody:
+      "Sila semak sambungan internet anda dan tekan Cuba Lagi untuk memuat semula kedai tempatan.",
+    catalogUnavailableTitle: "Katalog tidak tersedia buat sementara waktu",
+    catalogUnavailableBody:
+      "Penyegerakan kedai langsung sedang tergendala seketika. Sila cuba lagi sebentar lagi.",
+    retryCta: "Cuba Lagi",
+    loadingOptions: "Memuatkan pilihan item…",
+    loadingInquiry: "Memuatkan status permintaan anda…",
   },
   deliveryStates: {
     pending_delivery: {
@@ -1364,15 +1409,17 @@ const zh: Dictionary = {
     existingMerchantTitle: "已有 Niaga AI 账号？直接启用 Hi!Town",
     existingMerchantDesc: "无需重新注册，直接在您现有的 Niaga AI 商家工作区中开启 Hi!Town：",
     existingMerchantSteps: [
-      "登录您现有的 Niaga AI 商家工作区。",
-      "前往 Admin → Selling Methods（销售方式）。",
-      "选择并配置 Hi!Town 销售渠道。",
-      "选择要参与展示的门店与商品。",
-      "核对并确认对外公开的联系方式（电话 / WhatsApp）。",
-      "符合条件后发布门店，即可在 Hi!Town 对本地顾客展示。",
+      "登录您现有的 Niaga AI 工作区。",
+      "打开 Admin → Selling Methods → 配置 Hi!Town。",
+      "选择您的门店与商品。",
+      "核对并确认对外公开的联系方式。",
+      "发布该门店。",
+      "准备好后开启顾客咨询功能。",
     ],
     existingMerchantSecurityNote:
       "为保障您的账号安全，请勿在 Hi!Town 内输入 Niaga AI 登录密码。所有商家登录、商品编辑与发布操作均在 Niaga AI 内完成。",
+    publicListingLabel: "公开门店页面链接格式",
+    publicListingHint: "门店在 Niaga AI 发布后，本地顾客可直接访问并分享您的门店专属链接：",
     howItWorksTitle: "入驻流程",
     howItWorksSubtitle: "简单 3 步，开始接收本地顾客咨询",
     howItWorksSteps: [
@@ -1426,6 +1473,17 @@ const zh: Dictionary = {
     bottomCtaTitle: "准备好迎接更多同镇顾客了吗？",
     bottomCtaSubtitle: "立即前往 Niaga AI 注册商家，或在现有工作区的 Selling Methods 中启用 Hi!Town。",
     bottomBackHome: "返回 Hi!Town 首页",
+  },
+  states: {
+    initialLoading: "正在加载本地好店…",
+    backgroundRefreshing: "正在刷新最新菜单…",
+    networkErrorTitle: "暂时无法连接 Hi!Town",
+    networkErrorBody: "请检查您的网络连接，然后点击重试以重新加载本地好店。",
+    catalogUnavailableTitle: "商品目录暂时不可用",
+    catalogUnavailableBody: "实时商家同步暂时繁忙，请稍候片刻再试。",
+    retryCta: "重试",
+    loadingOptions: "正在加载商品规格…",
+    loadingInquiry: "正在加载咨询单进度…",
   },
   deliveryStates: {
     pending_delivery: {

@@ -1,6 +1,7 @@
 import React, { Suspense } from "react";
 import type { Metadata } from "next";
 import { BecomeMerchantClient } from "@/components/BecomeMerchantClient";
+import { BecomeMerchantSkeleton } from "@/components/Skeletons";
 
 export const metadata: Metadata = {
   title: "Become a Merchant — Hi!Town",
@@ -10,13 +11,7 @@ export const metadata: Metadata = {
 
 export default function BecomeMerchantPage() {
   return (
-    <Suspense
-      fallback={
-        <div className="min-h-dvh bg-[#FFF7E8] p-6">
-          <div className="h-44 rounded-3xl bg-white/70 animate-pulse" />
-        </div>
-      }
-    >
+    <Suspense fallback={<BecomeMerchantSkeleton />}>
       <BecomeMerchantClient />
     </Suspense>
   );

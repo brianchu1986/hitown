@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { describe, it, beforeEach } from "node:test";
 import {
   CATALOG_RETENTION_MS,
@@ -21,6 +23,8 @@ import { DICTIONARIES } from "@/lib/i18n";
 import {
   buildBecomeMerchantHref,
   buildMerchantRegisterUrl,
+  buildPublicMerchantListingPath,
+  PUBLIC_MERCHANT_LISTING_URL_PATTERN,
   resolveKnownTown,
 } from "@/lib/merchant-onboarding";
 import {
@@ -503,26 +507,31 @@ describe("Merchant Recruitment & Onboarding (URLs & EN/BM/ZH i18n)", () => {
     try {
       assert.equal(
         buildMerchantRegisterUrl(),
-        "https://niagaai.my/register?utm_source=hitown&utm_medium=marketplace&utm_campaign=merchant_onboarding&town=batu_pahat"
+        "https://niagaai.my/niaga_ai/register?utm_source=hitown&utm_medium=marketplace&utm_campaign=merchant_onboarding&town=batu_pahat"
       );
       assert.equal(
         buildMerchantRegisterUrl("batu-pahat"),
-        "https://niagaai.my/register?utm_source=hitown&utm_medium=marketplace&utm_campaign=merchant_onboarding&town=batu_pahat"
+        "https://niagaai.my/niaga_ai/register?utm_source=hitown&utm_medium=marketplace&utm_campaign=merchant_onboarding&town=batu_pahat"
       );
       assert.equal(
         buildMerchantRegisterUrl("muar"),
-        "https://niagaai.my/register?utm_source=hitown&utm_medium=marketplace&utm_campaign=merchant_onboarding&town=muar"
+        "https://niagaai.my/niaga_ai/register?utm_source=hitown&utm_medium=marketplace&utm_campaign=merchant_onboarding&town=muar"
       );
       assert.equal(
-        buildMerchantRegisterUrl("kluang", "https://staging.niagaai.my/register"),
-        "https://staging.niagaai.my/register?utm_source=hitown&utm_medium=marketplace&utm_campaign=merchant_onboarding&town=kluang"
+        buildMerchantRegisterUrl("kluang", "https://staging.niagaai.my/niaga_ai/register"),
+        "https://staging.niagaai.my/niaga_ai/register?utm_source=hitown&utm_medium=marketplace&utm_campaign=merchant_onboarding&town=kluang"
       );
       // Rejects unsafe non-HTTP schemes and falls back safely
       assert.equal(
         buildMerchantRegisterUrl("yong_peng", "javascript:alert(1)"),
-        "https://niagaai.my/register?utm_source=hitown&utm_medium=marketplace&utm_campaign=merchant_onboarding&town=yong_peng"
+        "https://niagaai.my/niaga_ai/register?utm_source=hitown&utm_medium=marketplace&utm_campaign=merchant_onboarding&town=yong_peng"
       );
       assert.equal(buildBecomeMerchantHref("batu-pahat"), "/become-a-merchant?town=batu_pahat");
+      assert.equal(
+        buildPublicMerchantListingPath("m_001", "out_001"),
+        "/m/m_001?outlet=out_001"
+      );
+      assert.equal(PUBLIC_MERCHANT_LISTING_URL_PATTERN, "/m/<merchant_id>?outlet=<outlet_id>");
       assert.equal(resolveKnownTown("batu_pahat").is_coming_soon, false);
       assert.equal(resolveKnownTown("muar").is_coming_soon, true);
     } finally {
@@ -531,7 +540,7 @@ describe("Merchant Recruitment & Onboarding (URLs & EN/BM/ZH i18n)", () => {
     }
   });
 
-  it("provides complete EN, BM, and ZH translations for merchant onboarding", () => {
+  it("provides complete EN, BM, and ZH translations for merchant onboarding and loading/error states", () => {
     assert.equal(DICTIONARIES.en.merchant.ctaLabel, "Become a Merchant");
     assert.equal(DICTIONARIES.bm.merchant.ctaLabel, "Sertai Sebagai Peniaga");
     assert.equal(DICTIONARIES.zh.merchant.ctaLabel, "成为商家");
@@ -539,11 +548,21 @@ describe("Merchant Recruitment & Onboarding (URLs & EN/BM/ZH i18n)", () => {
       DICTIONARIES.en.merchant.heroTitle,
       "Your shop. Your town. More opportunities."
     );
+    assert.equal(
+      DICTIONARIES.en.merchant.existingMerchantSteps[1],
+      "Open Admin → Selling Methods → Configure Hi!Town."
+    );
+    assert.equal(
+      DICTIONARIES.en.merchant.existingMerchantSteps[5],
+      "Enable inquiries when ready."
+    );
 
     for (const locale of ["en", "bm", "zh"] as const) {
       const m = DICTIONARIES[locale].merchant;
       assert.ok(m.heroTitle.length > 0);
       assert.ok(m.heroSubtitle.length > 0);
+      assert.ok(m.publicListingLabel.length > 0);
+      assert.ok(m.publicListingHint.length > 0);
       assert.equal(m.benefits.length, 5);
       assert.equal(m.existingMerchantSteps.length, 6);
       assert.equal(m.howItWorksSteps.length, 3);
@@ -551,6 +570,34 @@ describe("Merchant Recruitment & Onboarding (URLs & EN/BM/ZH i18n)", () => {
       assert.ok(m.emptyTownPrompt("Batu Pahat").includes("Batu Pahat"));
       assert.ok(m.townLiveNotice("Batu Pahat").includes("Batu Pahat"));
       assert.ok(m.townComingSoonNotice("Muar").includes("Muar"));
+
+      const s = DICTIONARIES[locale].states;
+      assert.ok(s.initialLoading.length > 0);
+      assert.ok(s.backgroundRefreshing.length > 0);
+      assert.ok(s.networkErrorTitle.length > 0);
+      assert.ok(s.networkErrorBody.length > 0);
+      assert.ok(s.catalogUnavailableTitle.length > 0);
+      assert.ok(s.catalogUnavailableBody.length > 0);
+      assert.ok(s.retryCta.length > 0);
+      assert.ok(s.loadingOptions.length > 0);
+      assert.ok(s.loadingInquiry.length > 0);
     }
+  });
+
+  it("enforces PWA service worker cache safety and reduced-motion skeleton CSS", () => {
+    const sw = fs.readFileSync(path.join(process.cwd(), "public/sw.js"), "utf8");
+    assert.ok(sw.includes('url.pathname.startsWith("/api/")'));
+    assert.ok(sw.includes('url.pathname === "/requests"'));
+    assert.ok(sw.includes('url.pathname.startsWith("/requests/")'));
+    assert.ok(sw.includes('url.pathname.startsWith("/request/")'));
+    assert.ok(sw.includes('url.searchParams.has("token")'));
+    assert.ok(sw.includes('request.headers.has("authorization")'));
+    assert.ok(sw.includes('request.headers.has("x-guest-access-token")'));
+    assert.ok(sw.includes('cacheControl.includes("no-store")'));
+    assert.ok(sw.includes('cacheControl.includes("private")'));
+
+    const css = fs.readFileSync(path.join(process.cwd(), "src/app/globals.css"), "utf8");
+    assert.ok(css.includes(".skeleton-shimmer"));
+    assert.ok(css.includes("prefers-reduced-motion: reduce"));
   });
 });

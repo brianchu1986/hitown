@@ -36,6 +36,7 @@ interface PendingSwitchRequest {
 }
 
 interface AppContextValue {
+  hydrated: boolean;
   locale: Locale;
   setLocale: (locale: Locale) => void;
   t: Dictionary;
@@ -350,6 +351,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   return (
     <AppContext.Provider
       value={{
+        hydrated,
         locale,
         setLocale,
         t,

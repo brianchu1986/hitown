@@ -1,17 +1,31 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { ArrowRight, Bike, Search, ShoppingBag, Store, Utensils, X } from "lucide-react";
+import {
+  AlertCircle,
+  ArrowRight,
+  Bike,
+  Compass,
+  RefreshCw,
+  Search,
+  ShoppingBag,
+  Store,
+  Utensils,
+  WifiOff,
+  X,
+} from "lucide-react";
 import { useApp } from "@/components/AppProvider";
 import { CustomizationModal } from "@/components/CustomizationModal";
 import { FloatingRequestBar } from "@/components/FloatingRequestBar";
 import { ProductCard } from "@/components/ProductCard";
 import { ShopCard } from "@/components/ShopCard";
+import { MerchantCardSkeleton, ProductCardSkeleton } from "@/components/Skeletons";
 import { TopHeader } from "@/components/TopHeader";
 import { pickLocalized } from "@/lib/i18n";
 import { buildBecomeMerchantHref, resolveKnownTown } from "@/lib/merchant-onboarding";
+import { normalizeTownId } from "@/lib/pricing";
 import type {
   Category,
   FulfillmentMode,
@@ -27,16 +41,20 @@ interface ExploreClientProps {
   initialCategories: Category[];
   initialMerchantCards: MerchantOutletCard[];
   initialProducts: ProductWithOutlet[];
+  initialLiveSyncError?: string;
 }
+
+type ExploreFetchState = "idle" | "initial_loading" | "refreshing" | "network_error" | "unavailable";
 
 export function ExploreClient({
   initialTowns,
   initialCategories,
   initialMerchantCards,
   initialProducts,
+  initialLiveSyncError,
 }: ExploreClientProps) {
   const searchParams = useSearchParams();
-  const { locale, t, townId, addItemToCart } = useApp();
+  const { locale, t, townId, setTownId, addItemToCart } = useApp();
 
   const [viewMode, setViewMode] = useState<"products" | "shops">(
     searchParams.get("view") === "shops" ? "shops" : "products"
@@ -46,10 +64,20 @@ export function ExploreClient({
   );
   const [fulfillment, setFulfillment] = useState<FulfillmentMode | "all">("all");
   const [query, setQuery] = useState<string>(searchParams.get("q") || "");
+  const [debouncedQuery, setDebouncedQuery] = useState<string>(searchParams.get("q") || "");
 
   const [merchantCards, setMerchantCards] = useState<MerchantOutletCard[]>(initialMerchantCards);
   const [products, setProducts] = useState<ProductWithOutlet[]>(initialProducts);
-  const [loading, setLoading] = useState(false);
+  const [fetchState, setFetchState] = useState<ExploreFetchState>(
+    initialLiveSyncError ? "unavailable" : "idle"
+  );
+  const [retryCounter, setRetryCounter] = useState(0);
+
+  // Track whether we can reuse server-rendered Batu Pahat initial data without a redundant mount fetch
+  const skippedInitialRef = useRef(false);
+  const hasLoadedDataRef = useRef(
+    initialMerchantCards.length > 0 || initialProducts.length > 0
+  );
 
   const [customizingTarget, setCustomizingTarget] = useState<{
     product: ProductWithOutlet;
@@ -57,32 +85,76 @@ export function ExploreClient({
     outlet: Outlet;
   } | null>(null);
 
-  // Query Supabase catalog cache API whenever filters change
+  const normalizedTownId = normalizeTownId(townId);
+  const activeTown = resolveKnownTown(normalizedTownId, initialTowns);
+  const activeTownName = pickLocalized(activeTown.name, locale);
+  const isComingSoon = Boolean(activeTown.is_coming_soon);
+
+  // Debounce search typing to avoid redundant API requests on every keystroke
   useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedQuery(query);
+    }, 220);
+    return () => clearTimeout(timer);
+  }, [query]);
+
+  // Query catalog API whenever filters/town change (skipping duplicate initial mount fetch)
+  useEffect(() => {
+    if (isComingSoon) {
+      setFetchState("idle");
+      return;
+    }
+
+    const isDefaultInitialQuery =
+      !skippedInitialRef.current &&
+      retryCounter === 0 &&
+      normalizedTownId === "batu_pahat" &&
+      selectedCategory === "all" &&
+      fulfillment === "all" &&
+      debouncedQuery.trim() === "";
+
+    if (isDefaultInitialQuery) {
+      skippedInitialRef.current = true;
+      return;
+    }
+    skippedInitialRef.current = true;
+
     let active = true;
     const controller = new AbortController();
 
     async function fetchCatalog() {
-      setLoading(true);
+      // Keep valid cached data visible during background refresh instead of flashing skeletons
+      setFetchState(hasLoadedDataRef.current ? "refreshing" : "initial_loading");
       try {
-        const qs = new URLSearchParams({ town_id: townId });
+        const qs = new URLSearchParams({ town_id: normalizedTownId });
         if (selectedCategory !== "all") qs.set("category", selectedCategory);
         if (fulfillment !== "all") qs.set("fulfillment", fulfillment);
-        if (query.trim()) qs.set("q", query.trim());
+        if (debouncedQuery.trim()) qs.set("q", debouncedQuery.trim());
+        if (retryCounter > 0) qs.set("refresh", "1");
 
         const res = await fetch(`/api/catalog?${qs.toString()}`, {
           signal: controller.signal,
         });
-        if (!res.ok) return;
-        const data = await res.json();
-        if (active) {
-          setMerchantCards(data.merchantCards || []);
-          setProducts(data.products || []);
+        if (!res.ok) {
+          if (active) setFetchState("unavailable");
+          return;
         }
-      } catch {
-        // Ignore abort errors
-      } finally {
-        if (active) setLoading(false);
+        const data = await res.json();
+        if (!active) return;
+
+        const nextMerchants: MerchantOutletCard[] = Array.isArray(data.merchantCards)
+          ? data.merchantCards
+          : [];
+        const nextProducts: ProductWithOutlet[] = Array.isArray(data.products) ? data.products : [];
+        setMerchantCards(nextMerchants);
+        setProducts(nextProducts);
+        hasLoadedDataRef.current = nextMerchants.length > 0 || nextProducts.length > 0;
+        setFetchState(data.liveSyncError ? "unavailable" : "idle");
+      } catch (err) {
+        if (!active || (err instanceof DOMException && err.name === "AbortError")) {
+          return;
+        }
+        setFetchState("network_error");
       }
     }
 
@@ -91,240 +163,349 @@ export function ExploreClient({
       active = false;
       controller.abort();
     };
-  }, [townId, selectedCategory, fulfillment, query]);
+  }, [normalizedTownId, isComingSoon, selectedCategory, fulfillment, debouncedQuery, retryCounter]);
 
-  const handleQuickAdd = (product: ProductWithOutlet) => {
-    const match =
-      merchantCards.find((c) => c.outlet.id === product.outlet_id) ||
-      initialMerchantCards.find((c) => c.outlet.id === product.outlet_id);
-    if (!match) return;
-    const hasOptions = product.option_groups.some((g) => g.is_available);
-    if (hasOptions) {
-      setCustomizingTarget({
-        product,
-        merchant: match.merchant,
-        outlet: match.outlet,
-      });
-    } else {
-      addItemToCart({
-        merchant: match.merchant,
-        outlet: match.outlet,
-        product,
-        quantity: 1,
-        selectedOptions: [],
-      });
-    }
-  };
+  const handleQuickAdd = useCallback(
+    (product: ProductWithOutlet) => {
+      const match =
+        merchantCards.find((c) => c.outlet.id === product.outlet_id) ||
+        initialMerchantCards.find((c) => c.outlet.id === product.outlet_id);
+      if (!match) return;
+      const hasOptions = product.option_groups.some((g) => g.is_available);
+      if (hasOptions) {
+        setCustomizingTarget({
+          product,
+          merchant: match.merchant,
+          outlet: match.outlet,
+        });
+      } else {
+        addItemToCart({
+          merchant: match.merchant,
+          outlet: match.outlet,
+          product,
+          quantity: 1,
+          selectedOptions: [],
+        });
+      }
+    },
+    [merchantCards, initialMerchantCards, addItemToCart]
+  );
 
   const resetFilters = () => {
     setSelectedCategory("all");
     setFulfillment("all");
     setQuery("");
+    setDebouncedQuery("");
   };
 
   const hasActiveFilters =
     selectedCategory !== "all" || fulfillment !== "all" || query.trim().length > 0;
-  const activeTown = resolveKnownTown(townId, initialTowns);
-  const activeTownName = pickLocalized(activeTown.name, locale);
 
   const activeCount = useMemo(
     () => (viewMode === "products" ? products.length : merchantCards.length),
     [viewMode, products.length, merchantCards.length]
   );
 
+  const isInitialLoading = fetchState === "initial_loading";
+  const isBackgroundRefreshing = fetchState === "refreshing";
+  const hasErrorWithoutData =
+    (fetchState === "network_error" || fetchState === "unavailable") && activeCount === 0;
+
   return (
     <div className="min-h-dvh bg-[#FFF7E8]">
       <TopHeader surface="white" towns={initialTowns} />
 
       <div className="px-4 pt-4 space-y-4 pb-10">
-        <div>
-          <h1 className="text-xl font-extrabold text-[#003D2B]">{t.explore.title}</h1>
-          <p className="text-xs text-[#667085]">{t.explore.subtitle}</p>
-        </div>
-
-        {/* Search box */}
-        <div className="relative">
-          <Search className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-[#667085]" />
-          <input
-            id="explore-search"
-            name="q"
-            type="search"
-            aria-label={t.explore.searchPlaceholder}
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder={t.explore.searchPlaceholder}
-            className="w-full rounded-2xl bg-white border border-[#003D2B]/12 py-3 pl-10 pr-10 text-sm text-[#202520] placeholder:text-[#667085] focus:border-[#FF6500] focus:outline-none"
-          />
-          {query && (
-            <button
-              type="button"
-              onClick={() => setQuery("")}
-              className="absolute right-3 top-1/2 -translate-y-1/2 text-[#667085]"
-              aria-label="Clear search"
-            >
-              <X className="h-4 w-4" />
-            </button>
+        <div className="flex items-start justify-between gap-2">
+          <div>
+            <h1 className="text-xl font-extrabold text-[#003D2B]">{t.explore.title}</h1>
+            <p className="text-xs text-[#667085]">{t.explore.subtitle}</p>
+          </div>
+          {isBackgroundRefreshing && (
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#E8F3EC] px-2.5 py-1 text-[10px] font-extrabold text-[#003D2B]">
+              <RefreshCw className="h-3 w-3 animate-spin" />
+              {t.states.backgroundRefreshing}
+            </span>
           )}
         </div>
 
-        {/* Products vs Shops segmented toggle */}
-        <div className="grid grid-cols-2 rounded-2xl bg-[#E8F3EC] p-1 border border-[#003D2B]/10">
-          <button
-            type="button"
-            onClick={() => setViewMode("products")}
-            className={`flex items-center justify-center gap-1.5 rounded-xl py-2.5 text-xs font-extrabold transition-all ${
-              viewMode === "products"
-                ? "bg-white text-[#003D2B] shadow-xs"
-                : "text-[#003D2B]/70"
-            }`}
-          >
-            <Utensils className="h-3.5 w-3.5" />
-            {t.explore.productsTab} ({products.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setViewMode("shops")}
-            className={`flex items-center justify-center gap-1.5 rounded-xl py-2.5 text-xs font-extrabold transition-all ${
-              viewMode === "shops"
-                ? "bg-white text-[#003D2B] shadow-xs"
-                : "text-[#003D2B]/70"
-            }`}
-          >
-            <Store className="h-3.5 w-3.5" />
-            {t.explore.shopsTab} ({merchantCards.length})
-          </button>
-        </div>
+        {isComingSoon ? (
+          <section className="rounded-3xl bg-white p-6 text-center border border-[#003D2B]/10 shadow-xs">
+            <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-[#FFC400]/25 text-[#FF6500]">
+              <Compass className="h-7 w-7" />
+            </div>
+            <h2 className="mt-3 text-lg font-extrabold text-[#003D2B]">
+              {t.home.comingSoonTownTitle}
+            </h2>
+            <p className="mt-1.5 text-sm text-[#667085] leading-relaxed">
+              {t.home.comingSoonTownBody}
+            </p>
+            <button
+              type="button"
+              onClick={() => setTownId("batu_pahat")}
+              className="mt-5 inline-flex items-center gap-2 rounded-2xl px-5 py-3 text-sm font-extrabold btn-tactile-orange"
+            >
+              {t.home.switchToBatuPahat}
+              <ArrowRight className="h-4 w-4" />
+            </button>
+            <div className="mt-5 border-t border-[#003D2B]/10 pt-4 space-y-2.5">
+              <p className="text-xs text-[#667085] leading-relaxed">
+                {t.merchant.emptyTownComingSoonPrompt(activeTownName)}
+              </p>
+              <Link
+                href={buildBecomeMerchantHref(activeTown.id)}
+                className="inline-flex items-center gap-1.5 rounded-2xl border border-[#003D2B]/15 bg-[#FFF7E8] px-4 py-2 text-xs font-extrabold text-[#003D2B] hover:border-[#FF6500] transition-colors"
+              >
+                <Store className="h-3.5 w-3.5 text-[#FF6500]" />
+                <span>{t.merchant.emptyTownCta}</span>
+                <ArrowRight className="h-3.5 w-3.5 text-[#FF6500]" />
+              </Link>
+            </div>
+          </section>
+        ) : (
+          <>
+            {/* Search box */}
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-[#667085]" />
+              <input
+                id="explore-search"
+                name="q"
+                type="search"
+                aria-label={t.explore.searchPlaceholder}
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder={t.explore.searchPlaceholder}
+                className="w-full rounded-2xl bg-white border border-[#003D2B]/12 py-3 pl-10 pr-10 text-sm text-[#202520] placeholder:text-[#667085] focus:border-[#FF6500] focus:outline-none"
+              />
+              {query && (
+                <button
+                  type="button"
+                  onClick={() => setQuery("")}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-[#667085]"
+                  aria-label="Clear search"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              )}
+            </div>
 
-        {/* Category Filter Chips */}
-        <div className="-mx-4 flex gap-2 overflow-x-auto px-4 no-scrollbar">
-          <button
-            type="button"
-            onClick={() => setSelectedCategory("all")}
-            className={`shrink-0 rounded-full px-3.5 py-1.5 text-xs font-extrabold border transition-all ${
-              selectedCategory === "all"
-                ? "bg-[#003D2B] text-white border-[#003D2B]"
-                : "bg-white text-[#202520] border-[#003D2B]/12"
-            }`}
-          >
-            {t.explore.allCategories}
-          </button>
-          {initialCategories.map((cat) => {
-            const active = selectedCategory === cat.id;
-            return (
+            {/* Products vs Shops segmented toggle */}
+            <div className="grid grid-cols-2 rounded-2xl bg-[#E8F3EC] p-1 border border-[#003D2B]/10">
               <button
-                key={cat.id}
                 type="button"
-                onClick={() => setSelectedCategory(cat.id)}
+                onClick={() => setViewMode("products")}
+                className={`flex items-center justify-center gap-1.5 rounded-xl py-2.5 text-xs font-extrabold transition-all ${
+                  viewMode === "products"
+                    ? "bg-white text-[#003D2B] shadow-xs"
+                    : "text-[#003D2B]/70"
+                }`}
+              >
+                <Utensils className="h-3.5 w-3.5" />
+                {t.explore.productsTab} ({products.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode("shops")}
+                className={`flex items-center justify-center gap-1.5 rounded-xl py-2.5 text-xs font-extrabold transition-all ${
+                  viewMode === "shops" ? "bg-white text-[#003D2B] shadow-xs" : "text-[#003D2B]/70"
+                }`}
+              >
+                <Store className="h-3.5 w-3.5" />
+                {t.explore.shopsTab} ({merchantCards.length})
+              </button>
+            </div>
+
+            {/* Category Filter Chips */}
+            <div className="-mx-4 flex gap-2 overflow-x-auto px-4 no-scrollbar">
+              <button
+                type="button"
+                onClick={() => setSelectedCategory("all")}
                 className={`shrink-0 rounded-full px-3.5 py-1.5 text-xs font-extrabold border transition-all ${
-                  active
-                    ? "bg-[#FF6500] text-white border-[#FF6500]"
+                  selectedCategory === "all"
+                    ? "bg-[#003D2B] text-white border-[#003D2B]"
                     : "bg-white text-[#202520] border-[#003D2B]/12"
                 }`}
               >
-                {pickLocalized(cat.name, locale)}
+                {t.explore.allCategories}
               </button>
-            );
-          })}
-        </div>
+              {initialCategories.map((cat) => {
+                const active = selectedCategory === cat.id;
+                return (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    onClick={() => setSelectedCategory(cat.id)}
+                    className={`shrink-0 rounded-full px-3.5 py-1.5 text-xs font-extrabold border transition-all ${
+                      active
+                        ? "bg-[#FF6500] text-white border-[#FF6500]"
+                        : "bg-white text-[#202520] border-[#003D2B]/12"
+                    }`}
+                  >
+                    {pickLocalized(cat.name, locale)}
+                  </button>
+                );
+              })}
+            </div>
 
-        {/* Fulfillment Mode Filter */}
-        <div className="flex flex-wrap gap-2">
-          {(
-            [
-              { id: "all", label: t.explore.allFulfillment, icon: null },
-              { id: "self_pickup", label: t.common.selfPickup, icon: ShoppingBag },
-              { id: "merchant_delivery", label: t.common.merchantDelivery, icon: Bike },
-            ] as const
-          ).map((opt) => {
-            const active = fulfillment === opt.id;
-            const Icon = opt.icon;
-            return (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => setFulfillment(opt.id)}
-                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[11px] font-bold border transition-all ${
-                  active
-                    ? "bg-[#FFC400] text-[#003D2B] border-[#FFC400]"
-                    : "bg-white text-[#667085] border-[#003D2B]/10"
-                }`}
-              >
-                {Icon && <Icon className="h-3 w-3" />}
-                {opt.label}
-              </button>
-            );
-          })}
-        </div>
+            {/* Fulfillment Mode Filter */}
+            <div className="flex flex-wrap gap-2">
+              {(
+                [
+                  { id: "all", label: t.explore.allFulfillment, icon: null },
+                  { id: "self_pickup", label: t.common.selfPickup, icon: ShoppingBag },
+                  { id: "merchant_delivery", label: t.common.merchantDelivery, icon: Bike },
+                ] as const
+              ).map((opt) => {
+                const active = fulfillment === opt.id;
+                const Icon = opt.icon;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setFulfillment(opt.id)}
+                    className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[11px] font-bold border transition-all ${
+                      active
+                        ? "bg-[#FFC400] text-[#003D2B] border-[#FFC400]"
+                        : "bg-white text-[#667085] border-[#003D2B]/10"
+                    }`}
+                  >
+                    {Icon && <Icon className="h-3 w-3" />}
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
 
-        {/* Results */}
-        {loading ? (
-          <div className="grid grid-cols-2 gap-3 pt-2">
-            {[1, 2, 3, 4].map((n) => (
-              <div
-                key={n}
-                className="h-56 rounded-3xl bg-white/70 animate-pulse border border-[#003D2B]/5"
-              />
-            ))}
-          </div>
-        ) : activeCount === 0 ? (
-          <div className="rounded-3xl bg-white p-7 text-center border border-[#003D2B]/10 space-y-2.5">
-            {hasActiveFilters ? (
-              <>
-                <h3 className="text-base font-extrabold text-[#003D2B]">
-                  {t.explore.noResultsTitle}
-                </h3>
-                <p className="text-xs text-[#667085]">{t.explore.noResultsBody}</p>
+            {/* Non-blocking error notice if cached results are still displayed */}
+            {(fetchState === "network_error" || fetchState === "unavailable") && activeCount > 0 && (
+              <div className="rounded-2xl bg-[#FFF7E8] border border-[#FF6500]/25 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs text-[#003D2B]">
+                <span className="font-semibold">
+                  {fetchState === "network_error"
+                    ? t.states.networkErrorTitle
+                    : t.states.catalogUnavailableTitle}
+                </span>
                 <button
                   type="button"
-                  onClick={resetFilters}
-                  className="mt-2 rounded-2xl px-4 py-2.5 text-xs font-extrabold btn-tactile-orange"
+                  onClick={() => setRetryCounter((n) => n + 1)}
+                  className="shrink-0 font-extrabold text-[#FF6500] hover:underline"
                 >
-                  {t.explore.resetFilters}
+                  {t.states.retryCta}
                 </button>
-              </>
-            ) : (
-              <>
-                <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-[#E8F3EC] text-[#003D2B]">
-                  <Store className="h-6 w-6" />
+              </div>
+            )}
+
+            {/* Explicit Results States */}
+            {isInitialLoading ? (
+              <div className="space-y-3 pt-1" aria-busy="true">
+                <p className="text-xs font-semibold text-[#667085]">{t.states.initialLoading}</p>
+                {viewMode === "products" ? (
+                  <div className="grid grid-cols-2 gap-3">
+                    <ProductCardSkeleton />
+                    <ProductCardSkeleton />
+                    <ProductCardSkeleton />
+                    <ProductCardSkeleton />
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    <MerchantCardSkeleton />
+                    <MerchantCardSkeleton />
+                    <MerchantCardSkeleton />
+                  </div>
+                )}
+              </div>
+            ) : hasErrorWithoutData ? (
+              <div className="rounded-3xl bg-white p-7 text-center border border-[#FF6500]/20 space-y-2.5">
+                <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-[#FFF7E8] text-[#FF6500]">
+                  {fetchState === "network_error" ? (
+                    <WifiOff className="h-6 w-6" />
+                  ) : (
+                    <AlertCircle className="h-6 w-6" />
+                  )}
                 </div>
                 <h3 className="text-base font-extrabold text-[#003D2B]">
-                  {activeTown.is_coming_soon
-                    ? t.home.comingSoonTownTitle
-                    : t.home.liveEmptyTownTitle}
+                  {fetchState === "network_error"
+                    ? t.states.networkErrorTitle
+                    : t.states.catalogUnavailableTitle}
                 </h3>
                 <p className="text-xs text-[#667085] leading-relaxed">
-                  {activeTown.is_coming_soon
-                    ? t.merchant.emptyTownComingSoonPrompt(activeTownName)
-                    : t.merchant.emptyTownPrompt(activeTownName)}
+                  {fetchState === "network_error"
+                    ? t.states.networkErrorBody
+                    : t.states.catalogUnavailableBody}
                 </p>
-                <div className="pt-1">
-                  <Link
-                    href={buildBecomeMerchantHref(activeTown.id)}
-                    className="inline-flex items-center gap-1.5 rounded-2xl px-4 py-2.5 text-xs font-extrabold btn-tactile-orange"
-                  >
-                    <span>{t.merchant.emptyTownCta}</span>
-                    <ArrowRight className="h-3.5 w-3.5" />
-                  </Link>
-                </div>
-              </>
+                <button
+                  type="button"
+                  onClick={() => setRetryCounter((n) => n + 1)}
+                  className="mt-2 inline-flex items-center gap-2 rounded-2xl px-4 py-2.5 text-xs font-extrabold btn-tactile-orange"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  {t.states.retryCta}
+                </button>
+              </div>
+            ) : activeCount === 0 ? (
+              <div className="rounded-3xl bg-white p-7 text-center border border-[#003D2B]/10 space-y-2.5">
+                {hasActiveFilters ? (
+                  <>
+                    <h3 className="text-base font-extrabold text-[#003D2B]">
+                      {t.explore.noResultsTitle}
+                    </h3>
+                    <p className="text-xs text-[#667085]">{t.explore.noResultsBody}</p>
+                    <button
+                      type="button"
+                      onClick={resetFilters}
+                      className="mt-2 rounded-2xl px-4 py-2.5 text-xs font-extrabold btn-tactile-orange"
+                    >
+                      {t.explore.resetFilters}
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-[#E8F3EC] text-[#003D2B]">
+                      <Store className="h-6 w-6" />
+                    </div>
+                    <h3 className="text-base font-extrabold text-[#003D2B]">
+                      {t.home.liveEmptyTownTitle}
+                    </h3>
+                    <p className="text-xs text-[#667085] leading-relaxed">
+                      {t.merchant.emptyTownPrompt(activeTownName)}
+                    </p>
+                    <div className="pt-1 flex flex-wrap items-center justify-center gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => setRetryCounter((n) => n + 1)}
+                        className="inline-flex items-center gap-1.5 rounded-2xl border border-[#003D2B]/15 bg-[#FFF7E8] px-4 py-2.5 text-xs font-extrabold text-[#003D2B]"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5 text-[#FF6500]" />
+                        {t.home.liveEmptyRefreshCta}
+                      </button>
+                      <Link
+                        href={buildBecomeMerchantHref(activeTown.id)}
+                        className="inline-flex items-center gap-1.5 rounded-2xl px-4 py-2.5 text-xs font-extrabold btn-tactile-orange"
+                      >
+                        <span>{t.merchant.emptyTownCta}</span>
+                        <ArrowRight className="h-3.5 w-3.5" />
+                      </Link>
+                    </div>
+                  </>
+                )}
+              </div>
+            ) : viewMode === "products" ? (
+              <div className="grid grid-cols-2 gap-3">
+                {products.map((product) => (
+                  <ProductCard
+                    key={product.id}
+                    product={product}
+                    onQuickAdd={handleQuickAdd}
+                  />
+                ))}
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {merchantCards.map((card) => (
+                  <ShopCard key={card.outlet.id} card={card} />
+                ))}
+              </div>
             )}
-          </div>
-        ) : viewMode === "products" ? (
-          <div className="grid grid-cols-2 gap-3">
-            {products.map((product) => (
-              <ProductCard
-                key={product.id}
-                product={product}
-                onQuickAdd={handleQuickAdd}
-              />
-            ))}
-          </div>
-        ) : (
-          <div className="space-y-3">
-            {merchantCards.map((card) => (
-              <ShopCard key={card.outlet.id} card={card} />
-            ))}
-          </div>
+          </>
         )}
       </div>
 
