@@ -257,6 +257,8 @@ export interface InquiryRecord {
   catalog_version: string;
   issued_at: string;
   language: OpenApiLanguage;
+  request_body_hash?: string | null;
+  submission_payload?: Record<string, unknown> | null;
   merchant_id: string;
   merchant_name: string;
   outlet_id: string;

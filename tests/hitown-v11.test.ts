@@ -29,12 +29,22 @@ import {
 } from "@/lib/merchant-onboarding";
 import {
   applyInquiryStatusUpdate,
+  computeCanonicalInquiryHash,
+  DurablePersistenceError,
   generateGuestAccessToken,
+  getAuthorizedInquiry,
+  hashGuestAccessToken,
   isValidStatusTransition,
   resetMemoryStoreForTests,
   saveNewInquiry,
+  sealGuestAccessToken,
+  setLiveInquiryAdapterForTests,
   toPublicInquiryStatus,
+  unsealGuestAccessToken,
+  verifyGuestAccessToken,
+  type DurableInquiryPersistenceAdapter,
 } from "@/lib/inquiry-store";
+import { executeInquirySubmission } from "@/lib/inquiry-service";
 import { SEED_MERCHANTS, SEED_OUTLETS, SEED_PRODUCTS } from "@/data/batu-pahat-seed";
 import type { InquiryRecord } from "@/types/hitown";
 
@@ -599,5 +609,532 @@ describe("Merchant Recruitment & Onboarding (URLs & EN/BM/ZH i18n)", () => {
     const css = fs.readFileSync(path.join(process.cwd(), "src/app/globals.css"), "utf8");
     assert.ok(css.includes(".skeleton-shimmer"));
     assert.ok(css.includes("prefers-reduced-motion: reduce"));
+  });
+});
+
+function createTestSimulatedDurableAdapter(options?: {
+  failReserve?: boolean;
+  failFinalize?: boolean;
+  failRead?: boolean;
+}) {
+  const rows = new Map<
+    string,
+    {
+      record: InquiryRecord;
+      tokenHash: string;
+      tokenSealed: string | null;
+      requestBodyHash: string;
+    }
+  >();
+  const idempotencyIndex = new Map<string, string>();
+  const events = new Set<string>();
+  const state = {
+    failReserve: Boolean(options?.failReserve),
+    failFinalize: Boolean(options?.failFinalize),
+    failRead: Boolean(options?.failRead),
+  };
+
+  const adapter: DurableInquiryPersistenceAdapter = {
+    async reserveInquiry(params) {
+      if (state.failReserve) {
+        throw new DurablePersistenceError("Simulated DB outage before upstream submission.");
+      }
+      const existingId = idempotencyIndex.get(params.record.idempotency_key);
+      if (existingId) {
+        const existing = rows.get(existingId)!;
+        if (
+          existing.requestBodyHash === params.requestBodyHash &&
+          existing.record.hitown_inquiry_id === params.record.hitown_inquiry_id
+        ) {
+          return {
+            outcome: "idempotent_replay",
+            inquiry: existing.record,
+            guest_access_token: unsealGuestAccessToken(existing.tokenSealed, existing.tokenHash),
+          };
+        }
+        return { outcome: "idempotency_conflict" };
+      }
+      if (rows.has(params.record.hitown_inquiry_id)) {
+        return { outcome: "idempotency_conflict" };
+      }
+      const stored: InquiryRecord = {
+        ...params.record,
+        request_body_hash: params.requestBodyHash,
+        submission_payload: params.submissionPayload,
+      };
+      rows.set(stored.hitown_inquiry_id, {
+        record: stored,
+        tokenHash: hashGuestAccessToken(params.guestAccessToken),
+        tokenSealed: sealGuestAccessToken(params.guestAccessToken),
+        requestBodyHash: params.requestBodyHash,
+      });
+      idempotencyIndex.set(stored.idempotency_key, stored.hitown_inquiry_id);
+      return {
+        outcome: "created",
+        inquiry: stored,
+        guest_access_token: params.guestAccessToken,
+      };
+    },
+    async finalizeInquiryDelivery(params) {
+      if (state.failFinalize) {
+        throw new DurablePersistenceError("Simulated DB failure after upstream acceptance.");
+      }
+      const env = rows.get(params.hitownInquiryId);
+      if (!env) throw new DurablePersistenceError("Missing reserved inquiry.");
+      const shouldAdvance =
+        params.statusVersion !== undefined &&
+        params.statusVersion > env.record.status_version &&
+        params.merchantStatus !== undefined;
+      const updated: InquiryRecord = {
+        ...env.record,
+        niaga_inquiry_id: params.niagaInquiryId ?? env.record.niaga_inquiry_id,
+        delivery_state:
+          env.record.delivery_state === "delivered" ? "delivered" : params.deliveryState,
+        merchant_status: shouldAdvance ? params.merchantStatus! : env.record.merchant_status,
+        status_version: shouldAdvance ? params.statusVersion! : env.record.status_version,
+        estimated_subtotal_sen: params.estimatedSubtotalSen ?? env.record.estimated_subtotal_sen,
+        contact_channels: params.contactChannels ?? env.record.contact_channels,
+        customer_visible_note:
+          params.customerVisibleNote !== undefined
+            ? params.customerVisibleNote
+            : env.record.customer_visible_note,
+        last_error_code: params.deliveryState === "delivered" ? null : params.lastErrorCode ?? null,
+        updated_at: new Date().toISOString(),
+      };
+      env.record = updated;
+      return updated;
+    },
+    async getAuthorizedInquiry(hitownInquiryId, guestAccessToken) {
+      if (state.failRead) return { status: "storage_error" };
+      const env = rows.get(hitownInquiryId);
+      if (!env) return { status: "not_found" };
+      if (!verifyGuestAccessToken(guestAccessToken, env.tokenHash)) {
+        return { status: "unauthorized" };
+      }
+      return { status: "ok", inquiry: env.record };
+    },
+    async applyStatusUpdate(params) {
+      if (params.eventId && events.has(params.eventId)) return { outcome: "duplicate_event" };
+      const env = params.hitownInquiryId ? rows.get(params.hitownInquiryId) : undefined;
+      if (!env) return { outcome: "staged_unknown" };
+      if (params.statusVersion < env.record.status_version) {
+        return { outcome: "stale_version", inquiry: env.record };
+      }
+      if (params.statusVersion === env.record.status_version) {
+        if (env.record.delivery_state !== "delivered" && (params.deliveryState || "delivered") === "delivered") {
+          env.record = {
+            ...env.record,
+            niaga_inquiry_id: params.niagaInquiryId ?? env.record.niaga_inquiry_id,
+            delivery_state: "delivered",
+            last_error_code: null,
+          };
+          if (params.eventId) events.add(params.eventId);
+          return { outcome: "applied", inquiry: env.record };
+        }
+        return { outcome: "stale_version", inquiry: env.record };
+      }
+      if (!isValidStatusTransition(env.record.merchant_status, params.merchantStatus)) {
+        return { outcome: "invalid_transition", inquiry: env.record };
+      }
+      env.record = {
+        ...env.record,
+        niaga_inquiry_id: params.niagaInquiryId ?? env.record.niaga_inquiry_id,
+        merchant_status: params.merchantStatus,
+        status_version: params.statusVersion,
+        delivery_state: params.deliveryState || "delivered",
+        customer_visible_note: params.customerVisibleNote ?? env.record.customer_visible_note,
+        last_error_code: null,
+      };
+      if (params.eventId) events.add(params.eventId);
+      return { outcome: "applied", inquiry: env.record };
+    },
+  };
+
+  return { adapter, rows, state };
+}
+
+function makeSyntheticLiveSubmissionFixture(overrides?: {
+  hitownInquiryId?: string;
+  idempotencyKey?: string;
+  note?: string;
+}) {
+  const hitownInquiryId = overrides?.hitownInquiryId || "ht_live_test_001";
+  const idempotencyKey = overrides?.idempotencyKey || "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const issuedAt = "2026-11-30T05:00:00Z";
+  const merchant = SEED_MERCHANTS[0];
+  const outlet = SEED_OUTLETS[0];
+  const item = {
+    product_id: SEED_PRODUCTS[0].id,
+    product_name_snapshot: SEED_PRODUCTS[0].name.en,
+    unit_price_sen: 450,
+    extra_choice_surcharge_sen: 0,
+    quantity: 2,
+    selected_options: [],
+    line_subtotal_sen: 900,
+    item_note: overrides?.note,
+  };
+  const submission = {
+    hitown_inquiry_id: hitownInquiryId,
+    merchant_id: merchant.id,
+    outlet_id: outlet.id,
+    catalog_version: "cat_test_v1",
+    issued_at: issuedAt,
+    language: "en" as const,
+    customer: {
+      name: "Synthetic Customer",
+      phone: "+601100000000",
+      contact_permission: true as const,
+      privacy_notice_version: "2026-11-v1",
+    },
+    fulfillment: { mode: "self_pickup" as const, preferred_time: null },
+    items: [
+      {
+        item_id: item.product_id,
+        quantity: item.quantity,
+        expected_unit_price_sen: item.unit_price_sen,
+        selected_options: [],
+      },
+    ],
+    expected_subtotal_sen: 900,
+  };
+  const requestBodyHash = computeCanonicalInquiryHash({
+    hitown_inquiry_id: hitownInquiryId,
+    idempotency_key: idempotencyKey,
+    items: [item],
+    note: overrides?.note ?? null,
+  });
+  const initialRecord: InquiryRecord = {
+    hitown_inquiry_id: hitownInquiryId,
+    niaga_inquiry_id: null,
+    idempotency_key: idempotencyKey,
+    catalog_version: "cat_test_v1",
+    issued_at: issuedAt,
+    language: "en",
+    request_body_hash: requestBodyHash,
+    submission_payload: submission as unknown as Record<string, unknown>,
+    merchant_id: merchant.id,
+    merchant_name: merchant.merchant_name,
+    outlet_id: outlet.id,
+    outlet_name: outlet.outlet_name,
+    town_id: "batu_pahat",
+    contact_channels: outlet.contact_channels,
+    customer_name: "Synthetic Customer",
+    customer_phone_e164: "+601100000000",
+    fulfillment_mode: "self_pickup",
+    preferred_pickup_time: null,
+    delivery_area_note: null,
+    customer_note: overrides?.note ?? null,
+    estimated_subtotal_sen: 900,
+    currency: "MYR",
+    pricing_status: "estimated",
+    payment_handled_by: "merchant",
+    delivery_fee_sen: null,
+    privacy_notice_version: "2026-11-v1",
+    privacy_consented_at: issuedAt,
+    marketing_opt_in: false,
+    delivery_state: "pending_delivery",
+    merchant_status: "submitted",
+    status_version: 1,
+    customer_visible_note: null,
+    last_error_code: null,
+    items: [item],
+    status_history: [
+      {
+        status: "submitted",
+        status_version: 1,
+        source: "consumer_submit",
+        customer_visible_note: null,
+        recorded_at: issuedAt,
+      },
+    ],
+    created_at: issuedAt,
+    updated_at: issuedAt,
+  };
+  return { merchant, outlet, submission, requestBodyHash, initialRecord };
+}
+
+describe("Durable Live Inquiry Persistence, Recovery & RLS Guardrails", () => {
+  beforeEach(() => {
+    resetMemoryStoreForTests();
+    setLiveInquiryAdapterForTests(null);
+  });
+
+  it("fails closed with 503 and 0 upstream calls when DB is unavailable before submission in live mode", async () => {
+    const prevMode = process.env.NIAGA_AI_MODE;
+    process.env.NIAGA_AI_MODE = "live";
+    const sim = createTestSimulatedDurableAdapter({ failReserve: true });
+    setLiveInquiryAdapterForTests(sim.adapter);
+    let upstreamCalls = 0;
+
+    try {
+      const fixture = makeSyntheticLiveSubmissionFixture();
+      const res = await executeInquirySubmission({
+        ...fixture,
+        deps: {
+          submitInquiry: async () => {
+            upstreamCalls += 1;
+            throw new Error("Should not call upstream when DB reservation fails");
+          },
+        },
+      });
+      assert.equal(res.ok, false);
+      if (!res.ok) {
+        assert.equal(res.httpStatus, 503);
+        assert.equal(res.code, "TEMPORARILY_UNAVAILABLE");
+        assert.equal(res.retryable, true);
+      }
+      assert.equal(upstreamCalls, 0);
+      assert.equal(sim.rows.size, 0);
+    } finally {
+      setLiveInquiryAdapterForTests(null);
+      if (prevMode === undefined) delete process.env.NIAGA_AI_MODE;
+      else process.env.NIAGA_AI_MODE = prevMode;
+    }
+  });
+
+  it("never returns success when DB finalization fails after upstream acceptance, and recovers safely on replay", async () => {
+    const prevMode = process.env.NIAGA_AI_MODE;
+    const prevSeal = process.env.HITOWN_GUEST_TOKEN_SECRET;
+    process.env.NIAGA_AI_MODE = "live";
+    process.env.HITOWN_GUEST_TOKEN_SECRET = "synthetic-seal-secret-for-tests-only";
+    const sim = createTestSimulatedDurableAdapter({ failFinalize: true });
+    setLiveInquiryAdapterForTests(sim.adapter);
+
+    let postCount = 0;
+    let statusCheckCount = 0;
+
+    try {
+      const fixture = makeSyntheticLiveSubmissionFixture({
+        hitownInquiryId: "ht_live_post_fail_01",
+        idempotencyKey: "11111111-1111-4111-8111-111111111111",
+      });
+
+      const first = await executeInquirySubmission({
+        ...fixture,
+        deps: {
+          submitInquiry: async () => {
+            postCount += 1;
+            return {
+              ok: true,
+              http_status: 201,
+              niaga_inquiry_id: "ngt_accepted_01",
+              delivery_state: "delivered",
+              merchant_status: "submitted",
+              status_version: 1,
+              estimated_subtotal_sen: 900,
+              merchant_contact: { whatsapp: "601100000001", phone: "+601100000001" },
+              customer_visible_note: null,
+              created_at: "2026-11-30T05:00:01Z",
+              updated_at: "2026-11-30T05:00:01Z",
+            };
+          },
+        },
+      });
+
+      // Must NEVER return 200/201 when DB write after upstream acceptance fails!
+      assert.equal(first.ok, false);
+      if (!first.ok) {
+        assert.equal(first.httpStatus, 503);
+        assert.equal(first.deliveryState, "delivery_uncertain");
+      }
+      assert.equal(postCount, 1);
+
+      // Simulate DB recovery + Worker cold-start (clear memory) + client exact replay
+      sim.state.failFinalize = false;
+      resetMemoryStoreForTests();
+
+      const replay = await executeInquirySubmission({
+        ...fixture,
+        deps: {
+          checkStatus: async () => {
+            statusCheckCount += 1;
+            return {
+              kind: "found",
+              status: {
+                hitown_inquiry_id: "ht_live_post_fail_01",
+                niaga_inquiry_id: "ngt_accepted_01",
+                merchant_id: fixture.merchant.id,
+                outlet_id: fixture.outlet.id,
+                status: "contacted",
+                status_version: 2,
+                customer_visible_note: "We got it!",
+                updated_at: "2026-11-30T05:01:00Z",
+              },
+            };
+          },
+          submitInquiry: async () => {
+            postCount += 1;
+            throw new Error("Must NOT re-POST when signed upstream status confirms receipt");
+          },
+        },
+      });
+
+      assert.equal(replay.ok, true);
+      if (replay.ok) {
+        assert.equal(replay.httpStatus, 200);
+        assert.equal(replay.idempotent_replay, true);
+        assert.equal(replay.inquiry.delivery_state, "delivered");
+        assert.equal(replay.inquiry.merchant_status, "contacted");
+        assert.equal(replay.inquiry.status_version, 2);
+        assert.ok(replay.guest_access_token && replay.guest_access_token.length === 64);
+
+        // Verify cold-start guest tracking authorization using recovered token
+        const authOk = await getAuthorizedInquiry("ht_live_post_fail_01", replay.guest_access_token!);
+        assert.equal(authOk.status, "ok");
+        const authBad = await getAuthorizedInquiry("ht_live_post_fail_01", "f".repeat(64));
+        assert.equal(authBad.status, "unauthorized");
+      }
+      assert.equal(postCount, 1);
+      assert.equal(statusCheckCount, 1);
+    } finally {
+      setLiveInquiryAdapterForTests(null);
+      if (prevMode === undefined) delete process.env.NIAGA_AI_MODE;
+      else process.env.NIAGA_AI_MODE = prevMode;
+      if (prevSeal === undefined) delete process.env.HITOWN_GUEST_TOKEN_SECRET;
+      else process.env.HITOWN_GUEST_TOKEN_SECRET = prevSeal;
+    }
+  });
+
+  it("handles concurrent duplicate submissions, exact replay (200), conflict (409), uncertain recovery, and monotonic status_version", async () => {
+    const prevMode = process.env.NIAGA_AI_MODE;
+    const prevSeal = process.env.HITOWN_GUEST_TOKEN_SECRET;
+    process.env.NIAGA_AI_MODE = "live";
+    process.env.HITOWN_GUEST_TOKEN_SECRET = "synthetic-seal-secret-for-tests-only";
+    const sim = createTestSimulatedDurableAdapter();
+    setLiveInquiryAdapterForTests(sim.adapter);
+
+    let upstreamCalls = 0;
+
+    try {
+      const fixture = makeSyntheticLiveSubmissionFixture({
+        hitownInquiryId: "ht_live_conc_01",
+        idempotencyKey: "22222222-2222-4222-8222-222222222222",
+      });
+
+      const submitAccepted = async () => {
+        upstreamCalls += 1;
+        return {
+          ok: true as const,
+          http_status: 201 as const,
+          niaga_inquiry_id: "ngt_conc_01",
+          delivery_state: "delivered" as const,
+          merchant_status: "submitted" as const,
+          status_version: 1,
+          estimated_subtotal_sen: 900,
+          merchant_contact: { whatsapp: null, phone: null },
+          customer_visible_note: null,
+          created_at: "2026-11-30T05:00:01Z",
+          updated_at: "2026-11-30T05:00:01Z",
+        };
+      };
+
+      // Concurrent duplicate submissions -> only 1 upstream creation, replay returns 200
+      const [r1, r2] = await Promise.all([
+        executeInquirySubmission({ ...fixture, deps: { submitInquiry: submitAccepted } }),
+        executeInquirySubmission({
+          ...fixture,
+          deps: {
+            submitInquiry: submitAccepted,
+            checkStatus: async () => ({
+              kind: "found",
+              status: {
+                hitown_inquiry_id: "ht_live_conc_01",
+                niaga_inquiry_id: "ngt_conc_01",
+                merchant_id: fixture.merchant.id,
+                outlet_id: fixture.outlet.id,
+                status: "submitted",
+                status_version: 1,
+                customer_visible_note: null,
+                updated_at: "2026-11-30T05:00:01Z",
+              },
+            }),
+          },
+        }),
+      ]);
+
+      assert.equal(r1.ok, true);
+      assert.equal(r2.ok, true);
+      assert.equal(upstreamCalls, 1);
+      if (r1.ok && r2.ok) {
+        assert.equal(r1.httpStatus, 201);
+        assert.equal(r2.httpStatus, 200);
+        assert.equal(r2.idempotent_replay, true);
+      }
+
+      // Conflicting payload with same Idempotency-Key -> 409 IDEMPOTENCY_CONFLICT
+      const conflictFixture = makeSyntheticLiveSubmissionFixture({
+        hitownInquiryId: "ht_live_conc_01",
+        idempotencyKey: "22222222-2222-4222-8222-222222222222",
+        note: "Different note causes hash mismatch",
+      });
+      const conflictRes = await executeInquirySubmission({
+        ...conflictFixture,
+        deps: { submitInquiry: submitAccepted },
+      });
+      assert.equal(conflictRes.ok, false);
+      if (!conflictRes.ok) {
+        assert.equal(conflictRes.httpStatus, 409);
+        assert.equal(conflictRes.code, "IDEMPOTENCY_CONFLICT");
+      }
+      assert.equal(upstreamCalls, 1);
+
+      // Monotonic status_version: advance v1 -> v2, then reject regression to v1
+      const adv = await applyInquiryStatusUpdate({
+        hitownInquiryId: "ht_live_conc_01",
+        merchantStatus: "contacted",
+        statusVersion: 2,
+        source: "niaga_sync",
+      });
+      assert.equal(adv.outcome, "applied");
+      assert.equal(adv.inquiry?.status_version, 2);
+
+      const regress = await applyInquiryStatusUpdate({
+        hitownInquiryId: "ht_live_conc_01",
+        merchantStatus: "submitted",
+        statusVersion: 1,
+        source: "niaga_sync",
+      });
+      assert.equal(regress.outcome, "stale_version");
+      assert.equal(sim.rows.get("ht_live_conc_01")?.record.status_version, 2);
+
+      // Storage outage during guest tracking read surfaces storage_error (503), not not_found (404)
+      sim.state.failRead = true;
+      const readErr = await getAuthorizedInquiry("ht_live_conc_01", "a".repeat(64));
+      assert.equal(readErr.status, "storage_error");
+    } finally {
+      setLiveInquiryAdapterForTests(null);
+      if (prevMode === undefined) delete process.env.NIAGA_AI_MODE;
+      else process.env.NIAGA_AI_MODE = prevMode;
+      if (prevSeal === undefined) delete process.env.HITOWN_GUEST_TOKEN_SECRET;
+      else process.env.HITOWN_GUEST_TOKEN_SECRET = prevSeal;
+    }
+  });
+
+  it("verifies atomic RPC migration SQL locks execution strictly to service_role and seals tokens safely", () => {
+    const prevSeal = process.env.HITOWN_GUEST_TOKEN_SECRET;
+    process.env.HITOWN_GUEST_TOKEN_SECRET = "synthetic-seal-secret-for-tests-only";
+    try {
+      const token = generateGuestAccessToken();
+      const hash = hashGuestAccessToken(token);
+      const sealed = sealGuestAccessToken(token);
+      assert.ok(sealed && sealed.startsWith("v1."));
+      assert.notEqual(sealed, token);
+      assert.equal(unsealGuestAccessToken(sealed, hash), token);
+      assert.equal(unsealGuestAccessToken(sealed, "0".repeat(64)), null);
+    } finally {
+      if (prevSeal === undefined) delete process.env.HITOWN_GUEST_TOKEN_SECRET;
+      else process.env.HITOWN_GUEST_TOKEN_SECRET = prevSeal;
+    }
+
+    const sql = fs.readFileSync(
+      path.join(process.cwd(), "supabase/migrations/202611300001_durable_inquiry_rpcs.sql"),
+      "utf8"
+    );
+    assert.ok(sql.includes("create or replace function public.hitown_reserve_inquiry"));
+    assert.ok(sql.includes("create or replace function public.hitown_finalize_inquiry_delivery"));
+    assert.ok(sql.includes("create or replace function public.hitown_apply_inquiry_status"));
+    assert.ok(sql.includes("revoke all on function public.hitown_reserve_inquiry(jsonb, jsonb, text) from public, anon, authenticated;"));
+    assert.ok(sql.includes("grant execute on function public.hitown_reserve_inquiry(jsonb, jsonb, text) to service_role;"));
+    assert.equal(sql.includes("Ah Ma Kopitiam"), false);
   });
 });

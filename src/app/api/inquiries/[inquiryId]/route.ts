@@ -2,6 +2,7 @@ import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import {
   applyInquiryStatusUpdate,
+  DurablePersistenceError,
   getAuthorizedInquiry,
   toPublicInquiryStatus,
 } from "@/lib/inquiry-store";
@@ -23,11 +24,11 @@ const DEMO_FLOW: Array<{ status: MerchantInquiryStatus; note: string }> = [
   },
 ];
 
-function errorEnvelope(status: number, code: string, message: string) {
+function errorEnvelope(status: number, code: string, message: string, retryable = false) {
   const requestId = `req_${crypto.randomBytes(8).toString("hex")}`;
   return NextResponse.json(
     {
-      error: { code, message, retryable: false },
+      error: { code, message, retryable },
       error_code: code,
       request_id: requestId,
     },
@@ -54,6 +55,14 @@ export async function GET(
   }
 
   const auth = await getAuthorizedInquiry(inquiryId, token);
+  if (auth.status === "storage_error") {
+    return errorEnvelope(
+      503,
+      "TEMPORARILY_UNAVAILABLE",
+      "Inquiry storage is temporarily unavailable. Please try again shortly.",
+      true
+    );
+  }
   if (auth.status === "not_found") {
     return errorEnvelope(404, "INQUIRY_NOT_FOUND", "Inquiry not found.");
   }
@@ -64,40 +73,58 @@ export async function GET(
   let inquiry = auth.inquiry;
   const live = isLiveMode();
 
-  const demoAdvance = !live && searchParams.get("demo_advance") === "1";
-  if (demoAdvance) {
-    const order: MerchantInquiryStatus[] = ["submitted", "contacted", "confirmed", "completed"];
-    const idx = order.indexOf(inquiry.merchant_status);
-    if (idx >= 0 && idx < DEMO_FLOW.length) {
-      const nextStep = DEMO_FLOW[idx];
-      const updated = await applyInquiryStatusUpdate({
-        hitownInquiryId: inquiry.hitown_inquiry_id,
-        merchantStatus: nextStep.status,
-        statusVersion: inquiry.status_version + 1,
-        customerVisibleNote: nextStep.note,
-        deliveryState: "delivered",
-        source: "niaga_sync",
-      });
-      if (updated.outcome === "applied" && updated.inquiry) {
-        inquiry = updated.inquiry;
+  try {
+    const demoAdvance = !live && searchParams.get("demo_advance") === "1";
+    if (demoAdvance) {
+      const order: MerchantInquiryStatus[] = ["submitted", "contacted", "confirmed", "completed"];
+      const idx = order.indexOf(inquiry.merchant_status);
+      if (idx >= 0 && idx < DEMO_FLOW.length) {
+        const nextStep = DEMO_FLOW[idx];
+        const updated = await applyInquiryStatusUpdate({
+          hitownInquiryId: inquiry.hitown_inquiry_id,
+          merchantStatus: nextStep.status,
+          statusVersion: inquiry.status_version + 1,
+          customerVisibleNote: nextStep.note,
+          deliveryState: "delivered",
+          source: "niaga_sync",
+        });
+        if (updated.outcome === "applied" && updated.inquiry) {
+          inquiry = updated.inquiry;
+        }
+      }
+    } else {
+      const remote = await niagaGetInquiryStatus(inquiry.hitown_inquiry_id);
+      const needsDeliveryRecovery =
+        remote !== null &&
+        inquiry.delivery_state !== "delivered" &&
+        remote.status_version >= inquiry.status_version;
+      const hasNewerVersion = remote !== null && remote.status_version > inquiry.status_version;
+
+      if (remote && (hasNewerVersion || needsDeliveryRecovery)) {
+        const updated = await applyInquiryStatusUpdate({
+          hitownInquiryId: inquiry.hitown_inquiry_id,
+          niagaInquiryId: remote.niaga_inquiry_id,
+          merchantStatus: remote.status,
+          statusVersion: remote.status_version,
+          customerVisibleNote: remote.customer_visible_note,
+          deliveryState: "delivered",
+          source: needsDeliveryRecovery ? "system_recovery" : "niaga_sync",
+        });
+        if (updated.outcome === "applied" && updated.inquiry) {
+          inquiry = updated.inquiry;
+        }
       }
     }
-  } else {
-    const remote = await niagaGetInquiryStatus(inquiry.hitown_inquiry_id);
-    if (remote && remote.status_version > inquiry.status_version) {
-      const updated = await applyInquiryStatusUpdate({
-        hitownInquiryId: inquiry.hitown_inquiry_id,
-        niagaInquiryId: remote.niaga_inquiry_id,
-        merchantStatus: remote.status,
-        statusVersion: remote.status_version,
-        customerVisibleNote: remote.customer_visible_note,
-        deliveryState: "delivered",
-        source: "niaga_sync",
-      });
-      if (updated.outcome === "applied" && updated.inquiry) {
-        inquiry = updated.inquiry;
-      }
+  } catch (err) {
+    if (err instanceof DurablePersistenceError) {
+      return errorEnvelope(
+        503,
+        "TEMPORARILY_UNAVAILABLE",
+        "Unable to persist updated inquiry status right now. Please try again shortly.",
+        true
+      );
     }
+    throw err;
   }
 
   return NextResponse.json(

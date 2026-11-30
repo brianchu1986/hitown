@@ -1,7 +1,7 @@
 import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { applyInquiryStatusUpdate } from "@/lib/inquiry-store";
+import { applyInquiryStatusUpdate, DurablePersistenceError } from "@/lib/inquiry-store";
 
 const MAX_WEBHOOK_BODY_BYTES = 4 * 1024; // 4 KiB
 
@@ -105,18 +105,31 @@ export async function POST(request: NextRequest) {
     return errorEnvelope(400, "INVALID_REQUEST", "X-Event-Id does not match payload event_id.");
   }
 
-  const result = await applyInquiryStatusUpdate({
-    hitownInquiryId: data.hitown_inquiry_id,
-    niagaInquiryId: data.niaga_inquiry_id,
-    merchantStatus: nextStatus,
-    statusVersion: data.status_version,
-    customerVisibleNote: data.customer_visible_note,
-    deliveryState: "delivered",
-    source: "niaga_webhook",
-    eventId: data.event_id,
-    rawPayload: data as unknown as Record<string, unknown>,
-    signatureValid: true,
-  });
+  let result;
+  try {
+    result = await applyInquiryStatusUpdate({
+      hitownInquiryId: data.hitown_inquiry_id,
+      niagaInquiryId: data.niaga_inquiry_id,
+      merchantStatus: nextStatus,
+      statusVersion: data.status_version,
+      customerVisibleNote: data.customer_visible_note,
+      deliveryState: "delivered",
+      source: "niaga_webhook",
+      eventId: data.event_id,
+      rawPayload: data as unknown as Record<string, unknown>,
+      signatureValid: true,
+    });
+  } catch (err) {
+    if (err instanceof DurablePersistenceError) {
+      return errorEnvelope(
+        503,
+        "TEMPORARILY_UNAVAILABLE",
+        "Durable inquiry storage temporarily unavailable.",
+        true
+      );
+    }
+    throw err;
+  }
 
   if (result.outcome === "staged_unknown") {
     return NextResponse.json(

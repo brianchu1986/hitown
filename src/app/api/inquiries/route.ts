@@ -3,20 +3,11 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getOutletCatalog } from "@/lib/catalog";
 import { PRIVACY_NOTICE_VERSION } from "@/lib/i18n";
-import {
-  generateGuestAccessToken,
-  getAuthorizedInquiry,
-  getExistingByIdempotencyKey,
-  saveNewInquiry,
-  toPublicInquiryStatus,
-} from "@/lib/inquiry-store";
-import {
-  niagaSubmitInquiry,
-  type NiagaInquirySubmission,
-} from "@/lib/niaga-client";
+import { executeInquirySubmission } from "@/lib/inquiry-service";
+import { computeCanonicalInquiryHash } from "@/lib/inquiry-store";
+import type { NiagaInquirySubmission } from "@/lib/niaga-client";
 import { computeExtraChoiceSurchargeSen, normalizeTownId } from "@/lib/pricing";
 import type {
-  ContactChannels,
   InquiryItemRecord,
   InquiryRecord,
   NiagaErrorCode,
@@ -40,7 +31,9 @@ const selectedOptionSchema = z.object({
 });
 
 const inquiryPayloadSchema = z.object({
-  hitown_inquiry_id: z.string().regex(HITOWN_INQUIRY_ID_RE, "hitown_inquiry_id must start with ht_"),
+  hitown_inquiry_id: z
+    .string()
+    .regex(HITOWN_INQUIRY_ID_RE, "hitown_inquiry_id must start with ht_"),
   idempotency_key: z.string().regex(LOWERCASE_UUID_V4_RE, "Lowercase UUIDv4 required"),
   catalog_version: z.string().min(1).max(80).optional(),
   issued_at: z.string().datetime().optional(),
@@ -179,31 +172,6 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    // 3. Idempotent replay & conflict detection
-    const requestBodyHash = crypto.createHash("sha256").update(rawBuffer).digest("hex");
-    const existing = getExistingByIdempotencyKey(body.idempotency_key);
-    if (existing) {
-      if (existing.request_body_hash && existing.request_body_hash !== requestBodyHash) {
-        return errorEnvelope(
-          409,
-          "IDEMPOTENCY_CONFLICT",
-          "Idempotency-Key already used with a different request payload.",
-          { retryable: false }
-        );
-      }
-      const auth = await getAuthorizedInquiry(
-        existing.hitown_inquiry_id,
-        existing.guest_access_token
-      );
-      if (auth.status === "ok") {
-        return NextResponse.json({
-          inquiry: toPublicInquiryStatus(auth.inquiry),
-          guest_access_token: existing.guest_access_token,
-          idempotent_replay: true,
-        });
-      }
-    }
-
     const outletCatalog = await getOutletCatalog(body.merchant_id, body.outlet_id);
     if (!outletCatalog) {
       return errorEnvelope(404, "OUTLET_NOT_FOUND", "Outlet is not currently published.", {
@@ -291,108 +259,49 @@ export async function POST(request: NextRequest) {
       ...(combinedCustomerNote ? { customer_note: combinedCustomerNote } : {}),
     };
 
-    const niagaBytes = new TextEncoder().encode(JSON.stringify(submission));
-    const niagaResult = await niagaSubmitInquiry(submission, body.idempotency_key, niagaBytes);
-
-    if (!niagaResult.ok) {
-      if (niagaResult.delivery_state === "delivery_uncertain") {
-        const guestToken = generateGuestAccessToken();
-        const now = new Date().toISOString();
-        const uncertainRecord: InquiryRecord = {
-          hitown_inquiry_id: body.hitown_inquiry_id,
-          niaga_inquiry_id: null,
-          idempotency_key: body.idempotency_key,
-          catalog_version: catalogVersion,
-          issued_at: issuedAt,
-          language,
-          merchant_id: outletCatalog.merchant.id,
-          merchant_name: outletCatalog.merchant.merchant_name,
-          outlet_id: outletCatalog.outlet.id,
-          outlet_name: outletCatalog.outlet.outlet_name,
-          town_id: normalizeTownId(outletCatalog.outlet.town_id),
-          contact_channels: outletCatalog.outlet.contact_channels,
-          customer_name: body.customer_name,
-          customer_phone_e164: body.customer_phone_e164,
-          fulfillment_mode: body.fulfillment_mode,
-          preferred_pickup_time: body.preferred_pickup_time || null,
-          delivery_area_note: body.delivery_area_note || null,
-          customer_note: combinedCustomerNote || null,
-          estimated_subtotal_sen: expectedSubtotalSen,
-          currency: "MYR",
-          pricing_status: "estimated",
-          payment_handled_by: "merchant",
-          delivery_fee_sen: null,
-          privacy_notice_version: body.privacy_notice_version,
-          privacy_consented_at: now,
-          marketing_opt_in: body.marketing_opt_in,
-          delivery_state: "delivery_uncertain",
-          merchant_status: "submitted",
-          status_version: 1,
-          customer_visible_note: null,
-          last_error_code: niagaResult.error_code,
-          items,
-          status_history: [
-            {
-              status: "submitted",
-              status_version: 1,
-              source: "consumer_submit",
-              customer_visible_note: null,
-              recorded_at: now,
-            },
-          ],
-          created_at: now,
-          updated_at: now,
-        };
-        const persisted = await saveNewInquiry(uncertainRecord, guestToken, requestBodyHash);
-        return NextResponse.json(
-          {
-            inquiry: toPublicInquiryStatus(persisted),
-            guest_access_token: guestToken,
-          },
-          { status: 202 }
-        );
-      }
-
-      return errorEnvelope(niagaResult.http_status, niagaResult.error_code, niagaResult.message, {
-        retryable: niagaResult.retryable,
-        deliveryState: niagaResult.delivery_state,
-        retryAfterSeconds: niagaResult.retry_after_seconds,
-        details: niagaResult.details,
-      });
-    }
-
-    const guestAccessToken = generateGuestAccessToken();
-    const now = new Date().toISOString();
-
-    const mergedContactChannels: ContactChannels = {
-      whatsapp_e164: niagaResult.merchant_contact.whatsapp
-        ? `+${niagaResult.merchant_contact.whatsapp}`
-        : outletCatalog.outlet.contact_channels.whatsapp_e164,
-      phone_e164:
-        niagaResult.merchant_contact.phone || outletCatalog.outlet.contact_channels.phone_e164,
-      preferred: outletCatalog.outlet.contact_channels.preferred,
-    };
-
-    const record: InquiryRecord = {
+    const requestBodyHash = computeCanonicalInquiryHash({
       hitown_inquiry_id: body.hitown_inquiry_id,
-      niaga_inquiry_id: niagaResult.niaga_inquiry_id,
       idempotency_key: body.idempotency_key,
       catalog_version: catalogVersion,
       issued_at: issuedAt,
       language,
       merchant_id: outletCatalog.merchant.id,
-      merchant_name: outletCatalog.merchant.merchant_name,
       outlet_id: outletCatalog.outlet.id,
-      outlet_name: outletCatalog.outlet.outlet_name,
       town_id: normalizeTownId(outletCatalog.outlet.town_id),
-      contact_channels: mergedContactChannels,
       customer_name: body.customer_name,
       customer_phone_e164: body.customer_phone_e164,
       fulfillment_mode: body.fulfillment_mode,
       preferred_pickup_time: body.preferred_pickup_time || null,
       delivery_area_note: body.delivery_area_note || null,
       customer_note: combinedCustomerNote || null,
-      estimated_subtotal_sen: niagaResult.estimated_subtotal_sen,
+      privacy_notice_version: body.privacy_notice_version,
+      marketing_opt_in: body.marketing_opt_in,
+      items,
+    });
+
+    const now = new Date().toISOString();
+    const initialRecord: InquiryRecord = {
+      hitown_inquiry_id: body.hitown_inquiry_id,
+      niaga_inquiry_id: null,
+      idempotency_key: body.idempotency_key,
+      catalog_version: catalogVersion,
+      issued_at: issuedAt,
+      language,
+      request_body_hash: requestBodyHash,
+      submission_payload: submission as unknown as Record<string, unknown>,
+      merchant_id: outletCatalog.merchant.id,
+      merchant_name: outletCatalog.merchant.merchant_name,
+      outlet_id: outletCatalog.outlet.id,
+      outlet_name: outletCatalog.outlet.outlet_name,
+      town_id: normalizeTownId(outletCatalog.outlet.town_id),
+      contact_channels: outletCatalog.outlet.contact_channels,
+      customer_name: body.customer_name,
+      customer_phone_e164: body.customer_phone_e164,
+      fulfillment_mode: body.fulfillment_mode,
+      preferred_pickup_time: body.preferred_pickup_time || null,
+      delivery_area_note: body.delivery_area_note || null,
+      customer_note: combinedCustomerNote || null,
+      estimated_subtotal_sen: expectedSubtotalSen,
       currency: "MYR",
       pricing_status: "estimated",
       payment_handled_by: "merchant",
@@ -400,33 +309,52 @@ export async function POST(request: NextRequest) {
       privacy_notice_version: body.privacy_notice_version,
       privacy_consented_at: now,
       marketing_opt_in: body.marketing_opt_in,
-      delivery_state: niagaResult.delivery_state,
-      merchant_status: niagaResult.merchant_status,
-      status_version: niagaResult.status_version,
-      customer_visible_note: niagaResult.customer_visible_note,
+      delivery_state: "pending_delivery",
+      merchant_status: "submitted",
+      status_version: 1,
+      customer_visible_note: null,
       last_error_code: null,
       items,
       status_history: [
         {
-          status: niagaResult.merchant_status,
-          status_version: niagaResult.status_version,
+          status: "submitted",
+          status_version: 1,
           source: "consumer_submit",
-          customer_visible_note: niagaResult.customer_visible_note,
-          recorded_at: niagaResult.created_at || now,
+          customer_visible_note: null,
+          recorded_at: now,
         },
       ],
-      created_at: niagaResult.created_at || now,
-      updated_at: niagaResult.updated_at || now,
+      created_at: now,
+      updated_at: now,
     };
 
-    const persisted = await saveNewInquiry(record, guestAccessToken, requestBodyHash);
+    const result = await executeInquirySubmission({
+      initialRecord,
+      submission,
+      requestBodyHash,
+      merchant: outletCatalog.merchant,
+      outlet: outletCatalog.outlet,
+    });
+
+    if (!result.ok) {
+      return errorEnvelope(result.httpStatus, result.code, result.message, {
+        retryable: result.retryable,
+        deliveryState: result.deliveryState,
+        retryAfterSeconds: result.retryAfterSeconds,
+        details: result.details,
+      });
+    }
 
     return NextResponse.json(
       {
-        inquiry: toPublicInquiryStatus(persisted),
-        guest_access_token: guestAccessToken,
+        inquiry: result.inquiry,
+        ...(result.guest_access_token ? { guest_access_token: result.guest_access_token } : {}),
+        ...(result.idempotent_replay ? { idempotent_replay: true } : {}),
       },
-      { status: niagaResult.http_status }
+      {
+        status: result.httpStatus,
+        headers: { "Cache-Control": "no-store" },
+      }
     );
   } catch {
     return errorEnvelope(500, "INTERNAL_ERROR", "Unable to process inquiry.", { retryable: true });
