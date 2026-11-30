@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { AppProvider } from "@/components/AppProvider";
 import { BottomNav } from "@/components/BottomNav";
+import { PwaProvider } from "@/components/PwaProvider";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -47,10 +48,12 @@ export default function RootLayout({
       </head>
       <body className="min-h-dvh bg-[#FFF7E8] text-[#202520] antialiased selection:bg-[#FFC400]/40">
         <AppProvider>
-          <div className="mx-auto min-h-dvh w-full max-w-md bg-[#FFF7E8] shadow-[0_0_40px_rgba(0,61,43,0.06)] relative flex flex-col">
-            <main className="flex-1 pb-24">{children}</main>
-            <BottomNav />
-          </div>
+          <PwaProvider>
+            <div className="mx-auto min-h-dvh w-full max-w-md bg-[#FFF7E8] shadow-[0_0_40px_rgba(0,61,43,0.06)] relative flex flex-col">
+              <main className="flex-1 pb-24">{children}</main>
+              <BottomNav />
+            </div>
+          </PwaProvider>
         </AppProvider>
       </body>
     </html>

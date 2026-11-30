@@ -115,11 +115,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       // Ignore corrupt localStorage entries
     }
     setHydrated(true);
-
-    // Register PWA Service Worker
-    if ("serviceWorker" in navigator) {
-      navigator.serviceWorker.register("/sw.js").catch(() => {});
-    }
   }, []);
 
   useEffect(() => {
@@ -389,7 +384,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
       {/* Single-outlet confirmation modal */}
       {pendingSwitch && cart && (
-        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]">
+        <div
+          role="dialog"
+          aria-modal="true"
+          data-hitown-modal="open"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
+        >
           <div className="w-full max-w-sm rounded-3xl bg-white p-6 shadow-2xl border border-[#003D2B]/10">
             <h3 className="text-lg font-extrabold text-[#003D2B]">
               {t.outlet.switchOutletTitle}

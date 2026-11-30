@@ -28,6 +28,17 @@ import {
   resolveKnownTown,
 } from "@/lib/merchant-onboarding";
 import {
+  detectIosBrowser,
+  INSTALL_DISMISS_TTL_MS,
+  isInstallPromptDismissed,
+  isStandaloneDisplayMode,
+  persistInstallDismissedAt,
+  PWA_SW_CACHE_NAME,
+  readInstallDismissedAt,
+  shouldDeferAppUpdateReload,
+  shouldShowInstallPrompt,
+} from "@/lib/pwa";
+import {
   applyInquiryStatusUpdate,
   computeCanonicalInquiryHash,
   createSupabaseDurableAdapter,
@@ -1194,5 +1205,179 @@ describe("Durable Live Inquiry Persistence, Recovery & RLS Guardrails", () => {
     assert.equal(isValidStatusTransition("contacted", "completed"), true);
     assert.equal(isValidStatusTransition("confirmed", "contacted"), false);
     assert.equal(isValidStatusTransition("completed", "confirmed"), false);
+  });
+});
+
+describe("PWA Manifest, Service Worker v3, Install Lifecycle & Offline Experience", () => {
+  it("validates manifest.json fields, icons, and origin-relative scope", () => {
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(process.cwd(), "public/manifest.json"), "utf8")
+    ) as Record<string, unknown>;
+    assert.equal(manifest.id, "/");
+    assert.equal(manifest.start_url, "/");
+    assert.equal(manifest.scope, "/");
+    assert.equal(manifest.display, "standalone");
+    assert.equal(manifest.theme_color, "#FF6500");
+    assert.equal(manifest.background_color, "#FFF7E8");
+    assert.equal(manifest.short_name, "Hi!Town");
+    const icons = manifest.icons as Array<{ sizes: string; purpose: string }>;
+    assert.ok(icons.some((i) => i.sizes === "192x192" && i.purpose === "any"));
+    assert.ok(icons.some((i) => i.sizes === "512x512" && i.purpose === "any"));
+    assert.ok(icons.some((i) => i.sizes === "512x512" && i.purpose === "maskable"));
+  });
+
+  it("enforces SW v3 privacy exclusions, targeted cache cleanup, explicit SKIP_WAITING, and Phase 2 push hooks", () => {
+    const sw = fs.readFileSync(path.join(process.cwd(), "public/sw.js"), "utf8");
+    assert.ok(sw.includes(`const CACHE_NAME = "${PWA_SW_CACHE_NAME}";`));
+    assert.ok(sw.includes('key.startsWith(CACHE_PREFIX) && key !== CACHE_NAME'));
+    assert.ok(sw.includes('data.type === "SKIP_WAITING"'));
+    assert.ok(sw.includes('const OFFLINE_FALLBACK_URL = "/offline";'));
+    assert.ok(sw.includes('self.addEventListener("push"'));
+    assert.ok(sw.includes('self.addEventListener("notificationclick"'));
+    // Must NEVER request notification permission in Phase 1
+    assert.equal(sw.includes("Notification.requestPermission"), false);
+
+    // Privacy & freshness guardrails intact
+    assert.ok(sw.includes('url.pathname.startsWith("/api/")'));
+    assert.ok(sw.includes('url.pathname === "/requests"'));
+    assert.ok(sw.includes('url.pathname.startsWith("/requests/")'));
+    assert.ok(sw.includes('url.pathname.startsWith("/request/")'));
+    assert.ok(sw.includes('url.searchParams.has("token")'));
+    assert.ok(sw.includes('cacheControl.includes("no-store")'));
+    assert.ok(sw.includes('cacheControl.includes("private")'));
+  });
+
+  it("handles iOS/standalone detection, 7-day dismissal TTL, engagement gating, and safe update deferral", () => {
+    // iPhone Safari, iPadOS desktop Safari, Chrome iOS, and Android Chrome
+    assert.deepEqual(
+      detectIosBrowser(
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1"
+      ),
+      { isIos: true, device: "iphone", browser: "safari" }
+    );
+    assert.deepEqual(
+      detectIosBrowser(
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15",
+        5
+      ),
+      { isIos: true, device: "ipad", browser: "safari" }
+    );
+    assert.deepEqual(
+      detectIosBrowser(
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/123.0 Mobile/15E148 Safari/604.1"
+      ),
+      { isIos: true, device: "iphone", browser: "chrome" }
+    );
+    assert.deepEqual(
+      detectIosBrowser(
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Mobile Safari/537.36"
+      ),
+      { isIos: false, device: null, browser: null }
+    );
+
+    // Standalone detection
+    assert.equal(isStandaloneDisplayMode({ matchMediaStandalone: true }), true);
+    assert.equal(isStandaloneDisplayMode({ navigatorStandalone: true }), true);
+    assert.equal(isStandaloneDisplayMode({ appInstalled: true }), true);
+    assert.equal(isStandaloneDisplayMode({}), false);
+
+    // 7-day dismissal storage TTL
+    const memStore = new Map<string, string>();
+    const storage = {
+      getItem: (k: string) => memStore.get(k) ?? null,
+      setItem: (k: string, v: string) => void memStore.set(k, v),
+    };
+    const t0 = Date.parse("2026-11-30T10:00:00Z");
+    assert.equal(readInstallDismissedAt(storage), null);
+    persistInstallDismissedAt(storage, t0);
+    const saved = readInstallDismissedAt(storage);
+    assert.equal(saved, t0);
+    assert.equal(isInstallPromptDismissed(saved, t0 + 1000), true);
+    assert.equal(isInstallPromptDismissed(saved, t0 + INSTALL_DISMISS_TTL_MS - 1000), true);
+    assert.equal(isInstallPromptDismissed(saved, t0 + INSTALL_DISMISS_TTL_MS + 1), false);
+
+    // Install banner guardrails
+    assert.equal(
+      shouldShowInstallPrompt({
+        isStandalone: false,
+        isDismissed: false,
+        canInstallNative: true,
+        isIos: false,
+        pathname: "/",
+        hasMeaningfulEngagement: false,
+      }),
+      false
+    );
+    assert.equal(
+      shouldShowInstallPrompt({
+        isStandalone: false,
+        isDismissed: false,
+        canInstallNative: true,
+        isIos: false,
+        pathname: "/request/new",
+        hasMeaningfulEngagement: true,
+      }),
+      false
+    );
+    assert.equal(
+      shouldShowInstallPrompt({
+        isStandalone: true,
+        isDismissed: false,
+        canInstallNative: true,
+        isIos: false,
+        pathname: "/",
+        hasMeaningfulEngagement: true,
+      }),
+      false
+    );
+    assert.equal(
+      shouldShowInstallPrompt({
+        isStandalone: false,
+        isDismissed: false,
+        canInstallNative: true,
+        isIos: false,
+        pathname: "/explore",
+        hasMeaningfulEngagement: true,
+        hasOpenModal: false,
+        isSubmittingInquiry: false,
+      }),
+      true
+    );
+
+    // Safe update reload deferral
+    assert.equal(
+      shouldDeferAppUpdateReload({
+        pathname: "/request/new",
+        hasUnsavedFormInput: false,
+        isSubmittingInquiry: false,
+      }),
+      true
+    );
+    assert.equal(
+      shouldDeferAppUpdateReload({
+        pathname: "/me",
+        hasUnsavedFormInput: true,
+        isSubmittingInquiry: false,
+      }),
+      true
+    );
+    assert.equal(
+      shouldDeferAppUpdateReload({
+        pathname: "/me",
+        hasUnsavedFormInput: false,
+        isSubmittingInquiry: false,
+      }),
+      false
+    );
+  });
+
+  it("provides complete EN, BM, and ZH translations for PWA installation, offline, and Me hub", () => {
+    for (const locale of ["en", "bm", "zh"] as const) {
+      const p = DICTIONARIES[locale].pwa;
+      for (const [k, v] of Object.entries(p)) {
+        assert.equal(typeof v, "string", `${locale}.pwa.${k} should be a string`);
+        assert.ok(v.trim().length > 0, `${locale}.pwa.${k} must not be empty`);
+      }
+    }
   });
 });

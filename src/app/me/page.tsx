@@ -2,8 +2,25 @@
 
 import React, { useState } from "react";
 import Link from "next/link";
-import { ArrowRight, Check, Globe, MapPin, ShieldCheck, Store, Trash2, Heart } from "lucide-react";
+import {
+  ArrowRight,
+  Bell,
+  Check,
+  CheckCircle2,
+  Download,
+  Globe,
+  Heart,
+  MapPin,
+  RefreshCw,
+  ShieldCheck,
+  Smartphone,
+  Store,
+  Trash2,
+  Wifi,
+  WifiOff,
+} from "lucide-react";
 import { useApp } from "@/components/AppProvider";
+import { usePwa } from "@/components/PwaProvider";
 import { TopHeader } from "@/components/TopHeader";
 import { SEED_TOWNS } from "@/data/batu-pahat-seed";
 import { pickLocalized, PRIVACY_NOTICE_VERSION } from "@/lib/i18n";
@@ -19,13 +36,42 @@ const LOCALE_OPTIONS: Array<{ id: Locale; title: string; subtitle: string }> = [
 export default function MePage() {
   const { locale, setLocale, townId, setTownId, guestInquiries, clearGuestInquiries, t } =
     useApp();
+  const {
+    appVersion,
+    swVersion,
+    isOnline,
+    isStandalone,
+    canInstallNative,
+    iosInfo,
+    updateAvailable,
+    checkingUpdates,
+    triggerInstall,
+    checkForUpdates,
+    applyAppUpdate,
+  } = usePwa();
+
   const [cleared, setCleared] = useState(false);
+  const [updateCheckNote, setUpdateCheckNote] = useState<string | null>(null);
 
   const handleClear = () => {
     clearGuestInquiries();
     setCleared(true);
     setTimeout(() => setCleared(false), 2500);
   };
+
+  const handleCheckUpdates = async () => {
+    setUpdateCheckNote(null);
+    const result = await checkForUpdates();
+    if (result === "update_found") {
+      setUpdateCheckNote(t.pwa.updateReadyTitle);
+    } else if (result === "up_to_date") {
+      setUpdateCheckNote(t.pwa.upToDateNote);
+    } else {
+      setUpdateCheckNote(t.pwa.updateCheckUnavailable);
+    }
+  };
+
+  const canTriggerInstallAction = !isStandalone && (canInstallNative || iosInfo.isIos);
 
   return (
     <div className="min-h-dvh bg-[#FFF7E8]">
@@ -110,6 +156,120 @@ export default function MePage() {
                 </button>
               );
             })}
+          </div>
+        </section>
+
+        {/* App Experience Hub (Install Hi!Town, Connection & Version, Notifications Status) */}
+        <section className="rounded-3xl bg-white p-4 border border-[#003D2B]/10 shadow-xs space-y-3.5">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-extrabold text-[#003D2B] flex items-center gap-2">
+              <Smartphone className="h-4 w-4 text-[#FF6500]" />
+              {t.pwa.meAppExperienceTitle}
+            </h2>
+            <span
+              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-extrabold ${
+                isOnline ? "bg-[#E8F3EC] text-[#003D2B]" : "bg-[#FFC400]/40 text-[#003D2B]"
+              }`}
+            >
+              {isOnline ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3 text-[#FF6500]" />}
+              {isOnline ? t.pwa.statusOnline : t.pwa.statusOffline}
+            </span>
+          </div>
+
+          {/* 1. Install Hi!Town permanent entry / Installed status */}
+          <div className="rounded-2xl bg-[#FFF7E8] border border-[#003D2B]/10 p-3.5 space-y-2.5">
+            <div className="flex items-center gap-3">
+              <img
+                src="/icons/icon-192x192.png"
+                alt="Hi!Town"
+                width={40}
+                height={40}
+                className="h-10 w-10 shrink-0 rounded-xl border border-[#003D2B]/10 object-cover"
+              />
+              <div className="flex-1 min-w-0">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs font-extrabold text-[#003D2B]">{t.pwa.installTitle}</p>
+                  {isStandalone && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-[#003D2B] px-2 py-0.5 text-[10px] font-extrabold text-[#FFC400]">
+                      <CheckCircle2 className="h-3 w-3" />
+                      {t.pwa.installedBadge}
+                    </span>
+                  )}
+                </div>
+                <p className="mt-0.5 text-[11px] text-[#667085] leading-relaxed">
+                  {isStandalone ? t.pwa.installedDesc : t.pwa.meInstallDesc}
+                </p>
+              </div>
+            </div>
+
+            {!isStandalone &&
+              (canTriggerInstallAction ? (
+                <button
+                  type="button"
+                  onClick={() => void triggerInstall()}
+                  className="w-full inline-flex items-center justify-center gap-2 rounded-2xl px-4 py-2.5 text-xs font-extrabold btn-tactile-orange"
+                >
+                  <Download className="h-4 w-4" />
+                  <span>{t.pwa.installCta}</span>
+                </button>
+              ) : (
+                <p className="rounded-xl bg-white px-3 py-2 text-[11px] font-semibold text-[#003D2B]/85 border border-[#003D2B]/8 leading-relaxed">
+                  {t.pwa.meInstallBrowserHint}
+                </p>
+              ))}
+          </div>
+
+          {/* 2. Connection, App Version & Safe Update Check */}
+          <div className="rounded-2xl bg-[#E8F3EC]/55 border border-[#003D2B]/10 p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <p className="text-xs font-extrabold text-[#003D2B]">{t.pwa.versionTitle}</p>
+                <p className="mt-0.5 text-[11px] font-semibold text-[#667085]">
+                  v{appVersion} · {swVersion}
+                </p>
+              </div>
+              {updateAvailable ? (
+                <button
+                  type="button"
+                  onClick={applyAppUpdate}
+                  className="inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-[11px] font-extrabold btn-tactile-orange"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  {t.pwa.updateNowCta}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={checkingUpdates || !isOnline}
+                  onClick={() => void handleCheckUpdates()}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-white border border-[#003D2B]/15 px-3 py-2 text-[11px] font-extrabold text-[#003D2B] disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 text-[#FF6500] ${checkingUpdates ? "animate-spin" : ""}`} />
+                  {t.pwa.checkUpdateCta}
+                </button>
+              )}
+            </div>
+            {updateCheckNote && (
+              <p className="text-[11px] font-bold text-[#003D2B]">{updateCheckNote}</p>
+            )}
+          </div>
+
+          {/* 3. Notifications Status Note (Phase 2 roadmap — no fake toggle) */}
+          <div className="rounded-2xl bg-white border border-[#003D2B]/10 p-3.5 flex items-start gap-2.5">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#FFF7E8] text-[#003D2B] border border-[#003D2B]/10">
+              <Bell className="h-4 w-4 text-[#FF6500]" />
+            </div>
+            <div className="flex-1 min-w-0">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-extrabold text-[#003D2B]">{t.pwa.notificationsTitle}</p>
+                <span className="rounded-full bg-[#E8F3EC] px-2 py-0.5 text-[10px] font-extrabold text-[#003D2B]">
+                  {t.common.comingSoon}
+                </span>
+              </div>
+              <p className="mt-1 text-[11px] text-[#667085] leading-relaxed">
+                {t.pwa.notificationsComingSoonDesc}
+              </p>
+            </div>
           </div>
         </section>
 

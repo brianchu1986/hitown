@@ -88,6 +88,9 @@ export function TopHeader({ surface = "cream", towns = SEED_TOWNS }: TopHeaderPr
       {/* Town Picker Bottom Sheet */}
       {townOpen && (
         <div
+          role="dialog"
+          aria-modal="true"
+          data-hitown-modal="open"
           className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 backdrop-blur-[2px]"
           onClick={() => setTownOpen(false)}
         >

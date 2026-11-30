@@ -262,6 +262,50 @@ export interface Dictionary {
     loadingOptions: string;
     loadingInquiry: string;
   };
+  pwa: {
+    meAppExperienceTitle: string;
+    installTitle: string;
+    installCta: string;
+    installShortCta: string;
+    installBannerTitle: string;
+    installBannerBody: string;
+    installedBadge: string;
+    installedDesc: string;
+    meInstallDesc: string;
+    meInstallBrowserHint: string;
+    dismissCta: string;
+    laterCta: string;
+    iosSheetTitle: string;
+    iosSheetSubtitle: string;
+    iosStep1Title: string;
+    iosStep1Safari: string;
+    iosStep1Chrome: string;
+    iosStep1Other: string;
+    iosStep2Title: string;
+    iosStep2Body: string;
+    iosStep3Title: string;
+    iosStep3Body: string;
+    iosGotItCta: string;
+    statusOnline: string;
+    statusOffline: string;
+    versionTitle: string;
+    checkUpdateCta: string;
+    updateNowCta: string;
+    updateReadyTitle: string;
+    updateReadyBody: string;
+    updateDeferredNote: string;
+    upToDateNote: string;
+    updateCheckUnavailable: string;
+    notificationsTitle: string;
+    notificationsComingSoonDesc: string;
+    offlineBannerText: string;
+    backOnlineText: string;
+    offlinePageTitle: string;
+    offlinePageBody: string;
+    offlineFreshnessNote: string;
+    offlineRetryCta: string;
+    offlineGoMeCta: string;
+  };
   deliveryStates: Record<DeliveryState, { label: string; description: string }>;
   merchantStatuses: Record<MerchantInquiryStatus, { label: string; description: string }>;
   errors: Record<NiagaErrorCode, string>;
@@ -613,6 +657,56 @@ const en: Dictionary = {
     retryCta: "Try Again",
     loadingOptions: "Loading item options…",
     loadingInquiry: "Loading your request status…",
+  },
+  pwa: {
+    meAppExperienceTitle: "App Experience",
+    installTitle: "Install Hi!Town",
+    installCta: "Install Hi!Town",
+    installShortCta: "Install",
+    installBannerTitle: "Add Hi!Town to your Home Screen",
+    installBannerBody: "Open Batu Pahat shops faster in full-screen app mode.",
+    installedBadge: "Installed",
+    installedDesc: "You're using Hi!Town in installed app mode.",
+    meInstallDesc:
+      "Add Hi!Town to your home screen for one-tap access and a smoother mobile shopping feel.",
+    meInstallBrowserHint:
+      "To install, open your browser menu and select \"Install app\" or \"Add to Home Screen\".",
+    dismissCta: "Not now",
+    laterCta: "Later",
+    iosSheetTitle: "Install Hi!Town on iOS",
+    iosSheetSubtitle: "Follow these 3 quick steps to add Hi!Town to your Home Screen:",
+    iosStep1Title: "Open the Share menu",
+    iosStep1Safari: "Tap the Share icon (square with upward arrow) at the bottom or top bar in Safari.",
+    iosStep1Chrome: "Tap the Share icon in the top-right address bar of Chrome.",
+    iosStep1Other:
+      "Tap your browser's Share menu (or open Hi!Town in Safari if \"Add to Home Screen\" isn't shown).",
+    iosStep2Title: "Select \"Add to Home Screen\"",
+    iosStep2Body: "Scroll down the share sheet and tap \"Add to Home Screen\".",
+    iosStep3Title: "Confirm installation",
+    iosStep3Body: "Tap \"Add\" in the top-right corner to place Hi!Town on your Home Screen.",
+    iosGotItCta: "Got it",
+    statusOnline: "Online",
+    statusOffline: "Offline",
+    versionTitle: "App Version & Updates",
+    checkUpdateCta: "Check for updates",
+    updateNowCta: "Update now",
+    updateReadyTitle: "New Hi!Town version ready",
+    updateReadyBody: "Reload safely to get the latest improvements.",
+    updateDeferredNote: "Finish or save your current request before reloading to apply the update.",
+    upToDateNote: "You're on the latest Hi!Town version.",
+    updateCheckUnavailable: "Update check isn't available in this browser right now.",
+    notificationsTitle: "Inquiry Notifications",
+    notificationsComingSoonDesc:
+      "Transactional updates for your Hi!Town inquiries are planned for a future update. For now, check live status anytime in Requests.",
+    offlineBannerText: "You're offline — live shop menus will refresh when you reconnect.",
+    backOnlineText: "Back online — refreshing the latest town listings…",
+    offlinePageTitle: "You're currently offline",
+    offlinePageBody:
+      "Reconnect to browse live neighborhood menus and send inquiries to local shops.",
+    offlineFreshnessNote:
+      "To keep prices and stock accurate, Hi!Town does not display expired menus as current while offline.",
+    offlineRetryCta: "Try Again",
+    offlineGoMeCta: "Open Me & App Settings",
   },
   deliveryStates: {
     pending_delivery: {
@@ -1062,6 +1156,57 @@ const bm: Dictionary = {
     loadingOptions: "Memuatkan pilihan item…",
     loadingInquiry: "Memuatkan status permintaan anda…",
   },
+  pwa: {
+    meAppExperienceTitle: "Pengalaman Aplikasi",
+    installTitle: "Pasang Hi!Town",
+    installCta: "Pasang Hi!Town",
+    installShortCta: "Pasang",
+    installBannerTitle: "Tambah Hi!Town ke Skrin Utama",
+    installBannerBody: "Buka kedai Batu Pahat lebih pantas dalam mod aplikasi skrin penuh.",
+    installedBadge: "Dipasang",
+    installedDesc: "Anda sedang menggunakan Hi!Town dalam mod aplikasi yang dipasang.",
+    meInstallDesc:
+      "Tambah Hi!Town ke skrin utama anda untuk akses satu sentuhan dan pengalaman beli-belah mudah alih lebih lancar.",
+    meInstallBrowserHint:
+      "Untuk memasang, buka menu pelayar anda dan pilih \"Pasang aplikasi\" atau \"Tambah ke Skrin Utama\".",
+    dismissCta: "Nanti dulu",
+    laterCta: "Kemudian",
+    iosSheetTitle: "Pasang Hi!Town pada iOS",
+    iosSheetSubtitle: "Ikuti 3 langkah ringkas ini untuk menambah Hi!Town ke Skrin Utama anda:",
+    iosStep1Title: "Buka menu Kongsi (Share)",
+    iosStep1Safari: "Tekan ikon Kongsi (petak dengan anak panah ke atas) pada bar bawah atau atas Safari.",
+    iosStep1Chrome: "Tekan ikon Kongsi di bahagian kanan atas bar alamat Chrome.",
+    iosStep1Other:
+      "Tekan menu Kongsi pelayar anda (atau buka Hi!Town di Safari jika pilihan \"Add to Home Screen\" tiada).",
+    iosStep2Title: "Pilih \"Add to Home Screen\"",
+    iosStep2Body: "Tatal ke bawah pada menu kongsi dan pilih \"Add to Home Screen\".",
+    iosStep3Title: "Sahkan pemasangan",
+    iosStep3Body: "Tekan \"Add\" di penjuru kanan atas untuk meletakkan Hi!Town di Skrin Utama anda.",
+    iosGotItCta: "Faham",
+    statusOnline: "Dalam Talian",
+    statusOffline: "Luar Talian",
+    versionTitle: "Versi & Kemas Kini Aplikasi",
+    checkUpdateCta: "Semak kemas kini",
+    updateNowCta: "Kemas kini sekarang",
+    updateReadyTitle: "Versi baharu Hi!Town tersedia",
+    updateReadyBody: "Muat semula dengan selamat untuk mendapatkan penambahbaikan terkini.",
+    updateDeferredNote:
+      "Selesaikan atau simpan permintaan semasa anda sebelum memuat semula untuk mengemas kini.",
+    upToDateNote: "Anda sedang menggunakan versi Hi!Town terkini.",
+    updateCheckUnavailable: "Semakan kemas kini tidak tersedia dalam pelayar ini buat masa ini.",
+    notificationsTitle: "Notifikasi Permintaan",
+    notificationsComingSoonDesc:
+      "Kemas kini notifikasi untuk permintaan Hi!Town akan hadir dalam kemas kini akan datang. Buat masa ini, semak status langsung di tab Permintaan.",
+    offlineBannerText: "Anda di luar talian — menu langsung akan dikemas kini apabila disambung semula.",
+    backOnlineText: "Kembali dalam talian — memuat semula senarai bandar terkini…",
+    offlinePageTitle: "Anda sedang berada di luar talian",
+    offlinePageBody:
+      "Sambung semula internet untuk melayari menu kejiranan langsung dan menghantar permintaan kepada kedai tempatan.",
+    offlineFreshnessNote:
+      "Bagi memastikan harga dan stok tepat, Hi!Town tidak memaparkan menu lapuk sebagai terkini semasa luar talian.",
+    offlineRetryCta: "Cuba Lagi",
+    offlineGoMeCta: "Buka Saya & Tetapan Aplikasi",
+  },
   deliveryStates: {
     pending_delivery: {
       label: "Menghantar permintaan anda…",
@@ -1484,6 +1629,51 @@ const zh: Dictionary = {
     retryCta: "重试",
     loadingOptions: "正在加载商品规格…",
     loadingInquiry: "正在加载咨询单进度…",
+  },
+  pwa: {
+    meAppExperienceTitle: "应用体验",
+    installTitle: "安装 Hi!Town",
+    installCta: "安装 Hi!Town",
+    installShortCta: "安装",
+    installBannerTitle: "将 Hi!Town 添加到主屏幕",
+    installBannerBody: "全屏应用模式一键打开，更快浏览峇株巴辖好店。",
+    installedBadge: "已安装",
+    installedDesc: "您正在以已安装的应用模式使用 Hi!Town。",
+    meInstallDesc: "将 Hi!Town 添加到手机主屏幕，享受一键进入与更顺滑的移动逛店体验。",
+    meInstallBrowserHint: "如需安装，请打开浏览器菜单并选择「安装应用」或「添加到主屏幕」。",
+    dismissCta: "暂不",
+    laterCta: "稍后",
+    iosSheetTitle: "在 iOS 上安装 Hi!Town",
+    iosSheetSubtitle: "只需简单 3 步，即可将 Hi!Town 添加到主屏幕：",
+    iosStep1Title: "打开分享菜单",
+    iosStep1Safari: "点击 Safari 底部或顶部的「分享」图标（带向上箭头的方框）。",
+    iosStep1Chrome: "点击 Chrome 右上角地址栏中的「分享」图标。",
+    iosStep1Other: "点击浏览器的「分享」菜单（若未看到「添加到主屏幕」，请改用 Safari 打开 Hi!Town）。",
+    iosStep2Title: "选择「添加到主屏幕」",
+    iosStep2Body: "在分享菜单中向下滑动，点击「添加到主屏幕（Add to Home Screen）」。",
+    iosStep3Title: "确认添加",
+    iosStep3Body: "点击右上角「添加（Add）」，即可在主屏幕上直接打开 Hi!Town。",
+    iosGotItCta: "知道了",
+    statusOnline: "在线",
+    statusOffline: "离线",
+    versionTitle: "应用版本与更新",
+    checkUpdateCta: "检查更新",
+    updateNowCta: "立即更新",
+    updateReadyTitle: "Hi!Town 新版本已就绪",
+    updateReadyBody: "安全刷新即可体验最新优化。",
+    updateDeferredNote: "请先完成或保存当前咨询单，再刷新应用以完成更新。",
+    upToDateNote: "您当前已是最新版本的 Hi!Town。",
+    updateCheckUnavailable: "当前浏览器暂不支持手动检查更新。",
+    notificationsTitle: "咨询单通知",
+    notificationsComingSoonDesc:
+      "咨询单状态推送通知将在后续版本推出。目前您可以随时在「咨询单」页面查看实时进度。",
+    offlineBannerText: "当前处于离线状态 — 重新联网后将自动刷新实时菜单。",
+    backOnlineText: "已重新联网 — 正在为您刷新最新小镇好店…",
+    offlinePageTitle: "您当前处于离线状态",
+    offlinePageBody: "重新连接网络后，即可继续浏览本地实时菜单并向街坊好店发送咨询单。",
+    offlineFreshnessNote: "为确保商品价格与库存准确，离线状态下 Hi!Town 不会将过期菜单作为当前内容展示。",
+    offlineRetryCta: "重试",
+    offlineGoMeCta: "前往「我的」与应用设置",
   },
   deliveryStates: {
     pending_delivery: {

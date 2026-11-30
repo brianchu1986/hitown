@@ -121,6 +121,9 @@ export function CustomizationModal({
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      data-hitown-modal="open"
       className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 backdrop-blur-[2px]"
       onClick={onClose}
     >

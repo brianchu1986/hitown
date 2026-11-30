@@ -245,7 +245,10 @@ export default function NewRequestPage() {
   };
 
   return (
-    <div className="min-h-dvh bg-[#FFF7E8] pb-12">
+    <div
+      data-submitting-inquiry={submitting ? "true" : "false"}
+      className="min-h-dvh bg-[#FFF7E8] pb-12"
+    >
       {/* Sticky top bar */}
       <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-[#003D2B]/10 px-4 py-3 flex items-center justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">

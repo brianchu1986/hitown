@@ -1,8 +1,10 @@
 {
+  "id": "/",
   "name": "Hi!Town — Shop Local. Live Local.",
   "short_name": "Hi!Town",
   "description": "Discover local kopi, fresh bakes, neighborhood eats, and town favorites in Batu Pahat and beyond.",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
   "orientation": "portrait",
   "background_color": "#FFF7E8",
