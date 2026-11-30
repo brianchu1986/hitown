@@ -28,6 +28,23 @@ import {
   resolveKnownTown,
 } from "@/lib/merchant-onboarding";
 import {
+  BASELINE_MALAYSIA_TOWNS,
+  findNearestMalaysiaTown,
+  groupTownsByState,
+  MALAYSIA_STATES,
+  searchMalaysiaTowns,
+} from "@/data/malaysia-locations";
+import {
+  DEFAULT_MARKETPLACE_CATEGORIES,
+  resolveMarketplaceCategoryId,
+} from "@/lib/marketplace-categories";
+import {
+  MARKETPLACE_CONFIG_REFRESH_MS,
+  MarketplaceConfigManager,
+  normalizeMarketplaceConfig,
+} from "@/lib/marketplace-config";
+import {
+  consumeDeferredInstallPrompt,
   detectIosBrowser,
   INSTALL_DISMISS_TTL_MS,
   isInstallPromptDismissed,
@@ -35,9 +52,11 @@ import {
   persistInstallDismissedAt,
   PWA_SW_CACHE_NAME,
   readInstallDismissedAt,
+  sanitizeNotificationPath,
   shouldDeferAppUpdateReload,
   shouldShowInstallPrompt,
 } from "@/lib/pwa";
+import { recordRecentTown, requiresCartClearOnTownSwitch } from "@/lib/town-switch";
 import {
   applyInquiryStatusUpdate,
   computeCanonicalInquiryHash,
@@ -530,26 +549,37 @@ describe("Merchant Recruitment & Onboarding (URLs & EN/BM/ZH i18n)", () => {
     try {
       assert.equal(
         buildMerchantRegisterUrl(),
-        "https://niagaai.my/niaga_ai/register?utm_source=hitown&utm_medium=marketplace&utm_campaign=merchant_onboarding&town=batu_pahat"
+        "https://niagaai.my/niaga_ai/register?utm_source=hitown&utm_medium=marketplace&utm_campaign=merchant_onboarding&state=johor&town=batu_pahat"
       );
       assert.equal(
         buildMerchantRegisterUrl("batu-pahat"),
-        "https://niagaai.my/niaga_ai/register?utm_source=hitown&utm_medium=marketplace&utm_campaign=merchant_onboarding&town=batu_pahat"
+        "https://niagaai.my/niaga_ai/register?utm_source=hitown&utm_medium=marketplace&utm_campaign=merchant_onboarding&state=johor&town=batu_pahat"
       );
       assert.equal(
         buildMerchantRegisterUrl("muar"),
-        "https://niagaai.my/niaga_ai/register?utm_source=hitown&utm_medium=marketplace&utm_campaign=merchant_onboarding&town=muar"
+        "https://niagaai.my/niaga_ai/register?utm_source=hitown&utm_medium=marketplace&utm_campaign=merchant_onboarding&state=johor&town=muar"
+      );
+      assert.equal(
+        buildMerchantRegisterUrl("george_town"),
+        "https://niagaai.my/niaga_ai/register?utm_source=hitown&utm_medium=marketplace&utm_campaign=merchant_onboarding&state=pulau_pinang&town=george_town"
       );
       assert.equal(
         buildMerchantRegisterUrl("kluang", "https://staging.niagaai.my/niaga_ai/register"),
-        "https://staging.niagaai.my/niaga_ai/register?utm_source=hitown&utm_medium=marketplace&utm_campaign=merchant_onboarding&town=kluang"
+        "https://staging.niagaai.my/niaga_ai/register?utm_source=hitown&utm_medium=marketplace&utm_campaign=merchant_onboarding&state=johor&town=kluang"
       );
       // Rejects unsafe non-HTTP schemes and falls back safely
       assert.equal(
         buildMerchantRegisterUrl("yong_peng", "javascript:alert(1)"),
-        "https://niagaai.my/niaga_ai/register?utm_source=hitown&utm_medium=marketplace&utm_campaign=merchant_onboarding&town=yong_peng"
+        "https://niagaai.my/niaga_ai/register?utm_source=hitown&utm_medium=marketplace&utm_campaign=merchant_onboarding&state=johor&town=yong_peng"
       );
-      assert.equal(buildBecomeMerchantHref("batu-pahat"), "/become-a-merchant?town=batu_pahat");
+      assert.equal(
+        buildBecomeMerchantHref("batu-pahat"),
+        "/become-a-merchant?state=johor&town=batu_pahat"
+      );
+      assert.equal(
+        buildBecomeMerchantHref("kota_kinabalu"),
+        "/become-a-merchant?state=sabah&town=kota_kinabalu"
+      );
       assert.equal(
         buildPublicMerchantListingPath("m_001", "out_001"),
         "/m/m_001?outlet=out_001"
@@ -569,7 +599,16 @@ describe("Merchant Recruitment & Onboarding (URLs & EN/BM/ZH i18n)", () => {
     assert.equal(DICTIONARIES.zh.merchant.ctaLabel, "成为商家");
     assert.equal(
       DICTIONARIES.en.merchant.heroTitle,
-      "Your shop. Your town. More opportunities."
+      "Your town. Your customers. Your business."
+    );
+    assert.equal(
+      DICTIONARIES.en.merchant.heroSubtitle,
+      "Join Hi!Town and introduce your products to customers in your local community."
+    );
+    assert.equal(DICTIONARIES.en.merchant.heroPrimaryCta, "Join Hi!Town");
+    assert.equal(
+      DICTIONARIES.en.merchant.heroSecondaryCta,
+      "Already using Niaga AI? Activate your listing."
     );
     assert.equal(
       DICTIONARIES.en.merchant.existingMerchantSteps[1],
@@ -1378,6 +1417,271 @@ describe("PWA Manifest, Service Worker v3, Install Lifecycle & Offline Experienc
         assert.equal(typeof v, "string", `${locale}.pwa.${k} should be a string`);
         assert.ok(v.trim().length > 0, `${locale}.pwa.${k} must not be empty`);
       }
+    }
+  });
+});
+
+describe("HT-M02 Nationwide Malaysia Marketplace & Dynamic Config", () => {
+  it("covers all 13 Malaysian states and 3 Federal Territories with grouped towns, duplicate disambiguation, postcode lookup, and opt-in geolocation", () => {
+    const statesOnly = MALAYSIA_STATES.filter((s) => !s.is_federal_territory);
+    const federalTerritories = MALAYSIA_STATES.filter((s) => s.is_federal_territory);
+    assert.equal(statesOnly.length, 13);
+    assert.equal(federalTerritories.length, 3);
+    assert.equal(MALAYSIA_STATES.length, 16);
+
+    const grouped = groupTownsByState(MALAYSIA_STATES, BASELINE_MALAYSIA_TOWNS);
+    assert.equal(grouped.length, 16);
+    for (const group of grouped) {
+      assert.ok(group.towns.length >= 1, `State ${group.state.code} must have at least 1 town`);
+    }
+
+    // Default active town is Batu Pahat; other baseline towns are coming_soon
+    const bp = BASELINE_MALAYSIA_TOWNS.find((t) => t.id === "batu_pahat");
+    assert.equal(bp?.status, "active");
+    assert.equal(bp?.state_code, "JHR");
+    assert.equal(
+      BASELINE_MALAYSIA_TOWNS.filter((t) => t.id !== "batu_pahat").every(
+        (t) => t.status === "coming_soon"
+      ),
+      true
+    );
+
+    // Disambiguates duplicate town names across states (Kampung Raja in Pahang vs Terengganu)
+    const dupeSearch = searchMalaysiaTowns(BASELINE_MALAYSIA_TOWNS, "Kampung Raja", "en");
+    assert.equal(dupeSearch.length, 2);
+    assert.equal(dupeSearch.every((r) => r.isDuplicateName), true);
+    const dupeStates = new Set(dupeSearch.map((r) => r.town.state_code));
+    assert.equal(dupeStates.has("PHG"), true);
+    assert.equal(dupeStates.has("TRG"), true);
+
+    // Verified 5-digit postcode lookup (83000 -> Batu Pahat; unknown 99999 -> empty, no fabrication)
+    const postcodeMatch = searchMalaysiaTowns(BASELINE_MALAYSIA_TOWNS, "83000", "en");
+    assert.equal(postcodeMatch.length, 1);
+    assert.equal(postcodeMatch[0].town.id, "batu_pahat");
+    assert.equal(postcodeMatch[0].matchedBy, "postcode");
+    assert.equal(searchMalaysiaTowns(BASELINE_MALAYSIA_TOWNS, "99999", "en").length, 0);
+
+    // Opt-in geolocation nearest-town matcher (Batu Pahat coords -> Batu Pahat; London coords -> null)
+    const nearBp = findNearestMalaysiaTown(BASELINE_MALAYSIA_TOWNS, 1.855, 102.933);
+    assert.equal(nearBp?.town.id, "batu_pahat");
+    const farAway = findNearestMalaysiaTown(BASELINE_MALAYSIA_TOWNS, 51.5072, -0.1276);
+    assert.equal(farAway, null);
+  });
+
+  it("tracks recently selected towns and protects cart items on cross-town switch", () => {
+    let recents = recordRecentTown([], "batu_pahat");
+    recents = recordRecentTown(recents, "johor_bahru");
+    recents = recordRecentTown(recents, "george_town");
+    recents = recordRecentTown(recents, "batu_pahat"); // moves to front without duplicate
+    assert.deepEqual(recents, ["batu_pahat", "george_town", "johor_bahru"]);
+
+    // Bounded to max 5
+    recents = recordRecentTown(recents, "ipoh");
+    recents = recordRecentTown(recents, "kuching");
+    recents = recordRecentTown(recents, "kota_kinabalu");
+    assert.equal(recents.length, 5);
+    assert.equal(recents[0], "kota_kinabalu");
+
+    // Town-switch cart protection
+    assert.equal(requiresCartClearOnTownSwitch(null, "johor_bahru"), false);
+    assert.equal(requiresCartClearOnTownSwitch({ town_id: "batu_pahat", items: [] }, "johor_bahru"), false);
+    assert.equal(
+      requiresCartClearOnTownSwitch(
+        { town_id: "batu_pahat", items: [{ cart_line_id: "l1" } as never] },
+        "batu-pahat"
+      ),
+      false
+    );
+    assert.equal(
+      requiresCartClearOnTownSwitch(
+        { town_id: "batu_pahat", items: [{ cart_line_id: "l1" } as never] },
+        "johor_bahru"
+      ),
+      true
+    );
+  });
+
+  it("consumes dynamic marketplace-config (ETag/304, added/renamed/deactivated categories, suspended towns, 404/501 fallback) without keyword guessing", async () => {
+    assert.equal(DEFAULT_MARKETPLACE_CATEGORIES.length, 10);
+
+    // Authoritative category resolution (no keyword guessing on arbitrary strings!)
+    assert.equal(resolveMarketplaceCategoryId("coffee-tea"), "coffee-tea");
+    assert.equal(resolveMarketplaceCategoryId("fashion_accessories"), "fashion-accessories");
+    assert.equal(resolveMarketplaceCategoryId("Uncle Ali Kopi Shop"), "other-businesses");
+
+    const mgr = new MarketplaceConfigManager();
+    let calls = 0;
+    const t0 = 1_750_000_000_000;
+
+    // 1. Live 200 config with new dynamic category, renamed category, deactivated category, and suspended town
+    const first = await mgr.resolveConfig({
+      nowMs: t0,
+      fetchConfig: async () => {
+        calls++;
+        return {
+          status: 200,
+          etag: '"cfg-v2"',
+          config: {
+            config_version: "cfg_2026_12_01",
+            towns: [
+              { id: "batu_pahat", status: "active", state_code: "JHR" },
+              { id: "johor_bahru", status: "suspended", state_code: "JHR" },
+              { id: "subang_jaya", status: "active", state_code: "SGR" },
+            ],
+            categories: [
+              {
+                id: "coffee-tea",
+                labels: { en: "Artisan Coffee & Tea", bm: "Kopi Artisan", zh: "精品咖啡茶饮" },
+                icon_key: "coffee",
+                accent_color: "#FF6500",
+                sort_order: 1,
+                is_active: true,
+              },
+              {
+                id: "pet-care",
+                labels: { en: "Pet Care", bm: "Penjagaan Haiwan", zh: "宠物服务" },
+                icon_key: "pet",
+                accent_color: "#0EA5E9",
+                sort_order: 2,
+                is_active: true,
+              },
+              {
+                id: "electronics",
+                labels: { en: "Electronics", bm: "Elektronik", zh: "数码电子" },
+                icon_key: "smartphone",
+                accent_color: "#2563EB",
+                sort_order: 3,
+                is_active: false,
+              },
+            ],
+            free_plan_offer: {
+              verified: true,
+              plan_name: "Niaga AI Free Starter",
+              monthly_fee_sen: 0,
+              max_active_outlets: 1,
+              includes_product_management: true,
+              includes_cashier: true,
+              commission_rate_pct: 0,
+            },
+          },
+        };
+      },
+    });
+
+    assert.equal(calls, 1);
+    assert.equal(first.source, "niaga_live");
+    assert.equal(first.config_version, "cfg_2026_12_01");
+    assert.equal(first.categories.length, 2); // deactivated electronics excluded!
+    assert.equal(first.categories[0].name.en, "Artisan Coffee & Tea");
+    assert.equal(first.categories[1].id, "pet-care");
+    assert.equal(first.towns.find((t) => t.id === "johor_bahru")?.status, "suspended");
+    assert.equal(first.towns.find((t) => t.id === "subang_jaya")?.status, "active");
+    assert.equal(first.free_plan_offer?.verified, true);
+    assert.equal(first.free_plan_offer?.max_active_outlets, 1);
+
+    // Dynamic newly added category resolves cleanly for merchants without frontend redeploy
+    assert.equal(resolveMarketplaceCategoryId("pet-care", first.categories), "pet-care");
+    // Deactivated category is never matched
+    assert.notEqual(resolveMarketplaceCategoryId("electronics", first.categories), "electronics");
+
+    // 2. Revalidation sends If-None-Match and honors 304 Not Modified
+    let observedIfNoneMatch: string | undefined;
+    const second = await mgr.resolveConfig({
+      nowMs: t0 + MARKETPLACE_CONFIG_REFRESH_MS + 1000,
+      fetchConfig: async (p) => {
+        observedIfNoneMatch = p?.ifNoneMatch;
+        return { status: 304, etag: '"cfg-v2"' };
+      },
+    });
+    assert.equal(observedIfNoneMatch, '"cfg-v2"');
+    assert.equal(second.config_version, "cfg_2026_12_01");
+
+    // 3. Cold-start graceful degradation on 404/501 (before HT-M01 deploys upstream) -> baseline fallback
+    const coldMgr = new MarketplaceConfigManager();
+    const fallback = await coldMgr.resolveConfig({
+      nowMs: t0,
+      fetchConfig: async () => ({ status: 404, code: "TEMPORARILY_UNAVAILABLE" }),
+    });
+    assert.equal(fallback.source, "baseline_fallback");
+    assert.equal(fallback.states.length, 16);
+    assert.equal(fallback.categories.length, 10);
+    assert.equal(fallback.towns.find((t) => t.id === "batu_pahat")?.status, "active");
+    assert.equal(fallback.free_plan_offer, null);
+
+    // Verify normalizeMarketplaceConfig handles minimal payloads safely
+    const minimal = normalizeMarketplaceConfig({}, { source: "niaga_live" });
+    assert.equal(minimal.states.length, 16);
+    assert.equal(minimal.categories.length, 10);
+  });
+
+  it("fixes consumed beforeinstallprompt on both accept and dismiss, reactive modal deferral, and strict SW notification paths", async () => {
+    // 1. Both acceptance and dismissal mark prompt as consumed so PwaProvider clears deferredPrompt unconditionally
+    const acceptedRes = await consumeDeferredInstallPrompt({
+      prompt: async () => {},
+      userChoice: Promise.resolve({ outcome: "accepted" }),
+    });
+    assert.deepEqual(acceptedRes, { outcome: "accepted", consumed: true });
+
+    const dismissedRes = await consumeDeferredInstallPrompt({
+      prompt: async () => {},
+      userChoice: Promise.resolve({ outcome: "dismissed" }),
+    });
+    assert.deepEqual(dismissedRes, { outcome: "dismissed", consumed: true });
+
+    const failedRes = await consumeDeferredInstallPrompt({
+      prompt: async () => {
+        throw new Error("already consumed");
+      },
+      userChoice: Promise.resolve({ outcome: "dismissed" }),
+    });
+    assert.deepEqual(failedRes, { outcome: "unavailable", consumed: true });
+
+    // 2. Reactive modal deferral blocks update reloads when a modal is open
+    assert.equal(
+      shouldDeferAppUpdateReload({
+        pathname: "/explore",
+        hasUnsavedFormInput: false,
+        isSubmittingInquiry: false,
+        hasOpenModal: true,
+      }),
+      true
+    );
+
+    // 3. Notification destination sanitizer strictly allows only safe same-origin app paths
+    assert.equal(sanitizeNotificationPath("/requests/ht_12345"), "/requests/ht_12345");
+    assert.equal(sanitizeNotificationPath("/explore?category=coffee-tea"), "/explore?category=coffee-tea");
+    assert.equal(sanitizeNotificationPath("//evil.com/phish"), "/");
+    assert.equal(sanitizeNotificationPath("https://evil.com/phish"), "/");
+    assert.equal(sanitizeNotificationPath("/api/inquiries"), "/");
+    assert.equal(sanitizeNotificationPath("/requests/ht_123?token=secret"), "/");
+
+    // 4. Verify PwaProvider has no DOM query hacks and sw.js rejects protocol-relative URLs
+    const pwaProviderSrc = fs.readFileSync(
+      path.join(process.cwd(), "src/components/PwaProvider.tsx"),
+      "utf8"
+    );
+    assert.equal(pwaProviderSrc.includes("detectOpenModalInDom"), false);
+    assert.equal(pwaProviderSrc.includes("detectActiveUnsavedFormInput"), false);
+    assert.equal(pwaProviderSrc.includes("querySelector"), false);
+
+    const swSrc = fs.readFileSync(path.join(process.cwd(), "public/sw.js"), "utf8");
+    assert.ok(swSrc.includes('trimmed.startsWith("//")'));
+    assert.ok(swSrc.includes("SAFE_NOTIFICATION_PATH_RE"));
+  });
+
+  it("provides complete EN, BM, and ZH translations for nationwide marketplace keys", () => {
+    for (const locale of ["en", "bm", "zh"] as const) {
+      const nw = DICTIONARIES[locale].nationwide;
+      assert.ok(nw.activeBadge.length > 0);
+      assert.ok(nw.comingSoonBadge.length > 0);
+      assert.ok(nw.suspendedBadge.length > 0);
+      assert.ok(nw.comingSoonTitle("Ipoh").includes("Ipoh"));
+      assert.ok(nw.comingSoonBody("Ipoh", "Perak").includes("Perak"));
+      assert.ok(nw.suspendedTitle("Klang").includes("Klang"));
+      assert.ok(nw.switchTownCartBody("Batu Pahat", "Ipoh", 2).includes("2"));
+      assert.ok(nw.locationSuggestedLabel("Batu Pahat", "Johor", 3.4).includes("Batu Pahat"));
+      assert.ok(nw.postcodeMatchedLabel("83000").includes("83000"));
+      assert.ok(nw.freePlanOutletsLabel(1).includes("1"));
     }
   });
 });

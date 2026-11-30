@@ -306,6 +306,49 @@ export interface Dictionary {
     offlineRetryCta: string;
     offlineGoMeCta: string;
   };
+  nationwide: {
+    activeBadge: string;
+    comingSoonBadge: string;
+    suspendedBadge: string;
+    selectorSubtitle: string;
+    searchPlaceholder: string;
+    recentTownsTitle: string;
+    statesTitle: string;
+    federalTerritoriesTag: string;
+    useMyLocationCta: string;
+    locatingCta: string;
+    locationUnsupported: string;
+    locationDenied: string;
+    locationNotInMalaysia: string;
+    locationSuggestedLabel: (townName: string, stateName: string, distanceKm: number) => string;
+    useSuggestedCta: string;
+    noTownMatchesTitle: string;
+    noTownMatchesBody: string;
+    postcodeMatchedLabel: (postcode: string) => string;
+    comingSoonTitle: (townName: string) => string;
+    comingSoonBody: (townName: string, stateName: string) => string;
+    suspendedTitle: (townName: string) => string;
+    suspendedBody: (townName: string, stateName: string) => string;
+    switchTownCta: string;
+    becomeMerchantInTownCta: string;
+    switchTownCartTitle: string;
+    switchTownCartBody: (currentTown: string, nextTown: string, itemCount: number) => string;
+    switchTownCartConfirm: string;
+    switchTownCartCancel: string;
+    switchTownInquiriesSafeNote: string;
+    allCategoriesLabel: string;
+    businessCategoryLabel: string;
+    changeTownCta: string;
+    selectedTownLabel: string;
+    townSuspendedNotice: (townName: string) => string;
+    freePlanBadge: string;
+    freePlanTitle: string;
+    freePlanRm0Label: string;
+    freePlanOutletsLabel: (count: number) => string;
+    freePlanProductMgmt: string;
+    freePlanCashier: string;
+    freePlanCommissionLabel: string;
+  };
   deliveryStates: Record<DeliveryState, { label: string; description: string }>;
   merchantStatuses: Record<MerchantInquiryStatus, { label: string; description: string }>;
   errors: Record<NiagaErrorCode, string>;
@@ -339,7 +382,7 @@ const en: Dictionary = {
     back: "Back",
     refresh: "Refresh",
     selectTown: "Choose your town",
-    selectTownSubtitle: "Hi!Town starts in Batu Pahat and is expanding across Johor.",
+    selectTownSubtitle: "Browse towns across all 13 Malaysian states & 3 Federal Territories.",
     items: "items",
     item: "item",
     estimatedSubtotal: "Estimated Subtotal",
@@ -512,11 +555,11 @@ const en: Dictionary = {
       `Own a shop in ${townName}? Register early via Niaga AI as we prepare to open your town.`,
     emptyTownCta: "Become a Merchant",
     pageBadge: "Hi!Town for Local Merchants",
-    heroTitle: "Your shop. Your town. More opportunities.",
+    heroTitle: "Your town. Your customers. Your business.",
     heroSubtitle:
-      "Hi!Town helps neighborhood shops, cafes, bakeries, and local makers get discovered by nearby residents—while keeping your existing Niaga AI workspace as the single place you manage products and inquiries.",
-    heroPrimaryCta: "Register my business",
-    heroSecondaryCta: "Already using Niaga AI?",
+      "Join Hi!Town and introduce your products to customers in your local community.",
+    heroPrimaryCta: "Join Hi!Town",
+    heroSecondaryCta: "Already using Niaga AI? Activate your listing.",
     townSectionTitle: "Choose your shop's town",
     townLiveNotice: (townName) =>
       `${townName} is our live launch town. Eligible shops with a published Hi!Town channel in Niaga AI can appear here directly.`,
@@ -708,6 +751,54 @@ const en: Dictionary = {
     offlineRetryCta: "Try Again",
     offlineGoMeCta: "Open Me & App Settings",
   },
+  nationwide: {
+    activeBadge: "Active",
+    comingSoonBadge: "Coming soon",
+    suspendedBadge: "Paused",
+    selectorSubtitle: "Search by town, state, or 5-digit Malaysian postcode across all 13 states & 3 Federal Territories.",
+    searchPlaceholder: "Search town, state, or postcode (e.g. 83000)...",
+    recentTownsTitle: "Recently viewed",
+    statesTitle: "Browse by State & Federal Territory",
+    federalTerritoriesTag: "Federal Territory",
+    useMyLocationCta: "Use my location",
+    locatingCta: "Checking location…",
+    locationUnsupported: "Location services are not available in this browser.",
+    locationDenied: "Location access was declined. You can search by town name or postcode anytime.",
+    locationNotInMalaysia: "We couldn't match a nearby Malaysian town from your current location.",
+    locationSuggestedLabel: (townName, stateName, distanceKm) =>
+      `Nearest match: ${townName}, ${stateName} (~${Math.max(1, Math.round(distanceKm))} km)`,
+    useSuggestedCta: "Select town",
+    noTownMatchesTitle: "No matching towns found",
+    noTownMatchesBody: "Try searching another town name, state name, or verified 5-digit postcode.",
+    postcodeMatchedLabel: (postcode) => `Postcode ${postcode}`,
+    comingSoonTitle: (townName) => `${townName} is coming soon!`,
+    comingSoonBody: (townName, stateName) =>
+      `Hi!Town has not launched live shopping in ${townName}, ${stateName} yet. Local merchants can register early via Niaga AI, or you can switch to an active town to browse today.`,
+    suspendedTitle: (townName) => `${townName} is temporarily paused`,
+    suspendedBody: (townName, stateName) =>
+      `Live shopping in ${townName}, ${stateName} is currently paused for maintenance or rollout updates. Please check back later or switch to another active town.`,
+    switchTownCta: "Switch Town",
+    becomeMerchantInTownCta: "Become a Merchant",
+    switchTownCartTitle: "Switch towns & clear request list?",
+    switchTownCartBody: (currentTown, nextTown, itemCount) =>
+      `Your current request list has ${itemCount} item(s) from ${currentTown}. Switching to ${nextTown} will clear your cart so items stay matched to one town.`,
+    switchTownCartConfirm: "Clear cart & switch town",
+    switchTownCartCancel: "Keep current town",
+    switchTownInquiriesSafeNote: "Your sent inquiries and tracking history stay safely saved.",
+    allCategoriesLabel: "All Categories",
+    businessCategoryLabel: "Category",
+    changeTownCta: "Change Town",
+    selectedTownLabel: "Selected town",
+    townSuspendedNotice: (townName) =>
+      `${townName} is currently paused for live shopping. Merchants can still register or prepare their catalog in Niaga AI.`,
+    freePlanBadge: "Verified Niaga AI Starter Offer",
+    freePlanTitle: "Start on Niaga AI Free Plan",
+    freePlanRm0Label: "Free registration (RM0 entry)",
+    freePlanOutletsLabel: (count) => `${count} active outlet included`,
+    freePlanProductMgmt: "Product & catalog management in Niaga AI",
+    freePlanCashier: "Receive customer inquiries in Niaga AI Cashier",
+    freePlanCommissionLabel: "0% Hi!Town marketplace transaction commission",
+  },
   deliveryStates: {
     pending_delivery: {
       label: "Sending your request…",
@@ -837,7 +928,7 @@ const bm: Dictionary = {
     back: "Kembali",
     refresh: "Muat Semula",
     selectTown: "Pilih bandar anda",
-    selectTownSubtitle: "Hi!Town bermula di Batu Pahat dan bakal meluas ke seluruh Johor.",
+    selectTownSubtitle: "Teroka bandar di kesemua 13 negeri Malaysia & 3 Wilayah Persekutuan.",
     items: "item",
     item: "item",
     estimatedSubtotal: "Anggaran Jumlah",
@@ -1010,11 +1101,11 @@ const bm: Dictionary = {
       `Ada kedai di ${townName}? Daftar awal melalui Niaga AI sementara kami membuat persediaan untuk bandar anda.`,
     emptyTownCta: "Sertai Sebagai Peniaga",
     pageBadge: "Hi!Town untuk Peniaga Lokal",
-    heroTitle: "Kedai anda. Bandar anda. Lebih banyak peluang.",
+    heroTitle: "Bandar anda. Pelanggan anda. Perniagaan anda.",
     heroSubtitle:
-      "Hi!Town membantu kedai kejiranan, kafe, bakeri dan usahawan tempatan ditemui oleh penduduk sekitar—sambil mengekalkan ruang kerja Niaga AI anda sebagai satu-satunya tempat mengurus produk dan pertanyaan.",
-    heroPrimaryCta: "Daftar perniagaan saya",
-    heroSecondaryCta: "Sudah guna Niaga AI?",
+      "Sertai Hi!Town dan perkenalkan produk anda kepada pelanggan dalam komuniti tempatan anda.",
+    heroPrimaryCta: "Sertai Hi!Town",
+    heroSecondaryCta: "Sudah guna Niaga AI? Aktifkan penyenaraian anda.",
     townSectionTitle: "Pilih bandar kedai anda",
     townLiveNotice: (townName) =>
       `${townName} ialah bandar pelancaran aktif kami. Kedai yang layak dan menerbitkan saluran Hi!Town di Niaga AI boleh dipaparkan terus di sini.`,
@@ -1207,6 +1298,54 @@ const bm: Dictionary = {
     offlineRetryCta: "Cuba Lagi",
     offlineGoMeCta: "Buka Saya & Tetapan Aplikasi",
   },
+  nationwide: {
+    activeBadge: "Aktif",
+    comingSoonBadge: "Akan datang",
+    suspendedBadge: "Dijeda",
+    selectorSubtitle: "Cari mengikut bandar, negeri atau poskod 5 digit di kesemua 13 negeri & 3 Wilayah Persekutuan.",
+    searchPlaceholder: "Cari bandar, negeri atau poskod (cth. 83000)...",
+    recentTownsTitle: "Baru dilihat",
+    statesTitle: "Lihat mengikut Negeri & Wilayah Persekutuan",
+    federalTerritoriesTag: "Wilayah Persekutuan",
+    useMyLocationCta: "Guna lokasi saya",
+    locatingCta: "Menyemak lokasi…",
+    locationUnsupported: "Perkhidmatan lokasi tidak disokong oleh pelayar ini.",
+    locationDenied: "Akses lokasi ditolak. Anda boleh mencari mengikut nama bandar atau poskod bila-bila masa.",
+    locationNotInMalaysia: "Kami tidak menemui bandar Malaysia yang berhampiran dengan lokasi semasa anda.",
+    locationSuggestedLabel: (townName, stateName, distanceKm) =>
+      `Cadangan terdekat: ${townName}, ${stateName} (~${Math.max(1, Math.round(distanceKm))} km)`,
+    useSuggestedCta: "Pilih bandar",
+    noTownMatchesTitle: "Tiada bandar sepadan ditemui",
+    noTownMatchesBody: "Cuba cari nama bandar lain, negeri, atau poskod 5 digit Malaysia yang sah.",
+    postcodeMatchedLabel: (postcode) => `Poskod ${postcode}`,
+    comingSoonTitle: (townName) => `${townName} akan datang tidak lama lagi!`,
+    comingSoonBody: (townName, stateName) =>
+      `Hi!Town belum melancarkan belian langsung di ${townName}, ${stateName} lagi. Peniaga tempatan boleh mendaftar awal melalui Niaga AI, atau anda boleh tukar ke bandar aktif hari ini.`,
+    suspendedTitle: (townName) => `${townName} dijeda buat sementara waktu`,
+    suspendedBody: (townName, stateName) =>
+      `Belian langsung di ${townName}, ${stateName} sedang dijeda sementara untuk penyelenggaraan atau kemas kini. Sila semak semula nanti atau tukar ke bandar aktif lain.`,
+    switchTownCta: "Tukar Bandar",
+    becomeMerchantInTownCta: "Sertai Sebagai Peniaga",
+    switchTownCartTitle: "Tukar bandar & kosongkan senarai permintaan?",
+    switchTownCartBody: (currentTown, nextTown, itemCount) =>
+      `Senarai permintaan anda mempunyai ${itemCount} item dari ${currentTown}. Menukar ke ${nextTown} akan mengosongkan troli supaya item kekal dalam satu bandar.`,
+    switchTownCartConfirm: "Kosongkan & tukar bandar",
+    switchTownCartCancel: "Kekalkan bandar semasa",
+    switchTownInquiriesSafeNote: "Permintaan yang telah dihantar dan sejarah jejak anda kekal disimpan selamat.",
+    allCategoriesLabel: "Semua Kategori",
+    businessCategoryLabel: "Kategori",
+    changeTownCta: "Tukar Bandar",
+    selectedTownLabel: "Bandar dipilih",
+    townSuspendedNotice: (townName) =>
+      `${townName} dijeda sementara untuk belian langsung. Peniaga masih boleh mendaftar atau menyediakan katalog di Niaga AI.`,
+    freePlanBadge: "Tawaran Permulaan Niaga AI Disahkan",
+    freePlanTitle: "Mula dengan Pelan Percuma Niaga AI",
+    freePlanRm0Label: "Pendaftaran percuma (permulaan RM0)",
+    freePlanOutletsLabel: (count) => `Termasuk ${count} cawangan aktif`,
+    freePlanProductMgmt: "Pengurusan produk & katalog dalam Niaga AI",
+    freePlanCashier: "Terima permintaan pelanggan dalam Niaga AI Cashier",
+    freePlanCommissionLabel: "0% komisen transaksi pasaran Hi!Town",
+  },
   deliveryStates: {
     pending_delivery: {
       label: "Menghantar permintaan anda…",
@@ -1336,7 +1475,7 @@ const zh: Dictionary = {
     back: "返回",
     refresh: "刷新",
     selectTown: "选择您的小镇",
-    selectTownSubtitle: "Hi!Town 从峇株巴辖出发，逐步覆盖柔佛更多温暖小镇。",
+    selectTownSubtitle: "浏览马来西亚全部 13 个州属与 3 个联邦直辖区的小镇。",
     items: "件商品",
     item: "件商品",
     estimatedSubtotal: "预估小计",
@@ -1498,11 +1637,10 @@ const zh: Dictionary = {
       `您在${townName}开店吗？欢迎先通过 Niaga AI 提前登记，待本镇开放后即可上线。`,
     emptyTownCta: "成为商家",
     pageBadge: "Hi!Town 本地商家入驻",
-    heroTitle: "您的门店，您的小镇，更多商机。",
-    heroSubtitle:
-      "Hi!Town 帮助本地茶室、烘焙坊、餐厅与社区好店被附近街坊看见——您只需继续在 Niaga AI 中统一管理商品、价格与顾客咨询，无需维护两套系统。",
-    heroPrimaryCta: "注册我的商家账号",
-    heroSecondaryCta: "已有 Niaga AI 账号？",
+    heroTitle: "您的小镇，您的顾客，您的生意。",
+    heroSubtitle: "加入 Hi!Town，把您的产品介绍给本地社区的顾客。",
+    heroPrimaryCta: "加入 Hi!Town",
+    heroSecondaryCta: "已有 Niaga AI 账号？立即启用您的门店列表。",
     townSectionTitle: "选择门店所在小镇",
     townLiveNotice: (townName) =>
       `${townName}为当前已开放的首发小镇。符合条件并在 Niaga AI 发布 Hi!Town 销售渠道的门店可直接在此展示。`,
@@ -1674,6 +1812,54 @@ const zh: Dictionary = {
     offlineFreshnessNote: "为确保商品价格与库存准确，离线状态下 Hi!Town 不会将过期菜单作为当前内容展示。",
     offlineRetryCta: "重试",
     offlineGoMeCta: "前往「我的」与应用设置",
+  },
+  nationwide: {
+    activeBadge: "已开放",
+    comingSoonBadge: "即将上线",
+    suspendedBadge: "暂停开放",
+    selectorSubtitle: "支持按小镇、州属或马来西亚 5 位邮编搜索全部 13 个州与 3 个联邦直辖区。",
+    searchPlaceholder: "搜索小镇、州属或邮编（如 83000）...",
+    recentTownsTitle: "最近浏览",
+    statesTitle: "按州属与联邦直辖区浏览",
+    federalTerritoriesTag: "联邦直辖区",
+    useMyLocationCta: "使用我的位置",
+    locatingCta: "正在定位…",
+    locationUnsupported: "当前浏览器不支持定位服务。",
+    locationDenied: "您已拒绝位置权限，可随时输入小镇名称或邮编搜索。",
+    locationNotInMalaysia: "当前位置附近暂未匹配到马来西亚小镇。",
+    locationSuggestedLabel: (townName, stateName, distanceKm) =>
+      `附近推荐：${townName}，${stateName}（约 ${Math.max(1, Math.round(distanceKm))} 公里）`,
+    useSuggestedCta: "选择此小镇",
+    noTownMatchesTitle: "未找到匹配的小镇",
+    noTownMatchesBody: "请尝试搜索其他小镇名称、州属名称或有效的马来西亚 5 位邮编。",
+    postcodeMatchedLabel: (postcode) => `邮编 ${postcode}`,
+    comingSoonTitle: (townName) => `${townName} 即将上线！`,
+    comingSoonBody: (townName, stateName) =>
+      `Hi!Town 尚未在 ${townName}（${stateName}）正式开放浏览。当地商家可通过 Niaga AI 提前登记，您也可以切换至已开放小镇逛逛。`,
+    suspendedTitle: (townName) => `${townName} 暂时休整中`,
+    suspendedBody: (townName, stateName) =>
+      `${townName}（${stateName}）目前暂时停止实时浏览服务，请稍后再查看或切换至其他已开放小镇。`,
+    switchTownCta: "切换小镇",
+    becomeMerchantInTownCta: "成为商家",
+    switchTownCartTitle: "切换小镇并清空咨询清单？",
+    switchTownCartBody: (currentTown, nextTown, itemCount) =>
+      `您当前的咨询清单中有 ${itemCount} 件来自 ${currentTown} 的商品。切换至 ${nextTown} 将清空清单，以确保商品来自同一小镇。`,
+    switchTownCartConfirm: "清空清单并切换",
+    switchTownCartCancel: "保留当前小镇",
+    switchTownInquiriesSafeNote: "您已发送的咨询单与追踪记录会安全保留，不受影响。",
+    allCategoriesLabel: "全部分类",
+    businessCategoryLabel: "商户分类",
+    changeTownCta: "切换小镇",
+    selectedTownLabel: "当前选择小镇",
+    townSuspendedNotice: (townName) =>
+      `${townName} 目前暂时停止开放浏览。商家仍可在 Niaga AI 中注册或准备商品目录。`,
+    freePlanBadge: "已验证 Niaga AI 入门方案",
+    freePlanTitle: "免费体验 Niaga AI 入门方案",
+    freePlanRm0Label: "免费注册（RM0 起步）",
+    freePlanOutletsLabel: (count) => `包含 ${count} 家活跃门店`,
+    freePlanProductMgmt: "在 Niaga AI 统一管理商品与菜单",
+    freePlanCashier: "在 Niaga AI Cashier 接收顾客咨询单",
+    freePlanCommissionLabel: "Hi!Town 平台 0% 交易抽成",
   },
   deliveryStates: {
     pending_delivery: {

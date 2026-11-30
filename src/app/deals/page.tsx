@@ -10,7 +10,9 @@ export default async function DealsPage() {
 
   return (
     <DealsClient
+      states={catalog.states}
       towns={catalog.towns}
+      categories={catalog.categories}
       dealProducts={dealProducts}
       merchantCards={catalog.merchantCards}
       initialLiveSyncError={catalog.liveSyncError}

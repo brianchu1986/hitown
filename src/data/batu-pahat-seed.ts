@@ -1,3 +1,5 @@
+import { BASELINE_MALAYSIA_TOWNS } from "@/data/malaysia-locations";
+import { DEFAULT_MARKETPLACE_CATEGORIES } from "@/lib/marketplace-categories";
 import type {
   Category,
   EditorialCollection,
@@ -7,78 +9,9 @@ import type {
   Town,
 } from "@/types/hitown";
 
-export const SEED_TOWNS: Town[] = [
-  {
-    id: "batu_pahat",
-    name: { en: "Batu Pahat", bm: "Batu Pahat", zh: "峇株巴辖" },
-    state: "Johor",
-    is_active: true,
-    is_coming_soon: false,
-    sort_order: 1,
-  },
-  {
-    id: "yong_peng",
-    name: { en: "Yong Peng", bm: "Yong Peng", zh: "永平" },
-    state: "Johor",
-    is_active: true,
-    is_coming_soon: true,
-    sort_order: 2,
-  },
-  {
-    id: "kluang",
-    name: { en: "Kluang", bm: "Kluang", zh: "居銮" },
-    state: "Johor",
-    is_active: true,
-    is_coming_soon: true,
-    sort_order: 3,
-  },
-  {
-    id: "muar",
-    name: { en: "Muar", bm: "Muar", zh: "麻坡" },
-    state: "Johor",
-    is_active: true,
-    is_coming_soon: true,
-    sort_order: 4,
-  },
-];
+export const SEED_TOWNS: Town[] = BASELINE_MALAYSIA_TOWNS;
 
-export const SEED_CATEGORIES: Category[] = [
-  {
-    id: "coffee-tea",
-    name: { en: "Coffee & Tea", bm: "Kopi & Teh", zh: "咖啡茶饮" },
-    icon_key: "coffee",
-    accent_color: "#FF6500",
-    sort_order: 1,
-  },
-  {
-    id: "bakery",
-    name: { en: "Bakery", bm: "Bakeri", zh: "手作烘焙" },
-    icon_key: "croissant",
-    accent_color: "#D97706",
-    sort_order: 2,
-  },
-  {
-    id: "local-eats",
-    name: { en: "Local Eats", bm: "Makanan Lokal", zh: "地道美食" },
-    icon_key: "utensils",
-    accent_color: "#003D2B",
-    sort_order: 3,
-  },
-  {
-    id: "groceries",
-    name: { en: "Groceries", bm: "Barangan Segar", zh: "生鲜杂货" },
-    icon_key: "apple",
-    accent_color: "#15803D",
-    sort_order: 4,
-  },
-  {
-    id: "lifestyle",
-    name: { en: "Lifestyle", bm: "Gaya Hidup", zh: "生活好物" },
-    icon_key: "sparkles",
-    accent_color: "#B45309",
-    sort_order: 5,
-  },
-];
+export const SEED_CATEGORIES: Category[] = DEFAULT_MARKETPLACE_CATEGORIES;
 
 export const SEED_EDITORIAL_COLLECTIONS: EditorialCollection[] = [
   {

@@ -13,24 +13,28 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
+import { CategoryIcon } from "@/components/CategoryIcon";
 import { CustomizationModal } from "@/components/CustomizationModal";
 import { FloatingRequestBar } from "@/components/FloatingRequestBar";
 import { formatMYR, pickLocalized } from "@/lib/i18n";
-import type { Merchant, Outlet, Product } from "@/types/hitown";
+import type { Category, Merchant, Outlet, Product } from "@/types/hitown";
 
 interface OutletCatalogClientProps {
   merchant: Merchant;
   outlet: Outlet;
   products: Product[];
+  category?: Category;
 }
 
 export function OutletCatalogClient({
   merchant,
   outlet,
   products,
+  category,
 }: OutletCatalogClientProps) {
-  const { locale, t, addItemToCart, markOutletVisited } = useApp();
+  const { locale, t, categories, addItemToCart, markOutletVisited } = useApp();
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
+  const businessCategory = category || categories.find((c) => c.id === merchant.category_id);
 
   useEffect(() => {
     markOutletVisited(outlet.id);
@@ -102,12 +106,18 @@ export function OutletCatalogClient({
         </div>
 
         <div className="absolute bottom-4 left-4 right-4 text-white">
-          <div className="flex items-center gap-2 mb-1">
+          <div className="flex flex-wrap items-center gap-1.5 mb-1">
             <span
               className={`rounded-full border px-2.5 py-0.5 text-[11px] font-extrabold ${statusPill.cls}`}
             >
               {statusPill.label}
             </span>
+            {businessCategory && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-white/95 px-2.5 py-0.5 text-[11px] font-extrabold text-[#003D2B]">
+                <CategoryIcon iconKey={businessCategory.icon_key} className="h-3 w-3 text-[#FF6500]" />
+                {pickLocalized(businessCategory.name, locale)}
+              </span>
+            )}
             {!outlet.accepting_inquiries && (
               <span className="rounded-full bg-red-600 px-2.5 py-0.5 text-[11px] font-extrabold text-white">
                 {t.common.notAccepting}

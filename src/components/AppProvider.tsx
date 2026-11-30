@@ -1,26 +1,40 @@
 "use client";
 
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
-import { DICTIONARIES, type Dictionary } from "@/lib/i18n";
+import { BASELINE_MALAYSIA_TOWNS, MALAYSIA_STATES } from "@/data/malaysia-locations";
+import { TownSelectorSheet } from "@/components/TownSelectorSheet";
+import { DICTIONARIES, pickLocalized, type Dictionary } from "@/lib/i18n";
+import { DEFAULT_MARKETPLACE_CATEGORIES } from "@/lib/marketplace-categories";
+import { resolveKnownTown } from "@/lib/merchant-onboarding";
 import {
   computeCartItemLineTotalSen,
   computeExtraChoiceSurchargeSen,
   normalizeTownId,
 } from "@/lib/pricing";
+import {
+  RECENT_TOWNS_STORAGE_KEY,
+  recordRecentTown,
+  requiresCartClearOnTownSwitch,
+} from "@/lib/town-switch";
 import type {
+  Category,
   Locale,
   LocalGuestInquirySummary,
+  MalaysiaState,
+  MarketplaceFreePlanOffer,
   Merchant,
   Outlet,
   Product,
   RequestCart,
   RequestCartItem,
   SelectedOptionSnapshot,
+  Town,
 } from "@/types/hitown";
 
 const STORAGE_KEYS = {
   locale: "hitown_locale_v1",
   townId: "hitown_town_v1",
+  recentTowns: RECENT_TOWNS_STORAGE_KEY,
   cart: "hitown_cart_v1",
   inquiries: "hitown_guest_inquiries_v1",
   visitedOutlets: "hitown_visited_outlets_v1",
@@ -35,6 +49,13 @@ interface PendingSwitchRequest {
   itemNote?: string;
 }
 
+interface MarketplaceMetaPatch {
+  states?: MalaysiaState[];
+  towns?: Town[];
+  categories?: Category[];
+  freePlanOffer?: MarketplaceFreePlanOffer | null;
+}
+
 interface AppContextValue {
   hydrated: boolean;
   locale: Locale;
@@ -42,6 +63,16 @@ interface AppContextValue {
   t: Dictionary;
   townId: string;
   setTownId: (townId: string) => void;
+  requestTownChange: (townId: string) => void;
+  recentTownIds: string[];
+  states: MalaysiaState[];
+  towns: Town[];
+  categories: Category[];
+  freePlanOffer: MarketplaceFreePlanOffer | null;
+  syncMarketplaceMeta: (patch: MarketplaceMetaPatch) => void;
+  townPickerOpen: boolean;
+  openTownPicker: () => void;
+  closeTownPicker: () => void;
   cart: RequestCart | null;
   cartItemCount: number;
   cartSubtotalSen: number;
@@ -68,6 +99,13 @@ interface AppContextValue {
   markOutletVisited: (outletId: string) => void;
   toastMessage: string | null;
   showToast: (msg: string) => void;
+  // Reactive UI deferral state (used by PwaProvider instead of fragile DOM queries)
+  hasOpenModal: boolean;
+  registerOpenModal: () => () => void;
+  hasUnsavedFormInput: boolean;
+  setHasUnsavedFormInput: (dirty: boolean) => void;
+  isSubmittingInquiry: boolean;
+  setIsSubmittingInquiry: (submitting: boolean) => void;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -83,12 +121,25 @@ function makeCartLineId(productId: string, options: SelectedOptionSnapshot[], no
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [locale, setLocaleState] = useState<Locale>("en");
   const [townId, setTownIdState] = useState<string>("batu_pahat");
+  const [recentTownIds, setRecentTownIds] = useState<string[]>(["batu_pahat"]);
+  const [states, setStates] = useState<MalaysiaState[]>(MALAYSIA_STATES);
+  const [towns, setTowns] = useState<Town[]>(BASELINE_MALAYSIA_TOWNS);
+  const [categories, setCategories] = useState<Category[]>(DEFAULT_MARKETPLACE_CATEGORIES);
+  const [freePlanOffer, setFreePlanOffer] = useState<MarketplaceFreePlanOffer | null>(null);
+  const [townPickerOpen, setTownPickerOpen] = useState(false);
+
   const [cart, setCart] = useState<RequestCart | null>(null);
   const [guestInquiries, setGuestInquiries] = useState<LocalGuestInquirySummary[]>([]);
   const [visitedOutletIds, setVisitedOutletIds] = useState<string[]>([]);
   const [pendingSwitch, setPendingSwitch] = useState<PendingSwitchRequest | null>(null);
+  const [pendingTownSwitch, setPendingTownSwitch] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [hydrated, setHydrated] = useState(false);
+
+  // Reactive PWA deferral state
+  const [externalModalCount, setExternalModalCount] = useState(0);
+  const [hasUnsavedFormInput, setHasUnsavedFormInput] = useState(false);
+  const [isSubmittingInquiry, setIsSubmittingInquiry] = useState(false);
 
   // Hydrate persisted state safely on client
   useEffect(() => {
@@ -98,7 +149,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setLocaleState(savedLocale);
       }
       const savedTown = localStorage.getItem(STORAGE_KEYS.townId);
-      if (savedTown) setTownIdState(normalizeTownId(savedTown));
+      const initialTown = savedTown ? normalizeTownId(savedTown) : "batu_pahat";
+      if (savedTown) setTownIdState(initialTown);
+
+      const savedRecents = localStorage.getItem(STORAGE_KEYS.recentTowns);
+      if (savedRecents) {
+        const parsed = JSON.parse(savedRecents);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          setRecentTownIds(
+            recordRecentTown(
+              parsed.filter((v): v is string => typeof v === "string"),
+              initialTown
+            )
+          );
+        } else {
+          setRecentTownIds([initialTown]);
+        }
+      } else {
+        setRecentTownIds([initialTown]);
+      }
 
       const savedCart = localStorage.getItem(STORAGE_KEYS.cart);
       if (savedCart) setCart(JSON.parse(savedCart));
@@ -117,6 +186,34 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setHydrated(true);
   }, []);
 
+  // Background refresh of dynamic nationwide marketplace config on mount (non-blocking)
+  useEffect(() => {
+    let active = true;
+    fetch("/api/marketplace-config")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!active || !data || typeof data !== "object") return;
+        if (Array.isArray(data.states) && data.states.length > 0) {
+          setStates(data.states);
+        }
+        if (Array.isArray(data.towns) && data.towns.length > 0) {
+          setTowns(data.towns);
+        }
+        if (Array.isArray(data.categories) && data.categories.length > 0) {
+          setCategories(data.categories);
+        }
+        if ("free_plan_offer" in data) {
+          setFreePlanOffer(data.free_plan_offer ?? null);
+        }
+      })
+      .catch(() => {
+        // Offline or transient error: keep baseline nationwide config cleanly
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   useEffect(() => {
     if (!hydrated) return;
     try {
@@ -131,6 +228,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       localStorage.setItem(STORAGE_KEYS.townId, townId);
     } catch {}
   }, [townId, hydrated]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    try {
+      localStorage.setItem(STORAGE_KEYS.recentTowns, JSON.stringify(recentTownIds));
+    } catch {}
+  }, [recentTownIds, hydrated]);
 
   useEffect(() => {
     if (!hydrated) return;
@@ -168,8 +272,57 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setLocaleState(next);
   }, []);
 
-  const setTownId = useCallback((next: string) => {
-    setTownIdState(normalizeTownId(next));
+  const applyTownChange = useCallback((next: string) => {
+    const normalized = normalizeTownId(next);
+    setTownIdState(normalized);
+    setRecentTownIds((prev) => recordRecentTown(prev, normalized));
+  }, []);
+
+  const setTownId = useCallback(
+    (next: string) => {
+      applyTownChange(next);
+    },
+    [applyTownChange]
+  );
+
+  const requestTownChange = useCallback(
+    (next: string) => {
+      const normalized = normalizeTownId(next);
+      if (normalized === normalizeTownId(townId)) {
+        return;
+      }
+      if (requiresCartClearOnTownSwitch(cart, normalized)) {
+        setPendingTownSwitch(normalized);
+        return;
+      }
+      applyTownChange(normalized);
+    },
+    [applyTownChange, cart, townId]
+  );
+
+  const syncMarketplaceMeta = useCallback((patch: MarketplaceMetaPatch) => {
+    if (patch.states && patch.states.length > 0) {
+      setStates(patch.states);
+    }
+    if (patch.towns && patch.towns.length > 0) {
+      setTowns(patch.towns);
+    }
+    if (patch.categories && patch.categories.length > 0) {
+      setCategories(patch.categories);
+    }
+    if (patch.freePlanOffer !== undefined) {
+      setFreePlanOffer(patch.freePlanOffer);
+    }
+  }, []);
+
+  const openTownPicker = useCallback(() => setTownPickerOpen(true), []);
+  const closeTownPicker = useCallback(() => setTownPickerOpen(false), []);
+
+  const registerOpenModal = useCallback(() => {
+    setExternalModalCount((c) => c + 1);
+    return () => {
+      setExternalModalCount((c) => Math.max(0, c - 1));
+    };
   }, []);
 
   const commitAddItem = useCallback(
@@ -341,7 +494,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return cart.items.reduce((sum, item) => sum + computeCartItemLineTotalSen(item), 0);
   }, [cart]);
 
+  const hasOpenModal =
+    externalModalCount > 0 ||
+    townPickerOpen ||
+    Boolean(pendingSwitch) ||
+    Boolean(pendingTownSwitch);
+
   const t = DICTIONARIES[locale];
+
+  const currentCartTownName = cart
+    ? pickLocalized(resolveKnownTown(cart.town_id, towns).name, locale)
+    : "";
+  const pendingNextTownName = pendingTownSwitch
+    ? pickLocalized(resolveKnownTown(pendingTownSwitch, towns).name, locale)
+    : "";
 
   return (
     <AppContext.Provider
@@ -352,6 +518,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         t,
         townId,
         setTownId,
+        requestTownChange,
+        recentTownIds,
+        states,
+        towns,
+        categories,
+        freePlanOffer,
+        syncMarketplaceMeta,
+        townPickerOpen,
+        openTownPicker,
+        closeTownPicker,
         cart,
         cartItemCount,
         cartSubtotalSen,
@@ -368,6 +544,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         markOutletVisited,
         toastMessage,
         showToast,
+        hasOpenModal,
+        registerOpenModal,
+        hasUnsavedFormInput,
+        setHasUnsavedFormInput,
+        isSubmittingInquiry,
+        setIsSubmittingInquiry,
       }}
     >
       {children}
@@ -381,6 +563,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           </div>
         </div>
       )}
+
+      {/* Global Nationwide Malaysian Town Selector Sheet */}
+      <TownSelectorSheet
+        open={townPickerOpen}
+        onClose={closeTownPicker}
+        states={states}
+        towns={towns}
+        currentTownId={townId}
+        recentTownIds={recentTownIds}
+        locale={locale}
+        t={t}
+        onSelectTown={requestTownChange}
+      />
 
       {/* Single-outlet confirmation modal */}
       {pendingSwitch && cart && (
@@ -418,6 +613,52 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 className="flex-1 rounded-2xl px-4 py-3 text-sm font-bold btn-tactile-orange"
               >
                 {t.outlet.switchOutletConfirm}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Town-switch cart protection modal (active inquiries are preserved safely) */}
+      {pendingTownSwitch && cart && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          data-hitown-modal="open"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
+        >
+          <div className="w-full max-w-sm rounded-3xl bg-white p-6 shadow-2xl border border-[#003D2B]/10">
+            <h3 className="text-lg font-extrabold text-[#003D2B]">
+              {t.nationwide.switchTownCartTitle}
+            </h3>
+            <p className="mt-2 text-sm text-[#667085] leading-relaxed">
+              {t.nationwide.switchTownCartBody(
+                currentCartTownName,
+                pendingNextTownName,
+                cartItemCount
+              )}
+            </p>
+            <p className="mt-2 rounded-xl bg-[#E8F3EC] px-3 py-2 text-[11px] font-bold text-[#003D2B]">
+              {t.nationwide.switchTownInquiriesSafeNote}
+            </p>
+            <div className="mt-5 flex gap-3">
+              <button
+                type="button"
+                onClick={() => setPendingTownSwitch(null)}
+                className="flex-1 rounded-2xl border border-[#003D2B]/15 bg-[#FFF7E8] px-4 py-3 text-xs font-extrabold text-[#003D2B]"
+              >
+                {t.nationwide.switchTownCartCancel}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  clearCart();
+                  applyTownChange(pendingTownSwitch);
+                  setPendingTownSwitch(null);
+                }}
+                className="flex-1 rounded-2xl px-4 py-3 text-xs font-extrabold btn-tactile-orange"
+              >
+                {t.nationwide.switchTownCartConfirm}
               </button>
             </div>
           </div>

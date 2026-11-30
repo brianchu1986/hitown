@@ -419,4 +419,52 @@ describe("hitown-edge-gateway runtime alignment (v1.1)", () => {
     assert.ok(res503.headers.get("Retry-After"));
     assert.equal(((await res503.json()) as { error: { code: string } }).error.code, "TEMPORARILY_UNAVAILABLE");
   });
+
+  it("signs GET /v1/hitown/marketplace-config with If-None-Match/304 pass-through and rejects POST/query params", async () => {
+    const { env } = createTestEnv();
+
+    // Reject POST with 405
+    const postRes = await worker.fetch(
+      new Request("https://gateway.hitown.my/v1/hitown/marketplace-config", {
+        method: "POST",
+        headers: { ...gatewayAuthHeader, "CF-Connecting-IP": "198.51.100.77" },
+      }),
+      env
+    );
+    assert.equal(postRes.status, 405);
+    assert.equal(postRes.headers.get("Allow"), "GET");
+
+    // Reject unsupported query params with 400
+    const badQueryRes = await worker.fetch(
+      new Request("https://gateway.hitown.my/v1/hitown/marketplace-config?foo=bar", {
+        method: "GET",
+        headers: { ...gatewayAuthHeader, "CF-Connecting-IP": "198.51.100.77" },
+      }),
+      env
+    );
+    assert.equal(badQueryRes.status, 400);
+
+    // Preserve 304 Not Modified and forward If-None-Match + ETag
+    nextUpstreamStatus = 304;
+    nextUpstreamHeaders = { ETag: '"cfg-v2"' };
+    const res304 = await worker.fetch(
+      new Request("https://gateway.hitown.my/v1/hitown/marketplace-config", {
+        method: "GET",
+        headers: {
+          ...gatewayAuthHeader,
+          "If-None-Match": '"cfg-v2"',
+          "CF-Connecting-IP": "198.51.100.77",
+        },
+      }),
+      env
+    );
+    assert.equal(res304.status, 304);
+    assert.equal(res304.headers.get("ETag"), '"cfg-v2"');
+    assert.equal(capturedFetches.length, 1);
+    assert.equal(capturedFetches[0].url, "https://niaga-mock.internal/v1/hitown/marketplace-config");
+    const hdrs = new Headers(capturedFetches[0].init.headers);
+    assert.equal(hdrs.get("If-None-Match"), '"cfg-v2"');
+    assert.equal(hdrs.get("Authorization"), "Bearer " + env.NIAGA_API_KEY);
+    assert.ok(hdrs.get("X-HiTown-Signature")?.startsWith("sha256="));
+  });
 });

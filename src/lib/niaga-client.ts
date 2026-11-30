@@ -95,6 +95,17 @@ export interface NiagaMerchantPage {
   next_cursor: string | null;
 }
 
+export interface NiagaMarketplaceConfigResponse {
+  config_version?: string;
+  version?: string;
+  updated_at?: string;
+  states?: Array<Record<string, unknown>>;
+  towns?: Array<Record<string, unknown>>;
+  categories?: Array<Record<string, unknown>>;
+  free_plan_offer?: Record<string, unknown> | null;
+  merchant_onboarding?: Record<string, unknown> | null;
+}
+
 export interface NiagaCategory {
   category_id: string;
   name: string;
@@ -324,6 +335,71 @@ async function fetchWithTimeout(
     return response;
   } finally {
     clearTimeout(timer);
+  }
+}
+
+// ============================================================================
+// Endpoint 0: GET /v1/hitown/marketplace-config
+// ============================================================================
+
+export type GatewayMarketplaceConfigResult =
+  | { status: 200; config: NiagaMarketplaceConfigResponse; etag: string | null }
+  | { status: 304; etag: string | null }
+  | { status: 404 | 501; code: NiagaErrorCode }
+  | { status: number; code: NiagaErrorCode; message: string; retryAfterSeconds?: number };
+
+export async function fetchGatewayMarketplaceConfig(params?: {
+  ifNoneMatch?: string;
+}): Promise<GatewayMarketplaceConfigResult> {
+  const { baseUrl, authToken } = getGatewayConfig();
+  if (!authToken) {
+    return {
+      status: 503,
+      code: "TEMPORARILY_UNAVAILABLE",
+      message: "Gateway authentication token is not configured.",
+    };
+  }
+
+  const url = `${baseUrl}/v1/hitown/marketplace-config`;
+  try {
+    const res = await fetchWithTimeout(url, {
+      method: "GET",
+      headers: buildGatewayHeaders({ ifNoneMatch: params?.ifNoneMatch }),
+    });
+
+    const etag = res.headers.get("ETag");
+    if (res.status === 304) {
+      return { status: 304, etag };
+    }
+
+    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (res.status === 404 || res.status === 501) {
+      const parsed = parseErrorEnvelope(body, "TEMPORARILY_UNAVAILABLE");
+      return { status: res.status, code: parsed.code };
+    }
+
+    if (!res.ok) {
+      const parsed = parseErrorEnvelope(body, "TEMPORARILY_UNAVAILABLE");
+      const ra = res.headers.get("Retry-After");
+      return {
+        status: res.status,
+        code: parsed.code,
+        message: parsed.message,
+        retryAfterSeconds: ra ? Number.parseInt(ra, 10) : undefined,
+      };
+    }
+
+    return {
+      status: 200,
+      config: body as unknown as NiagaMarketplaceConfigResponse,
+      etag,
+    };
+  } catch {
+    return {
+      status: 503,
+      code: "TEMPORARILY_UNAVAILABLE",
+      message: "Unable to reach Hi!Town gateway for marketplace configuration.",
+    };
   }
 }
 

@@ -43,6 +43,7 @@ export const RATE_LIMITS = {
   inquiryStatusPerPrincipal: 120,
 } as const;
 
+const MARKETPLACE_CONFIG_PATH = /^\/v1\/hitown\/marketplace-config$/;
 const MERCHANTS_PATH = /^\/v1\/hitown\/merchants$/;
 const MERCHANT_CATALOG_PATH = /^\/v1\/hitown\/merchants\/([^/]+)\/catalog$/;
 const INQUIRIES_PATH = /^\/v1\/hitown\/inquiries$/;
@@ -260,7 +261,7 @@ async function fetchWithoutRedirect(url: string, init: RequestInit): Promise<Res
 }
 
 interface ProxyRouteConfig {
-  kind: "discovery" | "catalog" | "inquiry_create" | "inquiry_status";
+  kind: "marketplace_config" | "discovery" | "catalog" | "inquiry_create" | "inquiry_status";
   allowedQueryKeys: ReadonlySet<string>;
   requireIdempotencyKey: boolean;
   hasBody: boolean;
@@ -458,7 +459,7 @@ async function proxyToNiagaAI(
     upstreamHeaders.set("Idempotency-Key", idempotencyKey);
   }
   const ifNoneMatch = request.headers.get("If-None-Match");
-  if (ifNoneMatch && config.kind === "catalog") {
+  if (ifNoneMatch && (config.kind === "catalog" || config.kind === "marketplace_config")) {
     upstreamHeaders.set("If-None-Match", ifNoneMatch);
   }
 
@@ -863,6 +864,28 @@ export default {
         });
       }
       return handleNiagaWebhook(request, env, requestId);
+    }
+
+    if (MARKETPLACE_CONFIG_PATH.test(pathname)) {
+      if (method !== "GET") {
+        return v11ErrorResponse(405, "METHOD_NOT_ALLOWED", "Use GET.", {
+          retryable: false,
+          requestId,
+          headers: { Allow: "GET" },
+        });
+      }
+      return proxyToNiagaAI(
+        request,
+        env,
+        {
+          kind: "marketplace_config",
+          allowedQueryKeys: ALLOWED_QUERY_NONE,
+          requireIdempotencyKey: false,
+          hasBody: false,
+          principalRateLimit: RATE_LIMITS.discoveryPerPrincipal,
+        },
+        requestId
+      );
     }
 
     if (MERCHANTS_PATH.test(pathname)) {

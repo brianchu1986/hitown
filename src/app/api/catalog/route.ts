@@ -32,7 +32,10 @@ export async function GET(request: NextRequest) {
 
   const etag = computeCatalogEtag({
     townId,
+    townStatus: data.townStatus,
+    configVersion: data.configVersion,
     source: data.source,
+    categories: data.categories,
     merchantCards: data.merchantCards,
     products: data.products,
   });

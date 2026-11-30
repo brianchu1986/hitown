@@ -7,7 +7,6 @@ import {
   AlertCircle,
   ArrowRight,
   Bike,
-  Compass,
   RefreshCw,
   Search,
   ShoppingBag,
@@ -17,18 +16,21 @@ import {
   X,
 } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
+import { CategoryIcon } from "@/components/CategoryIcon";
 import { CustomizationModal } from "@/components/CustomizationModal";
 import { FloatingRequestBar } from "@/components/FloatingRequestBar";
 import { ProductCard } from "@/components/ProductCard";
 import { ShopCard } from "@/components/ShopCard";
 import { MerchantCardSkeleton, ProductCardSkeleton } from "@/components/Skeletons";
 import { TopHeader } from "@/components/TopHeader";
+import { TownStatusCard } from "@/components/TownStatusCard";
 import { pickLocalized } from "@/lib/i18n";
 import { buildBecomeMerchantHref, resolveKnownTown } from "@/lib/merchant-onboarding";
 import { normalizeTownId } from "@/lib/pricing";
 import type {
   Category,
   FulfillmentMode,
+  MalaysiaState,
   Merchant,
   MerchantOutletCard,
   Outlet,
@@ -37,6 +39,7 @@ import type {
 } from "@/types/hitown";
 
 interface ExploreClientProps {
+  initialStates?: MalaysiaState[];
   initialTowns: Town[];
   initialCategories: Category[];
   initialMerchantCards: MerchantOutletCard[];
@@ -47,6 +50,7 @@ interface ExploreClientProps {
 type ExploreFetchState = "idle" | "initial_loading" | "refreshing" | "network_error" | "unavailable";
 
 export function ExploreClient({
+  initialStates,
   initialTowns,
   initialCategories,
   initialMerchantCards,
@@ -54,7 +58,29 @@ export function ExploreClient({
   initialLiveSyncError,
 }: ExploreClientProps) {
   const searchParams = useSearchParams();
-  const { locale, t, townId, setTownId, addItemToCart } = useApp();
+  const {
+    locale,
+    t,
+    townId,
+    towns: appTowns,
+    categories: appCategories,
+    syncMarketplaceMeta,
+    addItemToCart,
+  } = useApp();
+
+  const [towns, setTowns] = useState<Town[]>(initialTowns);
+  const [categories, setCategories] = useState<Category[]>(initialCategories);
+
+  useEffect(() => {
+    syncMarketplaceMeta({
+      states: initialStates,
+      towns: initialTowns,
+      categories: initialCategories,
+    });
+  }, [initialStates, initialTowns, initialCategories, syncMarketplaceMeta]);
+
+  const effectiveTowns = towns.length > 0 ? towns : appTowns;
+  const effectiveCategories = categories.length > 0 ? categories : appCategories;
 
   const [viewMode, setViewMode] = useState<"products" | "shops">(
     searchParams.get("view") === "shops" ? "shops" : "products"
@@ -86,9 +112,9 @@ export function ExploreClient({
   } | null>(null);
 
   const normalizedTownId = normalizeTownId(townId);
-  const activeTown = resolveKnownTown(normalizedTownId, initialTowns);
+  const activeTown = resolveKnownTown(normalizedTownId, effectiveTowns);
   const activeTownName = pickLocalized(activeTown.name, locale);
-  const isComingSoon = Boolean(activeTown.is_coming_soon);
+  const isTownActive = activeTown.status === "active";
 
   // Debounce search typing to avoid redundant API requests on every keystroke
   useEffect(() => {
@@ -100,7 +126,10 @@ export function ExploreClient({
 
   // Query catalog API whenever filters/town change (skipping duplicate initial mount fetch)
   useEffect(() => {
-    if (isComingSoon) {
+    if (!isTownActive) {
+      setMerchantCards([]);
+      setProducts([]);
+      hasLoadedDataRef.current = false;
       setFetchState("idle");
       return;
     }
@@ -142,6 +171,11 @@ export function ExploreClient({
         const data = await res.json();
         if (!active) return;
 
+        if (Array.isArray(data.towns) && data.towns.length > 0) setTowns(data.towns);
+        if (Array.isArray(data.categories) && data.categories.length > 0) {
+          setCategories(data.categories);
+        }
+
         const nextMerchants: MerchantOutletCard[] = Array.isArray(data.merchantCards)
           ? data.merchantCards
           : [];
@@ -163,7 +197,7 @@ export function ExploreClient({
       active = false;
       controller.abort();
     };
-  }, [normalizedTownId, isComingSoon, selectedCategory, fulfillment, debouncedQuery, retryCounter]);
+  }, [normalizedTownId, isTownActive, selectedCategory, fulfillment, debouncedQuery, retryCounter]);
 
   const handleQuickAdd = useCallback(
     (product: ProductWithOutlet) => {
@@ -213,12 +247,14 @@ export function ExploreClient({
 
   return (
     <div className="min-h-dvh bg-[#FFF7E8]">
-      <TopHeader surface="white" towns={initialTowns} />
+      <TopHeader surface="white" towns={effectiveTowns} />
 
       <div className="px-4 pt-4 space-y-4 pb-10">
         <div className="flex items-start justify-between gap-2">
           <div>
-            <h1 className="text-xl font-extrabold text-[#003D2B]">{t.explore.title}</h1>
+            <h1 className="text-xl font-extrabold text-[#003D2B]">
+              {t.explore.title} · {activeTownName}
+            </h1>
             <p className="text-xs text-[#667085]">{t.explore.subtitle}</p>
           </div>
           {isBackgroundRefreshing && (
@@ -229,39 +265,8 @@ export function ExploreClient({
           )}
         </div>
 
-        {isComingSoon ? (
-          <section className="rounded-3xl bg-white p-6 text-center border border-[#003D2B]/10 shadow-xs">
-            <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-[#FFC400]/25 text-[#FF6500]">
-              <Compass className="h-7 w-7" />
-            </div>
-            <h2 className="mt-3 text-lg font-extrabold text-[#003D2B]">
-              {t.home.comingSoonTownTitle}
-            </h2>
-            <p className="mt-1.5 text-sm text-[#667085] leading-relaxed">
-              {t.home.comingSoonTownBody}
-            </p>
-            <button
-              type="button"
-              onClick={() => setTownId("batu_pahat")}
-              className="mt-5 inline-flex items-center gap-2 rounded-2xl px-5 py-3 text-sm font-extrabold btn-tactile-orange"
-            >
-              {t.home.switchToBatuPahat}
-              <ArrowRight className="h-4 w-4" />
-            </button>
-            <div className="mt-5 border-t border-[#003D2B]/10 pt-4 space-y-2.5">
-              <p className="text-xs text-[#667085] leading-relaxed">
-                {t.merchant.emptyTownComingSoonPrompt(activeTownName)}
-              </p>
-              <Link
-                href={buildBecomeMerchantHref(activeTown.id)}
-                className="inline-flex items-center gap-1.5 rounded-2xl border border-[#003D2B]/15 bg-[#FFF7E8] px-4 py-2 text-xs font-extrabold text-[#003D2B] hover:border-[#FF6500] transition-colors"
-              >
-                <Store className="h-3.5 w-3.5 text-[#FF6500]" />
-                <span>{t.merchant.emptyTownCta}</span>
-                <ArrowRight className="h-3.5 w-3.5 text-[#FF6500]" />
-              </Link>
-            </div>
-          </section>
+        {!isTownActive ? (
+          <TownStatusCard town={activeTown} />
         ) : (
           <>
             {/* Search box */}
@@ -315,7 +320,7 @@ export function ExploreClient({
               </button>
             </div>
 
-            {/* Category Filter Chips */}
+            {/* Dynamic Category Filter Chips (with All Categories) */}
             <div className="-mx-4 flex gap-2 overflow-x-auto px-4 no-scrollbar">
               <button
                 type="button"
@@ -326,22 +331,23 @@ export function ExploreClient({
                     : "bg-white text-[#202520] border-[#003D2B]/12"
                 }`}
               >
-                {t.explore.allCategories}
+                {t.nationwide.allCategoriesLabel}
               </button>
-              {initialCategories.map((cat) => {
+              {effectiveCategories.map((cat) => {
                 const active = selectedCategory === cat.id;
                 return (
                   <button
                     key={cat.id}
                     type="button"
                     onClick={() => setSelectedCategory(cat.id)}
-                    className={`shrink-0 rounded-full px-3.5 py-1.5 text-xs font-extrabold border transition-all ${
+                    className={`shrink-0 inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-extrabold border transition-all ${
                       active
                         ? "bg-[#FF6500] text-white border-[#FF6500]"
                         : "bg-white text-[#202520] border-[#003D2B]/12"
                     }`}
                   >
-                    {pickLocalized(cat.name, locale)}
+                    <CategoryIcon iconKey={cat.icon_key} className="h-3.5 w-3.5" />
+                    <span>{pickLocalized(cat.name, locale)}</span>
                   </button>
                 );
               })}

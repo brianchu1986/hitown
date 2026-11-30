@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -57,6 +57,8 @@ export default function NewRequestPage() {
     removeCartItem,
     clearCart,
     saveGuestInquiry,
+    setHasUnsavedFormInput,
+    setIsSubmittingInquiry,
   } = useApp();
 
   const availableModes = useMemo<FulfillmentMode[]>(
@@ -79,6 +81,31 @@ export default function NewRequestPage() {
   const [apiErrorCode, setApiErrorCode] = useState<NiagaErrorCode | null>(null);
   const [deliveryBanner, setDeliveryBanner] = useState<DeliveryState | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  // Publish reactive form/submission state to AppProvider for safe PWA update deferral
+  useEffect(() => {
+    const dirty = Boolean(
+      customerName.trim() ||
+        (phoneInput.trim() && phoneInput.trim() !== "+60") ||
+        pickupTime.trim() ||
+        deliveryAreaNote.trim() ||
+        customerNote.trim()
+    );
+    setHasUnsavedFormInput(dirty);
+    return () => setHasUnsavedFormInput(false);
+  }, [
+    customerName,
+    phoneInput,
+    pickupTime,
+    deliveryAreaNote,
+    customerNote,
+    setHasUnsavedFormInput,
+  ]);
+
+  useEffect(() => {
+    setIsSubmittingInquiry(submitting);
+    return () => setIsSubmittingInquiry(false);
+  }, [submitting, setIsSubmittingInquiry]);
 
   // Preserve client-generated idempotency_key, hitown_inquiry_id, and issued_at across retries of the same draft
   const idempotencyRef = useRef<{ key: string; inquiryId: string; issuedAt: string } | null>(null);

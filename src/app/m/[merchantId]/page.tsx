@@ -25,6 +25,7 @@ export default async function MerchantOutletPage({
       merchant={data.merchant}
       outlet={data.outlet}
       products={data.products}
+      category={data.category}
     />
   );
 }

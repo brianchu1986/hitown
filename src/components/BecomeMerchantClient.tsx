@@ -23,7 +23,6 @@ import {
 } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
 import { TopHeader } from "@/components/TopHeader";
-import { SEED_TOWNS } from "@/data/batu-pahat-seed";
 import { pickLocalized } from "@/lib/i18n";
 import {
   buildMerchantRegisterUrl,
@@ -31,6 +30,7 @@ import {
   resolveKnownTown,
 } from "@/lib/merchant-onboarding";
 import { normalizeTownId } from "@/lib/pricing";
+import type { MalaysiaState, MarketplaceFreePlanOffer, Town } from "@/types/hitown";
 
 const BENEFIT_ICONS: Record<string, React.ComponentType<{ className?: string }>> = {
   "zero-commission": BadgePercent,
@@ -40,12 +40,42 @@ const BENEFIT_ICONS: Record<string, React.ComponentType<{ className?: string }>>
   "direct-arrangement": Handshake,
 };
 
-export function BecomeMerchantClient() {
+interface BecomeMerchantClientProps {
+  initialStates?: MalaysiaState[];
+  initialTowns?: Town[];
+  initialFreePlanOffer?: MarketplaceFreePlanOffer | null;
+}
+
+export function BecomeMerchantClient({
+  initialStates,
+  initialTowns,
+  initialFreePlanOffer,
+}: BecomeMerchantClientProps = {}) {
   const searchParams = useSearchParams();
-  const { locale, townId, setTownId, t } = useApp();
+  const {
+    locale,
+    townId,
+    setTownId,
+    towns: appTowns,
+    freePlanOffer: appFreePlanOffer,
+    syncMarketplaceMeta,
+    openTownPicker,
+    t,
+  } = useApp();
   const [openFaqIndex, setOpenFaqIndex] = useState<number | null>(0);
 
   const queryTown = searchParams.get("town");
+  const queryState = searchParams.get("state");
+
+  useEffect(() => {
+    if (initialStates || initialTowns || initialFreePlanOffer !== undefined) {
+      syncMarketplaceMeta({
+        states: initialStates,
+        towns: initialTowns,
+        freePlanOffer: initialFreePlanOffer,
+      });
+    }
+  }, [initialStates, initialTowns, initialFreePlanOffer, syncMarketplaceMeta]);
 
   useEffect(() => {
     if (queryTown) {
@@ -53,14 +83,21 @@ export function BecomeMerchantClient() {
     }
   }, [queryTown, setTownId]);
 
-  const activeTown = resolveKnownTown(townId, SEED_TOWNS);
+  const effectiveTowns = initialTowns && initialTowns.length > 0 ? initialTowns : appTowns;
+  const activeTown = resolveKnownTown(townId, effectiveTowns);
   const activeTownName = pickLocalized(activeTown.name, locale);
-  const registerUrl = buildMerchantRegisterUrl(activeTown.id);
+  const freePlanOffer = initialFreePlanOffer ?? appFreePlanOffer;
+  const registerUrl = buildMerchantRegisterUrl(activeTown.id, {
+    state: queryState && normalizeTownId(queryTown || "") === normalizeTownId(activeTown.id)
+      ? queryState
+      : activeTown.state_slug,
+    towns: effectiveTowns,
+  });
   const m = t.merchant;
 
   return (
     <div className="min-h-dvh bg-[#FFF7E8]">
-      <TopHeader surface="cream" towns={SEED_TOWNS} />
+      <TopHeader surface="cream" towns={effectiveTowns} />
 
       <div className="px-4 pt-3 pb-10 space-y-5">
         {/* Subtle Back Link */}
@@ -113,7 +150,7 @@ export function BecomeMerchantClient() {
           </div>
         </section>
 
-        {/* Town-Aware Recruitment Selector */}
+        {/* Nationwide Town-Aware Recruitment Selector */}
         <section className="rounded-3xl bg-white p-4 border border-[#003D2B]/10 shadow-xs space-y-3">
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-sm font-extrabold text-[#003D2B] flex items-center gap-2">
@@ -122,58 +159,104 @@ export function BecomeMerchantClient() {
             </h2>
             <span
               className={`rounded-full px-2.5 py-0.5 text-[10px] font-extrabold ${
-                activeTown.is_coming_soon
-                  ? "bg-[#E8F3EC] text-[#003D2B]"
-                  : "bg-[#FFC400] text-[#003D2B]"
+                activeTown.status === "active"
+                  ? "bg-[#FFC400] text-[#003D2B]"
+                  : activeTown.status === "suspended"
+                  ? "bg-amber-100 text-amber-900"
+                  : "bg-[#E8F3EC] text-[#003D2B]"
               }`}
             >
-              {activeTown.is_coming_soon ? t.common.comingSoon : t.common.liveNow}
+              {activeTown.status === "active"
+                ? t.nationwide.activeBadge
+                : activeTown.status === "suspended"
+                ? t.nationwide.suspendedBadge
+                : t.nationwide.comingSoonBadge}
             </span>
           </div>
 
-          <div className="grid grid-cols-2 gap-2">
-            {SEED_TOWNS.map((town) => {
-              const selected = town.id === activeTown.id;
-              return (
-                <button
-                  key={town.id}
-                  type="button"
-                  onClick={() => setTownId(town.id)}
-                  className={`rounded-2xl p-2.5 border text-left transition-all ${
-                    selected
-                      ? "bg-[#FFF7E8] border-[#FF6500] ring-1 ring-[#FF6500]"
-                      : "bg-white border-[#003D2B]/10 hover:bg-[#FFF7E8]/50"
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="text-xs font-extrabold text-[#003D2B] truncate">
-                      {pickLocalized(town.name, locale)}
-                    </span>
-                    <span
-                      className={`shrink-0 rounded-full px-1.5 py-0.5 text-[9px] font-extrabold ${
-                        town.is_coming_soon
-                          ? "bg-[#E8F3EC] text-[#003D2B]"
-                          : "bg-[#FFC400] text-[#003D2B]"
-                      }`}
-                    >
-                      {town.is_coming_soon ? t.common.comingSoon : t.common.liveNow}
-                    </span>
-                  </div>
-                  <p className="mt-0.5 text-[10px] text-[#667085]">{town.state}</p>
-                </button>
-              );
-            })}
+          <div className="flex items-center justify-between gap-3 rounded-2xl bg-[#FFF7E8] border border-[#003D2B]/10 p-3.5">
+            <div className="min-w-0">
+              <p className="text-[10px] font-extrabold uppercase tracking-wider text-[#667085]">
+                {t.nationwide.selectedTownLabel}
+              </p>
+              <p className="mt-0.5 text-sm font-extrabold text-[#003D2B] truncate">
+                {activeTownName}
+              </p>
+              <p className="text-xs font-semibold text-[#667085]">{activeTown.state}</p>
+            </div>
+            <button
+              type="button"
+              onClick={openTownPicker}
+              className="shrink-0 inline-flex items-center gap-1.5 rounded-xl bg-[#003D2B] px-3.5 py-2 text-xs font-extrabold text-white active:scale-95 transition-transform"
+            >
+              <MapPin className="h-3.5 w-3.5 text-[#FFC400]" />
+              {t.nationwide.changeTownCta}
+            </button>
           </div>
 
-          <div className="rounded-2xl bg-[#FFF7E8] border border-[#FF6500]/15 p-3 space-y-1">
+          <div className="rounded-2xl bg-[#FFF7E8]/70 border border-[#FF6500]/15 p-3 space-y-1">
             <p className="text-xs font-semibold text-[#003D2B] leading-relaxed">
-              {activeTown.is_coming_soon
-                ? m.townComingSoonNotice(activeTownName)
-                : m.townLiveNotice(activeTownName)}
+              {activeTown.status === "active"
+                ? m.townLiveNotice(activeTownName)
+                : activeTown.status === "suspended"
+                ? t.nationwide.townSuspendedNotice(activeTownName)
+                : m.townComingSoonNotice(activeTownName)}
             </p>
             <p className="text-[11px] text-[#667085]">{m.townPickerHint}</p>
           </div>
         </section>
+
+        {/* Dynamically surfaced Verified Free Plan Entitlements (ONLY when confirmed by marketplace-config) */}
+        {freePlanOffer?.verified && (
+          <section className="rounded-3xl bg-white p-4 border border-[#003D2B]/15 shadow-xs space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1 rounded-full bg-[#FFC400] px-2.5 py-0.5 text-[10px] font-extrabold text-[#003D2B]">
+                <Sparkles className="h-3 w-3" />
+                {t.nationwide.freePlanBadge}
+              </span>
+            </div>
+            <h2 className="text-base font-extrabold text-[#003D2B]">
+              {freePlanOffer.plan_name || t.nationwide.freePlanTitle}
+            </h2>
+            {freePlanOffer.summary && (
+              <p className="text-xs text-[#667085] leading-relaxed">
+                {pickLocalized(freePlanOffer.summary, locale)}
+              </p>
+            )}
+            <ul className="space-y-1.5 text-xs font-semibold text-[#003D2B]">
+              {freePlanOffer.monthly_fee_sen === 0 && (
+                <li className="flex items-center gap-2">
+                  <CheckCircle2 className="h-4 w-4 text-[#FF6500] shrink-0" />
+                  <span>{t.nationwide.freePlanRm0Label}</span>
+                </li>
+              )}
+              {typeof freePlanOffer.max_active_outlets === "number" && (
+                <li className="flex items-center gap-2">
+                  <CheckCircle2 className="h-4 w-4 text-[#FF6500] shrink-0" />
+                  <span>{t.nationwide.freePlanOutletsLabel(freePlanOffer.max_active_outlets)}</span>
+                </li>
+              )}
+              {freePlanOffer.includes_product_management && (
+                <li className="flex items-center gap-2">
+                  <CheckCircle2 className="h-4 w-4 text-[#FF6500] shrink-0" />
+                  <span>{t.nationwide.freePlanProductMgmt}</span>
+                </li>
+              )}
+              {freePlanOffer.includes_cashier && (
+                <li className="flex items-center gap-2">
+                  <CheckCircle2 className="h-4 w-4 text-[#FF6500] shrink-0" />
+                  <span>{t.nationwide.freePlanCashier}</span>
+                </li>
+              )}
+              {freePlanOffer.commission_rate_pct === 0 && (
+                <li className="flex items-center gap-2">
+                  <CheckCircle2 className="h-4 w-4 text-[#FF6500] shrink-0" />
+                  <span>{t.nationwide.freePlanCommissionLabel}</span>
+                </li>
+              )}
+            </ul>
+          </section>
+        )}
 
         {/* Core Benefits */}
         <section className="space-y-3">

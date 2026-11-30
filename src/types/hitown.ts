@@ -79,21 +79,61 @@ export interface V11ErrorEnvelope {
   request_id: string;
 }
 
+export type TownStatus = "active" | "coming_soon" | "suspended";
+
+export interface MalaysiaState {
+  code: string;
+  slug: string;
+  name: LocalizedText;
+  region: "peninsular" | "sabah_sarawak" | "federal_territory";
+  is_federal_territory: boolean;
+  sort_order: number;
+}
+
 export interface Town {
   id: string;
   name: LocalizedText;
   state: string;
+  state_code: string;
+  state_slug: string;
+  status: TownStatus;
   is_active: boolean;
   is_coming_soon: boolean;
   sort_order: number;
+  postcodes?: string[];
+  center_lat?: number;
+  center_lng?: number;
 }
 
 export interface Category {
   id: string;
   name: LocalizedText;
-  icon_key: "coffee" | "croissant" | "utensils" | "apple" | "sparkles";
+  icon_key: string;
   accent_color: string;
   sort_order: number;
+  is_active?: boolean;
+}
+
+export interface MarketplaceFreePlanOffer {
+  verified: boolean;
+  plan_name?: string;
+  monthly_fee_sen?: number;
+  max_active_outlets?: number;
+  includes_product_management?: boolean;
+  includes_cashier?: boolean;
+  commission_rate_pct?: number;
+  summary?: LocalizedText;
+}
+
+export interface MarketplaceConfigSnapshot {
+  config_version: string;
+  source: "niaga_live" | "supabase_cache" | "baseline_fallback";
+  etag: string | null;
+  updated_at: string;
+  states: MalaysiaState[];
+  towns: Town[];
+  categories: Category[];
+  free_plan_offer?: MarketplaceFreePlanOffer | null;
 }
 
 export interface ContactChannels {
@@ -138,6 +178,7 @@ export interface Outlet {
 export interface MerchantOutletCard {
   merchant: Merchant;
   outlet: Outlet;
+  category?: Category;
   product_count: number;
   highlight_price_sen: number;
 }

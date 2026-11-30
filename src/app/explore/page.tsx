@@ -11,6 +11,7 @@ export default async function ExplorePage() {
   return (
     <Suspense fallback={<ExplorePageSkeleton />}>
       <ExploreClient
+        initialStates={catalog.states}
         initialTowns={catalog.towns}
         initialCategories={catalog.categories}
         initialMerchantCards={catalog.merchantCards}

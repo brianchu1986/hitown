@@ -7,6 +7,12 @@ import {
   SEED_PRODUCTS,
   SEED_TOWNS,
 } from "@/data/batu-pahat-seed";
+import { findStateByCodeOrSlug, MALAYSIA_STATES } from "@/data/malaysia-locations";
+import {
+  DEFAULT_MARKETPLACE_CATEGORIES,
+  resolveMarketplaceCategoryId,
+} from "@/lib/marketplace-categories";
+import { getMarketplaceConfig } from "@/lib/marketplace-config";
 import {
   fetchGatewayCatalogPage,
   fetchGatewayMerchantsPage,
@@ -28,6 +34,9 @@ import type {
   EditorialCollection,
   FulfillmentMode,
   LocalizedText,
+  MalaysiaState,
+  MarketplaceConfigSnapshot,
+  MarketplaceFreePlanOffer,
   Merchant,
   MerchantOutletCard,
   Outlet,
@@ -36,6 +45,7 @@ import type {
   ProductOptionGroup,
   ProductWithOutlet,
   Town,
+  TownStatus,
 } from "@/types/hitown";
 
 // ============================================================================
@@ -162,6 +172,14 @@ export class DiscoveryCacheManager {
       evictedOutletIds,
       pagesFetched,
     };
+  }
+
+  clear(town?: string): void {
+    if (town) {
+      this.towns.delete(normalizeTownId(town));
+    } else {
+      this.towns.clear();
+    }
   }
 
   getOutlets(
@@ -381,23 +399,6 @@ function sameLocalized(text: string): LocalizedText {
   return { en: text, bm: text, zh: text };
 }
 
-function mapCategorySlug(rawCategory: string): string {
-  const lc = rawCategory.toLowerCase();
-  if (lc.includes("coffee") || lc.includes("cafe") || lc.includes("tea") || lc.includes("kopi")) {
-    return "coffee-tea";
-  }
-  if (lc.includes("bak") || lc.includes("pastry") || lc.includes("bread") || lc.includes("cake")) {
-    return "bakery";
-  }
-  if (lc.includes("fruit") || lc.includes("grocer") || lc.includes("fresh") || lc.includes("mart")) {
-    return "groceries";
-  }
-  if (lc.includes("craft") || lc.includes("gift") || lc.includes("life") || lc.includes("home")) {
-    return "lifestyle";
-  }
-  return "local-eats";
-}
-
 function formatOperatingHoursSummary(hours: NiagaOperatingHour[]): string {
   if (!hours || hours.length === 0) return "Check with merchant";
   const first = hours[0];
@@ -408,8 +409,11 @@ function formatOperatingHoursSummary(hours: NiagaOperatingHour[]): string {
   return `${hours.length} days/wk · ${shortTime(first.opens_at)} – ${shortTime(first.closes_at)}`;
 }
 
-export function mapNiagaMerchantOutlet(raw: NiagaMerchantOutlet): DiscoveryPageItem {
-  const categoryId = mapCategorySlug(raw.category);
+export function mapNiagaMerchantOutlet(
+  raw: NiagaMerchantOutlet,
+  activeCategories: Category[] = DEFAULT_MARKETPLACE_CATEGORIES
+): DiscoveryPageItem {
+  const categoryId = resolveMarketplaceCategoryId(raw.category, activeCategories);
   const desc = raw.description || "";
   const coverUrl = raw.cover_image_url || raw.logo_url || "/images/demo/roti-bakar-shop.jpg";
 
@@ -779,8 +783,13 @@ async function loadLiveCatalogSnapshot(
   townId: string,
   forceRefresh = false
 ): Promise<{
+  states: MalaysiaState[];
   towns: Town[];
   categories: Category[];
+  townStatus: TownStatus;
+  configVersion: string;
+  configSource: MarketplaceConfigSnapshot["source"];
+  freePlanOffer: MarketplaceFreePlanOffer | null;
   merchants: Merchant[];
   outlets: Outlet[];
   products: Product[];
@@ -792,6 +801,29 @@ async function loadLiveCatalogSnapshot(
   const nowMs = Date.now();
   let liveSyncError: string | undefined;
 
+  const config = await getMarketplaceConfig({ forceRefresh });
+  const townRecord = config.towns.find((t) => normalizeTownId(t.id) === normalizedTown);
+  const townStatus: TownStatus = townRecord?.status ?? "coming_soon";
+
+  // Never expose stale cached merchants for coming_soon or suspended towns
+  if (townStatus !== "active") {
+    discoveryCache.clear(normalizedTown);
+    return {
+      states: config.states,
+      towns: config.towns,
+      categories: config.categories,
+      townStatus,
+      configVersion: config.config_version,
+      configSource: config.source,
+      freePlanOffer: config.free_plan_offer ?? null,
+      merchants: [],
+      outlets: [],
+      products: [],
+      collections: [],
+      source: "live",
+    };
+  }
+
   if (forceRefresh || discoveryCache.needsRefresh(normalizedTown, nowMs)) {
     try {
       const sweep = await discoveryCache.syncTown(
@@ -802,7 +834,7 @@ async function loadLiveCatalogSnapshot(
             throw new Error(res.code);
           }
           return {
-            items: res.page.data.map(mapNiagaMerchantOutlet),
+            items: res.page.data.map((raw) => mapNiagaMerchantOutlet(raw, config.categories)),
             next_cursor: res.page.next_cursor,
           };
         },
@@ -822,7 +854,13 @@ async function loadLiveCatalogSnapshot(
   }
 
   const { fresh } = discoveryCache.getOutlets(normalizedTown, nowMs);
-  const merchants = fresh.map((f) => f.merchant);
+  const activeCategoryIds = new Set(config.categories.map((c) => c.id));
+  const merchants = fresh.map((f) => ({
+    ...f.merchant,
+    category_id: activeCategoryIds.has(f.merchant.category_id)
+      ? f.merchant.category_id
+      : resolveMarketplaceCategoryId(f.merchant.category_id, config.categories),
+  }));
   const outlets = fresh.map((f) => f.outlet);
 
   const catalogSnapshots = await Promise.all(
@@ -831,8 +869,13 @@ async function loadLiveCatalogSnapshot(
   const products = catalogSnapshots.flatMap((snap) => (snap ? snap.products : []));
 
   return {
-    towns: SEED_TOWNS,
-    categories: SEED_CATEGORIES,
+    states: config.states,
+    towns: config.towns,
+    categories: config.categories,
+    townStatus,
+    configVersion: config.config_version,
+    configSource: config.source,
+    freePlanOffer: config.free_plan_offer ?? null,
     merchants,
     outlets,
     products,
@@ -848,8 +891,13 @@ async function loadLiveCatalogSnapshot(
 // ============================================================================
 
 interface CatalogSnapshot {
+  states: MalaysiaState[];
   towns: Town[];
   categories: Category[];
+  townStatus: TownStatus;
+  configVersion: string;
+  configSource: MarketplaceConfigSnapshot["source"];
+  freePlanOffer: MarketplaceFreePlanOffer | null;
   merchants: Merchant[];
   outlets: Outlet[];
   products: Product[];
@@ -863,15 +911,24 @@ async function loadCatalogSnapshot(townId: string, forceRefresh = false): Promis
     return loadLiveCatalogSnapshot(townId, forceRefresh);
   }
 
+  const normalizedTown = normalizeTownId(townId);
+  const seedTown = SEED_TOWNS.find((t) => normalizeTownId(t.id) === normalizedTown);
+  const seedStatus: TownStatus = seedTown?.status ?? "coming_soon";
+
   const supabase = createSupabaseAnonServerClient();
   if (!supabase) {
     return {
+      states: MALAYSIA_STATES,
       towns: SEED_TOWNS,
       categories: SEED_CATEGORIES,
-      merchants: SEED_MERCHANTS,
-      outlets: SEED_OUTLETS,
-      products: SEED_PRODUCTS,
-      collections: SEED_EDITORIAL_COLLECTIONS,
+      townStatus: seedStatus,
+      configVersion: "baseline_my_v1",
+      configSource: "baseline_fallback",
+      freePlanOffer: null,
+      merchants: seedStatus === "active" ? SEED_MERCHANTS : [],
+      outlets: seedStatus === "active" ? SEED_OUTLETS : [],
+      products: seedStatus === "active" ? SEED_PRODUCTS : [],
+      collections: seedStatus === "active" ? SEED_EDITORIAL_COLLECTIONS : [],
       source: "seed",
     };
   }
@@ -897,14 +954,28 @@ async function loadCatalogSnapshot(townId: string, forceRefresh = false): Promis
       throw new Error("Supabase catalog cache empty; using Batu Pahat seed in mock mode.");
     }
 
-    const towns: Town[] = townsRes.data.map((r) => ({
-      id: normalizeTownId(r.id),
-      name: { en: r.name_en, bm: r.name_bm, zh: r.name_zh },
-      state: r.state,
-      is_active: r.is_active,
-      is_coming_soon: r.is_coming_soon,
-      sort_order: r.sort_order,
-    }));
+    const towns: Town[] = townsRes.data.map((r) => {
+      const stateObj = findStateByCodeOrSlug(r.state_code || r.state, MALAYSIA_STATES) || MALAYSIA_STATES[0];
+      const status: TownStatus =
+        r.status === "active" || r.status === "coming_soon" || r.status === "suspended"
+          ? r.status
+          : r.is_coming_soon
+          ? "coming_soon"
+          : r.is_active
+          ? "active"
+          : "suspended";
+      return {
+        id: normalizeTownId(r.id),
+        name: { en: r.name_en, bm: r.name_bm, zh: r.name_zh },
+        state: r.state || stateObj.name.en,
+        state_code: stateObj.code,
+        state_slug: stateObj.slug,
+        status,
+        is_active: status === "active",
+        is_coming_soon: status === "coming_soon",
+        sort_order: r.sort_order,
+      };
+    });
 
     const categories: Category[] = (catsRes.data || []).map((r) => ({
       id: r.id,
@@ -912,6 +983,7 @@ async function loadCatalogSnapshot(townId: string, forceRefresh = false): Promis
       icon_key: r.icon_key,
       accent_color: r.accent_color,
       sort_order: r.sort_order,
+      is_active: r.is_active !== false,
     }));
 
     const merchants: Merchant[] = merchantsRes.data.map((r) => ({
@@ -1025,23 +1097,36 @@ async function loadCatalogSnapshot(townId: string, forceRefresh = false): Promis
       option_groups: groupsByProduct.get(r.id) || [],
     }));
 
+    const townRecord = towns.find((t) => normalizeTownId(t.id) === normalizedTown);
+    const resolvedStatus: TownStatus = townRecord?.status ?? seedStatus;
+
     return {
-      towns,
-      categories,
-      merchants,
-      outlets,
-      products,
-      collections: SEED_EDITORIAL_COLLECTIONS,
+      states: MALAYSIA_STATES,
+      towns: towns.length >= SEED_TOWNS.length ? towns : SEED_TOWNS,
+      categories: categories.length > 0 ? categories : SEED_CATEGORIES,
+      townStatus: resolvedStatus,
+      configVersion: "supabase_v1",
+      configSource: "supabase_cache",
+      freePlanOffer: null,
+      merchants: resolvedStatus === "active" ? merchants : [],
+      outlets: resolvedStatus === "active" ? outlets : [],
+      products: resolvedStatus === "active" ? products : [],
+      collections: resolvedStatus === "active" ? SEED_EDITORIAL_COLLECTIONS : [],
       source: "supabase",
     };
   } catch {
     return {
+      states: MALAYSIA_STATES,
       towns: SEED_TOWNS,
       categories: SEED_CATEGORIES,
-      merchants: SEED_MERCHANTS,
-      outlets: SEED_OUTLETS,
-      products: SEED_PRODUCTS,
-      collections: SEED_EDITORIAL_COLLECTIONS,
+      townStatus: seedStatus,
+      configVersion: "baseline_my_v1",
+      configSource: "baseline_fallback",
+      freePlanOffer: null,
+      merchants: seedStatus === "active" ? SEED_MERCHANTS : [],
+      outlets: seedStatus === "active" ? SEED_OUTLETS : [],
+      products: seedStatus === "active" ? SEED_PRODUCTS : [],
+      collections: seedStatus === "active" ? SEED_EDITORIAL_COLLECTIONS : [],
       source: "seed",
     };
   }
@@ -1066,6 +1151,7 @@ export async function getCatalogData(filters?: {
 
   const merchantMap = new Map(snapshot.merchants.map((m) => [m.id, m]));
   const outletMap = new Map(snapshot.outlets.map((o) => [o.id, o]));
+  const categoryMap = new Map(snapshot.categories.map((c) => [c.id, c]));
 
   const filteredOutlets = snapshot.outlets
     .filter((o) => {
@@ -1102,6 +1188,7 @@ export async function getCatalogData(filters?: {
     return {
       merchant,
       outlet,
+      category: categoryMap.get(merchant.category_id),
       product_count: outletProducts.length,
       highlight_price_sen: minPrice,
     };
@@ -1113,7 +1200,9 @@ export async function getCatalogData(filters?: {
       const merchant = merchantMap.get(p.merchant_id);
       if (!outlet || !merchant) return false;
       if (normalizeTownId(outlet.town_id) !== townId) return false;
-      if (categoryId && p.category_id !== categoryId) return false;
+      if (categoryId && merchant.category_id !== categoryId && p.category_id !== categoryId) {
+        return false;
+      }
       if (fulfillmentMode && !outlet.fulfillment_modes.includes(fulfillmentMode)) return false;
       if (filters?.onlyDeals && !p.is_deal) return false;
       if (q) {
@@ -1149,8 +1238,13 @@ export async function getCatalogData(filters?: {
     });
 
   return {
+    states: snapshot.states,
     towns: snapshot.towns,
     categories: snapshot.categories,
+    townStatus: snapshot.townStatus,
+    configVersion: snapshot.configVersion,
+    configSource: snapshot.configSource,
+    freePlanOffer: snapshot.freePlanOffer,
     collections: snapshot.collections.filter((c) => normalizeTownId(c.town_id) === townId),
     merchantCards,
     products,
@@ -1161,13 +1255,28 @@ export async function getCatalogData(filters?: {
 
 export async function getOutletCatalog(merchantId: string, outletId?: string) {
   if (isLiveMode()) {
-    // Ensure Batu Pahat live discovery has been swept at least once
+    const config = await getMarketplaceConfig();
+    const activeTownIds = config.towns
+      .filter((t) => t.status === "active")
+      .map((t) => normalizeTownId(t.id));
+    const activeTownSet = new Set(activeTownIds);
+
     let found = discoveryCache.findOutlet(merchantId, outletId);
     if (!found) {
-      await loadLiveCatalogSnapshot("batu_pahat", false);
-      found = discoveryCache.findOutlet(merchantId, outletId);
+      // Sweep active towns (bounded to avoid excessive fan-out) to locate outlet on cold start
+      for (const activeTownId of activeTownIds.slice(0, 8)) {
+        await loadLiveCatalogSnapshot(activeTownId, false);
+        found = discoveryCache.findOutlet(merchantId, outletId);
+        if (found) break;
+      }
     }
     if (!found) {
+      return null;
+    }
+
+    // Never expose merchants belonging to suspended or non-active towns
+    if (!activeTownSet.has(normalizeTownId(found.outlet.town_id))) {
+      discoveryCache.clear(found.outlet.town_id);
       return null;
     }
 
@@ -1181,12 +1290,16 @@ export async function getOutletCatalog(merchantId: string, outletId?: string) {
       catalog_version: catSnapshot.catalogVersion,
     };
 
+    const category = config.categories.find((c) => c.id === found!.merchant.category_id);
+
     return {
       merchant: found.merchant,
       outlet: outletWithVersion,
+      category,
       outlets: [outletWithVersion],
       products: catSnapshot.products,
-      towns: SEED_TOWNS,
+      towns: config.towns,
+      categories: config.categories,
       source: "live" as const,
     };
   }
@@ -1204,12 +1317,16 @@ export async function getOutletCatalog(merchantId: string, outletId?: string) {
     .filter((p) => p.outlet_id === outlet.id)
     .sort((a, b) => a.sort_order - b.sort_order);
 
+  const category = snapshot.categories.find((c) => c.id === merchant.category_id);
+
   return {
     merchant,
     outlet,
+    category,
     outlets: merchantOutlets,
     products,
     towns: snapshot.towns,
+    categories: snapshot.categories,
     source: snapshot.source,
   };
 }

@@ -4,6 +4,7 @@ import React from "react";
 import Link from "next/link";
 import { Bike, Clock, MapPin, ShoppingBag, ChevronRight } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
+import { CategoryIcon } from "@/components/CategoryIcon";
 import { formatMYR, pickLocalized } from "@/lib/i18n";
 import type { MerchantOutletCard } from "@/types/hitown";
 
@@ -12,8 +13,10 @@ interface ShopCardProps {
 }
 
 export const ShopCard = React.memo(function ShopCard({ card }: ShopCardProps) {
-  const { locale, t } = useApp();
+  const { locale, t, categories } = useApp();
   const { merchant, outlet } = card;
+  const businessCategory =
+    card.category || categories.find((c) => c.id === merchant.category_id);
 
   // Clearly separate is_open vs accepting_inquiries
   const statusPill = outlet.is_open
@@ -53,6 +56,17 @@ export const ShopCard = React.memo(function ShopCard({ card }: ShopCardProps) {
             >
               {statusPill.label}
             </span>
+          </div>
+
+          <div className="mt-1 flex flex-wrap items-center gap-1.5">
+            {businessCategory && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-[#FFF7E8] border border-[#003D2B]/10 px-2 py-0.5 text-[10px] font-bold text-[#003D2B]">
+                <CategoryIcon iconKey={businessCategory.icon_key} className="h-2.5 w-2.5 text-[#FF6500]" />
+                <span className="truncate max-w-[130px]">
+                  {pickLocalized(businessCategory.name, locale)}
+                </span>
+              </span>
+            )}
           </div>
 
           <p className="mt-1 line-clamp-1 text-xs text-[#667085]">

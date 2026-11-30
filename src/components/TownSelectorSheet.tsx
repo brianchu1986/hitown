@@ -1,0 +1,414 @@
+"use client";
+
+import React, { useMemo, useState } from "react";
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  LocateFixed,
+  Loader2,
+  MapPin,
+  Search,
+  X,
+} from "lucide-react";
+import {
+  findNearestMalaysiaTown,
+  groupTownsByState,
+  searchMalaysiaTowns,
+} from "@/data/malaysia-locations";
+import { pickLocalized } from "@/lib/i18n";
+import { normalizeTownId } from "@/lib/pricing";
+import type { Dictionary } from "@/lib/i18n";
+import type { Locale, MalaysiaState, Town } from "@/types/hitown";
+
+interface TownSelectorSheetProps {
+  open: boolean;
+  onClose: () => void;
+  states: MalaysiaState[];
+  towns: Town[];
+  currentTownId: string;
+  recentTownIds: string[];
+  locale: Locale;
+  t: Dictionary;
+  onSelectTown: (townId: string) => void;
+}
+
+export function TownSelectorSheet({
+  open,
+  onClose,
+  states,
+  towns,
+  currentTownId,
+  recentTownIds,
+  locale,
+  t,
+  onSelectTown,
+}: TownSelectorSheetProps) {
+  const [query, setQuery] = useState("");
+  const [expandedStateCode, setExpandedStateCode] = useState<string | null>(() => {
+    const active = towns.find((item) => normalizeTownId(item.id) === normalizeTownId(currentTownId));
+    return active?.state_code || "JHR";
+  });
+  const [locating, setLocating] = useState(false);
+  const [geoMessage, setGeoMessage] = useState<string | null>(null);
+  const [geoSuggestion, setGeoSuggestion] = useState<{ town: Town; distanceKm: number } | null>(
+    null
+  );
+
+  const normalizedCurrent = normalizeTownId(currentTownId);
+
+  const recentTowns = useMemo(() => {
+    const byId = new Map(towns.map((item) => [normalizeTownId(item.id), item]));
+    return recentTownIds
+      .map((id) => byId.get(normalizeTownId(id)))
+      .filter((item): item is Town => Boolean(item));
+  }, [recentTownIds, towns]);
+
+  const searchResults = useMemo(
+    () => (query.trim() ? searchMalaysiaTowns(towns, query, locale) : []),
+    [towns, query, locale]
+  );
+
+  const stateGroups = useMemo(() => groupTownsByState(states, towns), [states, towns]);
+
+  if (!open) return null;
+
+  const handleChooseTown = (townId: string) => {
+    onSelectTown(townId);
+    onClose();
+  };
+
+  const handleUseMyLocation = () => {
+    setGeoMessage(null);
+    setGeoSuggestion(null);
+    if (typeof navigator === "undefined" || !("geolocation" in navigator)) {
+      setGeoMessage(t.nationwide.locationUnsupported);
+      return;
+    }
+
+    setLocating(true);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setLocating(false);
+        const match = findNearestMalaysiaTown(towns, pos.coords.latitude, pos.coords.longitude);
+        if (!match) {
+          setGeoMessage(t.nationwide.locationNotInMalaysia);
+          return;
+        }
+        setGeoSuggestion(match);
+      },
+      () => {
+        setLocating(false);
+        setGeoMessage(t.nationwide.locationDenied);
+      },
+      { enableHighAccuracy: false, timeout: 8000, maximumAge: 120_000 }
+    );
+  };
+
+  const renderStatusBadge = (town: Town) => {
+    if (town.status === "active") {
+      return (
+        <span className="rounded-full bg-[#FFC400] px-2 py-0.5 text-[10px] font-extrabold text-[#003D2B]">
+          {t.nationwide.activeBadge}
+        </span>
+      );
+    }
+    if (town.status === "suspended") {
+      return (
+        <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-extrabold text-amber-900">
+          {t.nationwide.suspendedBadge}
+        </span>
+      );
+    }
+    return (
+      <span className="rounded-full bg-[#E8F3EC] px-2 py-0.5 text-[10px] font-bold text-[#003D2B]">
+        {t.nationwide.comingSoonBadge}
+      </span>
+    );
+  };
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={t.common.selectTown}
+      data-hitown-modal="open"
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 backdrop-blur-[2px]"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-md max-h-[88dvh] flex flex-col rounded-t-3xl bg-[#FFF7E8] shadow-2xl border-t border-[#003D2B]/10 overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Header & Search */}
+        <div className="p-5 pb-3 border-b border-[#003D2B]/8 shrink-0">
+          <div className="mx-auto mb-3.5 h-1.5 w-12 rounded-full bg-[#003D2B]/15" />
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h2 className="text-lg font-extrabold text-[#003D2B]">{t.common.selectTown}</h2>
+              <p className="mt-0.5 text-xs text-[#667085] leading-relaxed">
+                {t.nationwide.selectorSubtitle}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-full bg-white p-2 text-[#003D2B] border border-[#003D2B]/10 shrink-0"
+              aria-label="Close"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          {/* Search Bar (Town / State / 5-digit Postcode) */}
+          <div className="mt-3.5 relative">
+            <Search className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-[#667085]" />
+            <input
+              type="search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={t.nationwide.searchPlaceholder}
+              aria-label={t.nationwide.searchPlaceholder}
+              className="w-full rounded-2xl bg-white border border-[#003D2B]/12 py-2.5 pl-10 pr-9 text-sm font-medium text-[#202520] placeholder:text-[#667085] focus:border-[#FF6500] focus:ring-2 focus:ring-[#FF6500]/15 focus:outline-none"
+            />
+            {query && (
+              <button
+                type="button"
+                onClick={() => setQuery("")}
+                aria-label="Clear search"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-full p-1 text-[#667085] hover:text-[#003D2B]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+
+          {/* Explicit user-triggered geolocation suggestion (never runs automatically) */}
+          <div className="mt-2.5 flex items-center justify-between gap-2">
+            <button
+              type="button"
+              disabled={locating}
+              onClick={handleUseMyLocation}
+              className="inline-flex items-center gap-1.5 rounded-full bg-white border border-[#003D2B]/12 px-3 py-1.5 text-xs font-extrabold text-[#003D2B] hover:border-[#FF6500] disabled:opacity-60 transition-colors"
+            >
+              {locating ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#FF6500]" />
+              ) : (
+                <LocateFixed className="h-3.5 w-3.5 text-[#FF6500]" />
+              )}
+              <span>{locating ? t.nationwide.locatingCta : t.nationwide.useMyLocationCta}</span>
+            </button>
+            <span className="text-[11px] font-semibold text-[#667085]">
+              {states.length} · MY
+            </span>
+          </div>
+
+          {geoSuggestion && (
+            <div className="mt-2.5 flex items-center justify-between gap-2 rounded-2xl bg-[#E8F3EC] border border-[#003D2B]/15 px-3 py-2">
+              <p className="text-xs font-bold text-[#003D2B] leading-snug">
+                {t.nationwide.locationSuggestedLabel(
+                  pickLocalized(geoSuggestion.town.name, locale),
+                  geoSuggestion.town.state,
+                  geoSuggestion.distanceKm
+                )}
+              </p>
+              <button
+                type="button"
+                onClick={() => handleChooseTown(geoSuggestion.town.id)}
+                className="shrink-0 rounded-xl bg-[#003D2B] px-3 py-1.5 text-[11px] font-extrabold text-white"
+              >
+                {t.nationwide.useSuggestedCta}
+              </button>
+            </div>
+          )}
+
+          {geoMessage && (
+            <p className="mt-2 text-[11px] font-semibold text-[#667085]">{geoMessage}</p>
+          )}
+        </div>
+
+        {/* Scrollable Content */}
+        <div className="flex-1 overflow-y-auto px-5 py-4 pb-8 space-y-4">
+          {query.trim() ? (
+            searchResults.length > 0 ? (
+              <div className="space-y-2">
+                {searchResults.map(({ town, matchedBy, matchedPostcode, isDuplicateName }) => {
+                  const selected = normalizeTownId(town.id) === normalizedCurrent;
+                  return (
+                    <button
+                      key={town.id}
+                      type="button"
+                      onClick={() => handleChooseTown(town.id)}
+                      className={`w-full flex items-center justify-between rounded-2xl p-3 border text-left transition-all ${
+                        selected
+                          ? "bg-white border-[#FF6500] ring-2 ring-[#FF6500]/20"
+                          : "bg-white/90 border-[#003D2B]/10 hover:bg-white"
+                      }`}
+                    >
+                      <div className="min-w-0 pr-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-extrabold text-sm text-[#003D2B]">
+                            {pickLocalized(town.name, locale)}
+                          </span>
+                          {isDuplicateName && (
+                            <span className="text-xs font-bold text-[#FF6500]">
+                              · {town.state}
+                            </span>
+                          )}
+                          {renderStatusBadge(town)}
+                        </div>
+                        <p className="mt-0.5 text-xs text-[#667085]">
+                          {town.state}
+                          {matchedBy === "postcode" && matchedPostcode
+                            ? ` · ${t.nationwide.postcodeMatchedLabel(matchedPostcode)}`
+                            : ""}
+                        </p>
+                      </div>
+                      {selected && (
+                        <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[#FF6500] text-white">
+                          <Check className="h-3.5 w-3.5" />
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="rounded-3xl bg-white p-6 text-center border border-[#003D2B]/10 space-y-1.5">
+                <p className="text-sm font-extrabold text-[#003D2B]">
+                  {t.nationwide.noTownMatchesTitle}
+                </p>
+                <p className="text-xs text-[#667085]">{t.nationwide.noTownMatchesBody}</p>
+              </div>
+            )
+          ) : (
+            <>
+              {/* Recently Viewed Towns */}
+              {recentTowns.length > 0 && (
+                <div>
+                  <p className="mb-2 flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-wider text-[#667085]">
+                    <Clock className="h-3 w-3 text-[#FF6500]" />
+                    {t.nationwide.recentTownsTitle}
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {recentTowns.map((town) => {
+                      const selected = normalizeTownId(town.id) === normalizedCurrent;
+                      return (
+                        <button
+                          key={town.id}
+                          type="button"
+                          onClick={() => handleChooseTown(town.id)}
+                          className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-bold border transition-all ${
+                            selected
+                              ? "bg-[#003D2B] text-white border-[#003D2B]"
+                              : "bg-white text-[#003D2B] border-[#003D2B]/12 hover:border-[#FF6500]"
+                          }`}
+                        >
+                          <MapPin className="h-3 w-3 text-[#FF6500]" />
+                          <span>{pickLocalized(town.name, locale)}</span>
+                          <span className={`text-[10px] ${selected ? "text-white/75" : "text-[#667085]"}`}>
+                            {town.state_code}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Grouped 13 Malaysian States + 3 Federal Territories */}
+              <div className="space-y-2">
+                <p className="text-[11px] font-extrabold uppercase tracking-wider text-[#667085]">
+                  {t.nationwide.statesTitle}
+                </p>
+
+                {stateGroups.map(({ state, towns: stateTowns, activeCount }) => {
+                  const isExpanded = expandedStateCode === state.code;
+                  return (
+                    <div
+                      key={state.code}
+                      className="overflow-hidden rounded-2xl bg-white border border-[#003D2B]/10"
+                    >
+                      <button
+                        type="button"
+                        aria-expanded={isExpanded}
+                        onClick={() =>
+                          setExpandedStateCode(isExpanded ? null : state.code)
+                        }
+                        className="w-full flex items-center justify-between px-3.5 py-3 text-left hover:bg-[#FFF7E8]/50 transition-colors"
+                      >
+                        <div className="min-w-0 flex items-center gap-2">
+                          <span className="text-sm font-extrabold text-[#003D2B] truncate">
+                            {pickLocalized(state.name, locale)}
+                          </span>
+                          {activeCount > 0 && (
+                            <span className="rounded-full bg-[#FFC400] px-2 py-0.5 text-[10px] font-extrabold text-[#003D2B]">
+                              {activeCount} {t.nationwide.activeBadge}
+                            </span>
+                          )}
+                          {state.is_federal_territory && (
+                            <span className="hidden sm:inline-block rounded-full bg-[#E8F3EC] px-2 py-0.5 text-[10px] font-bold text-[#003D2B]">
+                              {t.nationwide.federalTerritoriesTag}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0 text-[#667085]">
+                          <span className="text-[11px] font-bold">{stateTowns.length}</span>
+                          {isExpanded ? (
+                            <ChevronDown className="h-4 w-4 text-[#FF6500]" />
+                          ) : (
+                            <ChevronRight className="h-4 w-4" />
+                          )}
+                        </div>
+                      </button>
+
+                      {isExpanded && stateTowns.length > 0 && (
+                        <div className="border-t border-[#003D2B]/8 bg-[#FFF7E8]/40 p-2.5 grid grid-cols-1 gap-1.5">
+                          {stateTowns.map((town) => {
+                            const selected = normalizeTownId(town.id) === normalizedCurrent;
+                            return (
+                              <button
+                                key={town.id}
+                                type="button"
+                                onClick={() => handleChooseTown(town.id)}
+                                className={`w-full flex items-center justify-between rounded-xl px-3 py-2.5 border text-left transition-all ${
+                                  selected
+                                    ? "bg-white border-[#FF6500] ring-1 ring-[#FF6500]"
+                                    : "bg-white border-[#003D2B]/8 hover:border-[#003D2B]/25"
+                                }`}
+                              >
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <MapPin
+                                    className={`h-4 w-4 shrink-0 ${
+                                      town.status === "active"
+                                        ? "text-[#FF6500]"
+                                        : "text-[#003D2B]/50"
+                                    }`}
+                                  />
+                                  <span className="text-xs font-extrabold text-[#003D2B] truncate">
+                                    {pickLocalized(town.name, locale)}
+                                  </span>
+                                  {renderStatusBadge(town)}
+                                </div>
+                                {selected && (
+                                  <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[#FF6500] text-white">
+                                    <Check className="h-3 w-3" />
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

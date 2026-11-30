@@ -119,9 +119,70 @@ export function shouldDeferAppUpdateReload(params: {
   pathname: string;
   hasUnsavedFormInput: boolean;
   isSubmittingInquiry: boolean;
+  hasOpenModal?: boolean;
 }): boolean {
   if (params.isSubmittingInquiry) return true;
   if (params.pathname === "/request/new") return true;
   if (params.hasUnsavedFormInput) return true;
+  if (params.hasOpenModal) return true;
   return false;
+}
+
+export interface InstallPromptEventLike {
+  prompt(): Promise<void>;
+  readonly userChoice: Promise<{ outcome: "accepted" | "dismissed"; platform?: string }>;
+}
+
+/**
+ * Safely invokes a single-use `beforeinstallprompt` event and ALWAYS signals
+ * that the event has been consumed (both on acceptance AND on dismissal/failure).
+ */
+export async function consumeDeferredInstallPrompt(
+  event: InstallPromptEventLike
+): Promise<{ outcome: "accepted" | "dismissed" | "unavailable"; consumed: true }> {
+  try {
+    await event.prompt();
+    const choice = await event.userChoice;
+    return {
+      outcome: choice.outcome === "accepted" ? "accepted" : "dismissed",
+      consumed: true,
+    };
+  } catch {
+    return { outcome: "unavailable", consumed: true };
+  }
+}
+
+const SAFE_NOTIFICATION_PATH_RE =
+  /^\/(?:$|explore$|deals$|requests(?:\/[A-Za-z0-9_-]+)?$|m\/[A-Za-z0-9_-]+$|me$|become-a-merchant$)/;
+
+/**
+ * Restricts future service-worker notification destinations strictly to same-origin
+ * safe Hi!Town app paths (rejecting external origins, `//evil.com`, `/api/*`, etc.).
+ */
+export function sanitizeNotificationPath(
+  rawUrl: unknown,
+  origin: string = "https://hitown.my",
+  fallback: "/" | "/requests" = "/"
+): string {
+  if (typeof rawUrl !== "string") return fallback;
+  const trimmed = rawUrl.trim();
+  if (!trimmed.startsWith("/") || trimmed.startsWith("//") || trimmed.includes("\\")) {
+    return fallback;
+  }
+  try {
+    const parsed = new URL(trimmed, origin);
+    if (parsed.origin !== new URL(origin).origin) {
+      return fallback;
+    }
+    if (!SAFE_NOTIFICATION_PATH_RE.test(parsed.pathname)) {
+      return fallback;
+    }
+    // Never allow secret/token query parameters to be injected via notification URLs
+    if (parsed.searchParams.has("token")) {
+      return fallback;
+    }
+    return `${parsed.pathname}${parsed.search}`;
+  } catch {
+    return fallback;
+  }
 }

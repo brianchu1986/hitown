@@ -159,6 +159,32 @@ self.addEventListener("fetch", (event) => {
 // Phase 2 Web Push Readiness Hooks (dormant — no permission prompts or active
 // subscriptions are requested in Phase 1).
 // ============================================================================
+const SAFE_NOTIFICATION_PATH_RE =
+  /^\/(?:$|explore$|deals$|requests(?:\/[A-Za-z0-9_-]+)?$|m\/[A-Za-z0-9_-]+$|me$|become-a-merchant$)/;
+
+function sanitizeNotificationPath(rawUrl, fallbackPath) {
+  if (typeof rawUrl !== "string") return fallbackPath;
+  const trimmed = rawUrl.trim();
+  if (!trimmed.startsWith("/") || trimmed.startsWith("//") || trimmed.includes("\\")) {
+    return fallbackPath;
+  }
+  try {
+    const parsed = new URL(trimmed, self.location.origin);
+    if (parsed.origin !== self.location.origin) {
+      return fallbackPath;
+    }
+    if (!SAFE_NOTIFICATION_PATH_RE.test(parsed.pathname)) {
+      return fallbackPath;
+    }
+    if (parsed.searchParams.has("token")) {
+      return fallbackPath;
+    }
+    return parsed.pathname + parsed.search;
+  } catch {
+    return fallbackPath;
+  }
+}
+
 self.addEventListener("push", (event) => {
   if (!event.data) return;
   let payload = null;
@@ -168,8 +194,7 @@ self.addEventListener("push", (event) => {
     return;
   }
   if (!payload || typeof payload.title !== "string") return;
-  const targetUrl =
-    typeof payload.url === "string" && payload.url.startsWith("/") ? payload.url : "/requests";
+  const targetUrl = sanitizeNotificationPath(payload.url, "/requests");
   event.waitUntil(
     self.registration.showNotification(payload.title, {
       body: typeof payload.body === "string" ? payload.body : "",
@@ -182,8 +207,7 @@ self.addEventListener("push", (event) => {
 
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  const rawUrl = event.notification?.data?.url;
-  const targetPath = typeof rawUrl === "string" && rawUrl.startsWith("/") ? rawUrl : "/";
+  const targetPath = sanitizeNotificationPath(event.notification?.data?.url, "/");
   event.waitUntil(
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clients) => {
       for (const client of clients) {

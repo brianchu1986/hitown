@@ -23,11 +23,16 @@ export function CustomizationModal({
   loading = false,
   onClose,
 }: CustomizationModalProps) {
-  const { locale, t, addItemToCart } = useApp();
+  const { locale, t, addItemToCart, registerOpenModal } = useApp();
   const [quantity, setQuantity] = useState(1);
   const [itemNote, setItemNote] = useState("");
   const [selections, setSelections] = useState<Record<string, string[]>>({});
   const [imageLoaded, setImageLoaded] = useState(false);
+
+  useEffect(() => {
+    if (!product && !loading) return;
+    return registerOpenModal();
+  }, [product, loading, registerOpenModal]);
 
   useEffect(() => {
     setImageLoaded(false);

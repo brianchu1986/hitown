@@ -1,37 +1,38 @@
 "use client";
 
-import React, { useCallback, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   AlertCircle,
-  Apple,
   ArrowRight,
-  Coffee,
-  Compass,
-  Croissant,
-  Search,
-  Sparkles,
-  UtensilsCrossed,
   Award,
+  LayoutGrid,
   MapPin,
   RefreshCw,
+  Search,
+  Sparkles,
   Store,
   WifiOff,
 } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
+import { CategoryIcon } from "@/components/CategoryIcon";
 import { CustomizationModal } from "@/components/CustomizationModal";
 import { FloatingRequestBar } from "@/components/FloatingRequestBar";
 import { ProductCard } from "@/components/ProductCard";
 import { ShopCard } from "@/components/ShopCard";
 import { MerchantCardSkeleton, ProductCardSkeleton } from "@/components/Skeletons";
 import { TopHeader } from "@/components/TopHeader";
+import { TownStatusCard } from "@/components/TownStatusCard";
 import { pickLocalized } from "@/lib/i18n";
-import { buildBecomeMerchantHref } from "@/lib/merchant-onboarding";
+import { getDynamicCategoryTileStyle } from "@/lib/marketplace-categories";
+import { buildBecomeMerchantHref, resolveKnownTown } from "@/lib/merchant-onboarding";
 import { normalizeTownId } from "@/lib/pricing";
 import type {
   Category,
   EditorialCollection,
+  MalaysiaState,
+  MarketplaceFreePlanOffer,
   Merchant,
   MerchantOutletCard,
   Outlet,
@@ -40,44 +41,45 @@ import type {
 } from "@/types/hitown";
 
 interface HomeClientProps {
+  states?: MalaysiaState[];
   towns: Town[];
   categories: Category[];
   collections: EditorialCollection[];
   merchantCards: MerchantOutletCard[];
   products: ProductWithOutlet[];
+  freePlanOffer?: MarketplaceFreePlanOffer | null;
   source?: "live" | "supabase" | "seed";
   initialLiveSyncError?: string;
 }
 
-const CATEGORY_ICONS = {
-  coffee: Coffee,
-  croissant: Croissant,
-  utensils: UtensilsCrossed,
-  apple: Apple,
-  sparkles: Sparkles,
-};
-
-const CATEGORY_TILE_STYLES: Record<string, string> = {
-  "coffee-tea": "bg-[#FFE7D6] text-[#D94E00] border-[#FF6500]/15",
-  bakery: "bg-[#FEF3C7] text-[#B45309] border-[#FFC400]/40",
-  "local-eats": "bg-[#E8F3EC] text-[#003D2B] border-[#003D2B]/15",
-  groceries: "bg-[#DCFCE7] text-[#15803D] border-[#15803D]/15",
-  lifestyle: "bg-[#FDE68A]/50 text-[#92400E] border-[#FFC400]/40",
-};
-
 export function HomeClient({
-  towns,
-  categories,
+  states: initialStates,
+  towns: initialTowns,
+  categories: initialCategories,
   collections,
   merchantCards: initialMerchantCards,
   products: initialProducts,
+  freePlanOffer: initialFreePlanOffer,
   initialLiveSyncError,
 }: HomeClientProps) {
   const router = useRouter();
-  const { locale, t, townId, setTownId, visitedOutletIds, addItemToCart } = useApp();
+  const {
+    locale,
+    t,
+    townId,
+    towns: appTowns,
+    categories: appCategories,
+    syncMarketplaceMeta,
+    openTownPicker,
+    visitedOutletIds,
+    addItemToCart,
+  } = useApp();
+
   const [searchQuery, setSearchQuery] = useState("");
-  const [merchantCards, setMerchantCards] = useState(initialMerchantCards);
-  const [products, setProducts] = useState(initialProducts);
+  const [towns, setTowns] = useState<Town[]>(initialTowns);
+  const [categories, setCategories] = useState<Category[]>(initialCategories);
+  const [merchantCards, setMerchantCards] = useState<MerchantOutletCard[]>(initialMerchantCards);
+  const [products, setProducts] = useState<ProductWithOutlet[]>(initialProducts);
   const [refreshingLive, setRefreshingLive] = useState(false);
   const [catalogError, setCatalogError] = useState<"network" | "unavailable" | null>(
     initialLiveSyncError ? "unavailable" : null
@@ -88,9 +90,80 @@ export function HomeClient({
     outlet: Outlet;
   } | null>(null);
 
+  const loadedTownRef = useRef<string>("batu_pahat");
+
+  // Sync server-rendered nationwide metadata into AppProvider
+  useEffect(() => {
+    syncMarketplaceMeta({
+      states: initialStates,
+      towns: initialTowns,
+      categories: initialCategories,
+      freePlanOffer: initialFreePlanOffer,
+    });
+  }, [initialStates, initialTowns, initialCategories, initialFreePlanOffer, syncMarketplaceMeta]);
+
+  const effectiveTowns = towns.length > 0 ? towns : appTowns;
+  const effectiveCategories = categories.length > 0 ? categories : appCategories;
+
   const normalizedTownId = normalizeTownId(townId);
-  const activeTown = towns.find((item) => normalizeTownId(item.id) === normalizedTownId) || towns[0];
-  const isComingSoon = activeTown?.is_coming_soon;
+  const activeTown = resolveKnownTown(normalizedTownId, effectiveTowns);
+  const isTownActive = activeTown.status === "active";
+
+  // Automatically load/revalidate catalog whenever the selected town changes
+  useEffect(() => {
+    if (!isTownActive) {
+      // Never retain stale merchants when switching to a coming_soon or suspended town
+      setMerchantCards([]);
+      setProducts([]);
+      setCatalogError(null);
+      loadedTownRef.current = normalizedTownId;
+      return;
+    }
+
+    if (loadedTownRef.current === normalizedTownId) {
+      return;
+    }
+
+    let active = true;
+    const controller = new AbortController();
+    loadedTownRef.current = normalizedTownId;
+    setMerchantCards([]);
+    setProducts([]);
+    setRefreshingLive(true);
+    setCatalogError(null);
+
+    fetch(`/api/catalog?town=${encodeURIComponent(normalizedTownId)}`, {
+      signal: controller.signal,
+    })
+      .then(async (res) => {
+        if (!active) return;
+        if (!res.ok) {
+          setCatalogError("unavailable");
+          return;
+        }
+        const data = await res.json();
+        if (!active) return;
+        if (Array.isArray(data.towns) && data.towns.length > 0) setTowns(data.towns);
+        if (Array.isArray(data.categories) && data.categories.length > 0) {
+          setCategories(data.categories);
+        }
+        setMerchantCards(Array.isArray(data.merchantCards) ? data.merchantCards : []);
+        setProducts(Array.isArray(data.products) ? data.products : []);
+        setCatalogError(data.liveSyncError ? "unavailable" : null);
+      })
+      .catch((err) => {
+        if (!active || (err instanceof DOMException && err.name === "AbortError")) return;
+        setCatalogError("network");
+      })
+      .finally(() => {
+        if (active) setRefreshingLive(false);
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [normalizedTownId, isTownActive]);
 
   const townProducts = useMemo(
     () => products.filter((p) => normalizeTownId(p.town_id) === normalizedTownId),
@@ -110,31 +183,34 @@ export function HomeClient({
   const handleRefreshLive = useCallback(async () => {
     setRefreshingLive(true);
     try {
-      const res = await fetch(`/api/catalog?town=${encodeURIComponent(normalizedTownId)}&refresh=1`, {
-        cache: "no-store",
-      });
+      const res = await fetch(
+        `/api/catalog?town=${encodeURIComponent(normalizedTownId)}&refresh=1`,
+        { cache: "no-store" }
+      );
       if (!res.ok) {
         setCatalogError("unavailable");
         return;
       }
       const data = await res.json();
-      if (data.liveSyncError) {
-        setCatalogError("unavailable");
-      } else {
-        setCatalogError(null);
+      if (Array.isArray(data.towns) && data.towns.length > 0) setTowns(data.towns);
+      if (Array.isArray(data.categories) && data.categories.length > 0) {
+        setCategories(data.categories);
       }
-      if (Array.isArray(data.merchantCards)) {
-        setMerchantCards(data.merchantCards);
-      }
-      if (Array.isArray(data.products)) {
-        setProducts(data.products);
-      }
+      syncMarketplaceMeta({
+        states: data.states,
+        towns: data.towns,
+        categories: data.categories,
+        freePlanOffer: data.freePlanOffer,
+      });
+      setCatalogError(data.liveSyncError ? "unavailable" : null);
+      setMerchantCards(Array.isArray(data.merchantCards) ? data.merchantCards : []);
+      setProducts(Array.isArray(data.products) ? data.products : []);
     } catch {
       setCatalogError("network");
     } finally {
       setRefreshingLive(false);
     }
-  }, [normalizedTownId]);
+  }, [normalizedTownId, syncMarketplaceMeta]);
 
   const explorerGoal = 5;
   const explorerCount = Math.min(explorerGoal, visitedOutletIds.length);
@@ -170,9 +246,16 @@ export function HomeClient({
     [merchantCards, addItemToCart]
   );
 
+  const activeTownName = pickLocalized(activeTown.name, locale);
+  const becomeMerchantHref = buildBecomeMerchantHref(
+    activeTown.id,
+    activeTown.state_slug,
+    effectiveTowns
+  );
+
   return (
     <div className="min-h-dvh bg-[#FFF7E8]">
-      <TopHeader surface="cream" towns={towns} />
+      <TopHeader surface="cream" towns={effectiveTowns} />
 
       <div className="px-4 pt-4 space-y-6 pb-8">
         {/* Hero Greeting & Search */}
@@ -180,14 +263,18 @@ export function HomeClient({
           <div className="flex items-end justify-between gap-2">
             <div>
               <h1 className="text-2xl font-extrabold tracking-tight text-[#003D2B] leading-tight">
-                {t.home.greetingPrefix} {pickLocalized(activeTown.name, locale)}!
+                {t.home.greetingPrefix} {activeTownName}!
               </h1>
               <p className="mt-1 text-xs font-semibold text-[#667085]">{t.tagline}</p>
             </div>
-            <span className="inline-flex items-center gap-1 rounded-full bg-[#E8F3EC] px-2.5 py-1 text-[11px] font-extrabold text-[#003D2B]">
+            <button
+              type="button"
+              onClick={openTownPicker}
+              className="inline-flex items-center gap-1 rounded-full bg-[#E8F3EC] px-2.5 py-1 text-[11px] font-extrabold text-[#003D2B] active:scale-95 transition-transform"
+            >
               <MapPin className="h-3 w-3 text-[#FF6500]" />
-              {activeTown.state}
-            </span>
+              <span>{activeTown.state}</span>
+            </button>
           </div>
 
           <form onSubmit={handleSearchSubmit} className="mt-3.5 relative">
@@ -214,42 +301,11 @@ export function HomeClient({
           </form>
         </section>
 
-        {isComingSoon ? (
-          <section className="rounded-3xl bg-white p-6 text-center border border-[#003D2B]/10 shadow-sm">
-            <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-[#FFC400]/25 text-[#FF6500]">
-              <Compass className="h-7 w-7" />
-            </div>
-            <h2 className="mt-3 text-lg font-extrabold text-[#003D2B]">
-              {t.home.comingSoonTownTitle}
-            </h2>
-            <p className="mt-1.5 text-sm text-[#667085] leading-relaxed">
-              {t.home.comingSoonTownBody}
-            </p>
-            <button
-              type="button"
-              onClick={() => setTownId("batu_pahat")}
-              className="mt-5 inline-flex items-center gap-2 rounded-2xl px-5 py-3 text-sm font-extrabold btn-tactile-orange"
-            >
-              {t.home.switchToBatuPahat}
-              <ArrowRight className="h-4 w-4" />
-            </button>
-            <div className="mt-5 border-t border-[#003D2B]/10 pt-4 space-y-2.5">
-              <p className="text-xs text-[#667085] leading-relaxed">
-                {t.merchant.emptyTownComingSoonPrompt(pickLocalized(activeTown.name, locale))}
-              </p>
-              <Link
-                href={buildBecomeMerchantHref(activeTown.id)}
-                className="inline-flex items-center gap-1.5 rounded-2xl border border-[#003D2B]/15 bg-[#FFF7E8] px-4 py-2 text-xs font-extrabold text-[#003D2B] hover:border-[#FF6500] transition-colors"
-              >
-                <Store className="h-3.5 w-3.5 text-[#FF6500]" />
-                <span>{t.merchant.emptyTownCta}</span>
-                <ArrowRight className="h-3.5 w-3.5 text-[#FF6500]" />
-              </Link>
-            </div>
-          </section>
+        {!isTownActive ? (
+          <TownStatusCard town={activeTown} />
         ) : (
           <>
-            {/* Large Chunky Playful Category Tiles */}
+            {/* Dynamic Responsive Marketplace Category Grid (10+ categories + All Categories) */}
             <section>
               <div className="flex items-center justify-between mb-2.5">
                 <h2 className="text-sm font-extrabold text-[#003D2B]">
@@ -259,25 +315,35 @@ export function HomeClient({
                   href="/explore"
                   className="text-xs font-extrabold text-[#FF6500] hover:underline"
                 >
-                  {t.common.viewAll}
+                  {t.nationwide.allCategoriesLabel}
                 </Link>
               </div>
-              <div className="grid grid-cols-5 gap-2">
-                {categories.map((cat) => {
-                  const Icon = CATEGORY_ICONS[cat.icon_key] || Sparkles;
-                  const tileClass =
-                    CATEGORY_TILE_STYLES[cat.id] ||
-                    "bg-white text-[#003D2B] border-[#003D2B]/10";
+              <div className="grid grid-cols-4 sm:grid-cols-5 gap-2.5">
+                <Link
+                  href="/explore"
+                  className="group flex flex-col items-center text-center active:scale-95 transition-transform"
+                >
+                  <div className="flex h-13 w-13 items-center justify-center rounded-2xl border border-[#003D2B]/15 bg-[#003D2B] text-[#FFC400] shadow-xs transition-transform group-hover:-translate-y-0.5">
+                    <LayoutGrid className="h-5 w-5" strokeWidth={2.3} />
+                  </div>
+                  <span className="mt-1.5 text-[11px] font-bold text-[#003D2B] leading-tight line-clamp-2">
+                    {t.nationwide.allCategoriesLabel}
+                  </span>
+                </Link>
+
+                {effectiveCategories.map((cat) => {
+                  const tileStyle = getDynamicCategoryTileStyle(cat.accent_color);
                   return (
                     <Link
                       key={cat.id}
-                      href={`/explore?category=${cat.id}`}
+                      href={`/explore?category=${encodeURIComponent(cat.id)}`}
                       className="group flex flex-col items-center text-center active:scale-95 transition-transform"
                     >
                       <div
-                        className={`flex h-14 w-14 items-center justify-center rounded-2xl border shadow-xs transition-transform group-hover:-translate-y-0.5 ${tileClass}`}
+                        style={tileStyle}
+                        className="flex h-13 w-13 items-center justify-center rounded-2xl border shadow-xs transition-transform group-hover:-translate-y-0.5"
                       >
-                        <Icon className="h-6 w-6" strokeWidth={2.3} />
+                        <CategoryIcon iconKey={cat.icon_key} className="h-5 w-5" strokeWidth={2.3} />
                       </div>
                       <span className="mt-1.5 text-[11px] font-bold text-[#202520] leading-tight line-clamp-2">
                         {pickLocalized(cat.name, locale)}
@@ -298,7 +364,7 @@ export function HomeClient({
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-extrabold uppercase tracking-wider text-[#FFC400]">
-                      {pickLocalized(activeTown.name, locale)} {t.home.explorerBadgeTitle}
+                      {activeTownName} {t.home.explorerBadgeTitle}
                     </span>
                     <span className="rounded-full bg-white/15 px-2 py-0.5 text-[11px] font-extrabold text-white">
                       {explorerCount}/{explorerGoal}
@@ -324,7 +390,7 @@ export function HomeClient({
               </div>
             </section>
 
-            {/* Airbnb-Style Editorial Neighborhood Story Card */}
+            {/* Editorial Neighborhood Story Card (only if present; empty in live mode when no curated stories) */}
             {collections.length > 0 && (
               <section>
                 <h2 className="text-sm font-extrabold text-[#003D2B] mb-2.5">
@@ -372,7 +438,7 @@ export function HomeClient({
             )}
 
             {/* Product-First Shelf: Popular Near You Today */}
-            {refreshingLive && popularProducts.length === 0 && catalogError !== null ? (
+            {refreshingLive && popularProducts.length === 0 ? (
               <section aria-busy="true">
                 <div className="mb-2.5 space-y-1">
                   <h2 className="text-base font-extrabold text-[#003D2B]">
@@ -415,12 +481,12 @@ export function HomeClient({
               </section>
             ) : null}
 
-            {/* Merchant-First Shelf: Shops in Town (explicit loading, refresh, error, and empty states) */}
+            {/* Merchant-First Shelf: Shops in Town */}
             <section>
               <div className="flex items-end justify-between gap-2 mb-3">
                 <div>
                   <h2 className="text-base font-extrabold text-[#003D2B]">
-                    {t.home.shopsTitle}
+                    {t.home.shopsTitle} · {activeTownName}
                   </h2>
                   <p className="text-xs text-[#667085]">{t.home.shopsSubtitle}</p>
                 </div>
@@ -499,7 +565,7 @@ export function HomeClient({
                       {t.home.liveEmptyRefreshCta}
                     </button>
                     <Link
-                      href={buildBecomeMerchantHref(activeTown.id)}
+                      href={becomeMerchantHref}
                       className="inline-flex items-center gap-1.5 rounded-2xl border border-[#003D2B]/15 bg-[#FFF7E8] px-4 py-2.5 text-xs font-extrabold text-[#003D2B] hover:border-[#FF6500] transition-colors"
                     >
                       <Store className="h-3.5 w-3.5 text-[#FF6500]" />
@@ -507,7 +573,7 @@ export function HomeClient({
                     </Link>
                   </div>
                   <p className="mt-3 text-[11px] text-[#667085] leading-relaxed">
-                    {t.merchant.emptyTownPrompt(pickLocalized(activeTown.name, locale))}
+                    {t.merchant.emptyTownPrompt(activeTownName)}
                   </p>
                 </div>
               ) : (
@@ -535,7 +601,7 @@ export function HomeClient({
               )}
             </section>
 
-            {/* Tasteful Community Merchant Recruitment Banner */}
+            {/* Town-Aware Community Merchant Recruitment Banner */}
             <section className="rounded-3xl bg-white p-4 border border-[#003D2B]/10 shadow-xs">
               <div className="flex items-start gap-3">
                 <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-[#FFF7E8] text-[#FF6500] border border-[#FF6500]/20">
@@ -543,7 +609,7 @@ export function HomeClient({
                 </div>
                 <div className="flex-1 min-w-0">
                   <span className="inline-block rounded-full bg-[#E8F3EC] px-2.5 py-0.5 text-[10px] font-extrabold text-[#003D2B]">
-                    {t.merchant.homeBannerBadge}
+                    {t.merchant.homeBannerBadge} · {activeTownName}
                   </span>
                   <h3 className="mt-1 text-sm font-extrabold text-[#003D2B] leading-snug">
                     {t.merchant.homeBannerTitle}
@@ -552,7 +618,7 @@ export function HomeClient({
                     {t.merchant.homeBannerDesc}
                   </p>
                   <Link
-                    href={buildBecomeMerchantHref(activeTown.id)}
+                    href={becomeMerchantHref}
                     className="mt-3 inline-flex items-center gap-1.5 rounded-xl bg-[#003D2B] px-3.5 py-2 text-xs font-extrabold text-white hover:bg-[#004D36] transition-colors"
                   >
                     <span>{t.merchant.homeBannerCta}</span>

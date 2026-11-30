@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
 import {
+  consumeDeferredInstallPrompt,
   detectIosBrowser,
   INSTALL_MIN_ENGAGEMENT_MS,
   INSTALL_MIN_INTERACTIONS,
@@ -70,29 +71,17 @@ interface PwaContextValue {
 
 const PwaContext = createContext<PwaContextValue | null>(null);
 
-function detectActiveUnsavedFormInput(): boolean {
-  if (typeof document === "undefined") return false;
-  const fields = document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
-    "form input:not([type='hidden']):not([type='search']):not([type='checkbox']):not([type='radio']), form textarea"
-  );
-  for (const field of fields) {
-    const val = (field.value || "").trim();
-    if (val.length > 0 && val !== "+60") {
-      return true;
-    }
-  }
-  return false;
-}
-
-function detectOpenModalInDom(): boolean {
-  if (typeof document === "undefined") return false;
-  return Boolean(document.querySelector("[data-hitown-modal='open'], [role='dialog']"));
-}
-
 export function PwaProvider({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
-  const { t, visitedOutletIds, showToast } = useApp();
+  const {
+    t,
+    visitedOutletIds,
+    showToast,
+    hasOpenModal,
+    hasUnsavedFormInput,
+    isSubmittingInquiry,
+  } = useApp();
 
   const [isOnline, setIsOnline] = useState(true);
   const [justReconnected, setJustReconnected] = useState(false);
@@ -299,18 +288,19 @@ export function PwaProvider({ children }: { children: React.ReactNode }) {
     if (isStandalone) return "unavailable";
 
     if (deferredPrompt) {
-      try {
-        await deferredPrompt.prompt();
-        const choice = await deferredPrompt.userChoice;
-        if (choice.outcome === "accepted") {
-          setDeferredPrompt(null);
-          return "accepted";
-        }
+      const promptEvent = deferredPrompt;
+      // Clear single-use BeforeInstallPromptEvent unconditionally after prompt attempt
+      // (both on acceptance AND on dismissal/error) so a consumed event is never retained.
+      const result = await consumeDeferredInstallPrompt(promptEvent);
+      setDeferredPrompt(null);
+      if (result.outcome === "accepted") {
+        return "accepted";
+      }
+      if (result.outcome === "dismissed") {
         dismissInstallBanner();
         return "dismissed";
-      } catch {
-        return "unavailable";
       }
+      return "unavailable";
     }
 
     if (iosInfo.isIos) {
@@ -349,11 +339,9 @@ export function PwaProvider({ children }: { children: React.ReactNode }) {
     if (!waitingWorker) return false;
     const defer = shouldDeferAppUpdateReload({
       pathname,
-      hasUnsavedFormInput: detectActiveUnsavedFormInput(),
-      isSubmittingInquiry: Boolean(
-        typeof document !== "undefined" &&
-          document.querySelector("[data-submitting-inquiry='true']")
-      ),
+      hasUnsavedFormInput,
+      isSubmittingInquiry,
+      hasOpenModal: hasOpenModal || iosGuideOpen,
     });
     if (defer) {
       setUpdateDeferredReason(true);
@@ -365,7 +353,16 @@ export function PwaProvider({ children }: { children: React.ReactNode }) {
     reloadRequestedRef.current = true;
     waitingWorker.postMessage({ type: "SKIP_WAITING" });
     return true;
-  }, [pathname, showToast, t.pwa.updateDeferredNote, waitingWorker]);
+  }, [
+    hasOpenModal,
+    hasUnsavedFormInput,
+    iosGuideOpen,
+    isSubmittingInquiry,
+    pathname,
+    showToast,
+    t.pwa.updateDeferredNote,
+    waitingWorker,
+  ]);
 
   const dismissUpdateBanner = useCallback(() => {
     setUpdateBannerDismissed(true);
@@ -387,16 +384,18 @@ export function PwaProvider({ children }: { children: React.ReactNode }) {
         isIos: iosInfo.isIos,
         pathname,
         hasMeaningfulEngagement,
-        hasOpenModal: iosGuideOpen || detectOpenModalInDom(),
-        isSubmittingInquiry: false,
+        hasOpenModal: iosGuideOpen || hasOpenModal,
+        isSubmittingInquiry,
       }),
     [
       deferredPrompt,
       hasMeaningfulEngagement,
+      hasOpenModal,
       iosGuideOpen,
       iosInfo.isIos,
       isDismissed,
       isStandalone,
+      isSubmittingInquiry,
       pathname,
     ]
   );

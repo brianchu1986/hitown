@@ -9,11 +9,13 @@ export default async function HomePage() {
 
   return (
     <HomeClient
+      states={catalog.states}
       towns={catalog.towns}
       categories={catalog.categories}
       collections={catalog.collections}
       merchantCards={catalog.merchantCards}
       products={catalog.products}
+      freePlanOffer={catalog.freePlanOffer}
       source={catalog.source}
       initialLiveSyncError={catalog.liveSyncError}
     />

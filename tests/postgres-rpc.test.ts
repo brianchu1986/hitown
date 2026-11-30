@@ -27,6 +27,7 @@ const MIGRATION_FILES = [
   "supabase/migrations/202611280002_rls_policies.sql",
   "supabase/migrations/202611290001_live_sync_metadata.sql",
   "supabase/migrations/202611300001_durable_inquiry_rpcs.sql",
+  "supabase/migrations/202612010001_nationwide_marketplace_config.sql",
 ];
 
 async function createMigratedPostgres(): Promise<PGlite> {
@@ -945,5 +946,45 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
     ]) {
       await assertRoleDenied(authRoleSql, forbidden);
     }
+  });
+
+  it("applies 202612010001_nationwide_marketplace_config non-destructively while preserving existing town/category FKs and enforcing town status constraint", async () => {
+    const cats = await db.query<{ id: string }>(
+      `select id from public.categories where is_active = true order by sort_order asc`
+    );
+    assert.equal(cats.rows.length, 10);
+    const catIds = new Set(cats.rows.map((r) => r.id));
+    for (const id of [
+      "coffee-tea",
+      "local-eats",
+      "bakery",
+      "groceries",
+      "fashion-accessories",
+      "beauty-wellness",
+      "lifestyle",
+      "electronics",
+      "local-services",
+      "other-businesses",
+    ]) {
+      assert.equal(catIds.has(id), true, `Missing nationwide category ${id}`);
+    }
+
+    // Verify existing towns were backfilled cleanly with state_code & status
+    const towns = await db.query<{ id: string; state_code: string; status: string }>(
+      `select id, state_code, status from public.towns where id in ('batu_pahat', 'muar') order by id`
+    );
+    assert.deepEqual(towns.rows, [
+      { id: "batu_pahat", state_code: "JHR", status: "active" },
+      { id: "muar", state_code: "JHR", status: "coming_soon" },
+    ]);
+
+    // Verify check constraint rejects invalid town status values
+    await assert.rejects(
+      db.query(
+        `insert into public.towns (id, name_en, name_bm, name_zh, state, state_code, state_slug, status)
+         values ('bad_town', 'Bad', 'Bad', 'Bad', 'Johor', 'JHR', 'johor', 'bogus_status')`
+      ),
+      /towns_status_check|check constraint/i
+    );
   });
 });
