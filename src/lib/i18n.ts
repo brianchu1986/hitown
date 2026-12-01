@@ -479,6 +479,7 @@ export interface Dictionary {
     levelNames: Record<number, string>;
     errorInvalidEmail: string;
     errorShortPassword: string;
+    errorCaptchaRequired: string;
     errorGeneric: string;
     lastSyncedLabel: (time: string) => string;
   };
@@ -1099,6 +1100,7 @@ const en: Dictionary = {
     },
     errorInvalidEmail: "Please enter a valid email address.",
     errorShortPassword: "Please use a password with at least 8 characters.",
+    errorCaptchaRequired: "Please complete the quick security verification first.",
     errorGeneric: "Could not complete request right now. Please try again.",
     lastSyncedLabel: (time) => `Last synced ${time}`,
   },
@@ -1814,6 +1816,7 @@ const bm: Dictionary = {
     },
     errorInvalidEmail: "Sila masukkan alamat e-mel yang sah.",
     errorShortPassword: "Sila guna kata laluan sekurang-kurangnya 8 aksara.",
+    errorCaptchaRequired: "Sila lengkapkan pengesahan keselamatan ringkas dahulu.",
     errorGeneric: "Tidak dapat melengkapkan permintaan sekarang. Sila cuba lagi.",
     lastSyncedLabel: (time) => `Terakhir disegerak ${time}`,
   },
@@ -2497,6 +2500,7 @@ const zh: Dictionary = {
     },
     errorInvalidEmail: "请输入有效的电子邮箱地址。",
     errorShortPassword: "密码长度需至少 8 位字符。",
+    errorCaptchaRequired: "请先完成安全验证后再继续。",
     errorGeneric: "暂时无法完成请求，请稍后再试。",
     lastSyncedLabel: (time) => `上次同步 ${time}`,
   },

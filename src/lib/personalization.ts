@@ -300,7 +300,7 @@ export function loadPersonalizationState(
         const legacyIds = dedupeStrings(parsedLegacy, 100);
         if (legacyIds.length > 0) {
           base.legacy_visited_outlet_ids = legacyIds;
-          base.unlocked_milestones = computeUnlockedMilestones(base);
+          // Keep imported legacy localStorage visits strictly separate from unlocked achievements
         }
       }
     }
@@ -559,11 +559,16 @@ export function clearBrowsingHistoryInState(
 // Non-Financial Local Explorer & Town Passport Achievements
 // ============================================================================
 
-export function getAllUniqueVisitedOutletIds(state: PersonalizationStateV1): string[] {
+export function getVerifiedVisitedOutletIds(state: PersonalizationStateV1): string[] {
   const set = new Set<string>();
   for (const record of Object.values(state.explorer_by_town)) {
     for (const id of record.visited_outlet_ids) set.add(id);
   }
+  return Array.from(set);
+}
+
+export function getAllUniqueVisitedOutletIds(state: PersonalizationStateV1): string[] {
+  const set = new Set<string>(getVerifiedVisitedOutletIds(state));
   for (const id of state.legacy_visited_outlet_ids || []) {
     if (isNonEmptyString(id)) set.add(id.trim());
   }
@@ -581,7 +586,8 @@ export function getAllUniqueViewedItemIds(state: PersonalizationStateV1): string
 export function computeUnlockedMilestones(
   state: PersonalizationStateV1
 ): DiscoveryMilestoneId[] {
-  const uniqueOutlets = getAllUniqueVisitedOutletIds(state).length;
+  // Never count unverified imported legacy_visited_outlet_ids toward achievements
+  const uniqueOutlets = getVerifiedVisitedOutletIds(state).length;
   const uniqueItems = getAllUniqueViewedItemIds(state).length;
   const exploredTownsCount = Object.values(state.explorer_by_town).filter(
     (rec) => rec.visited_outlet_ids.length > 0 || rec.viewed_item_ids.length > 0
@@ -647,7 +653,8 @@ export function computeExplorerSummary(
   state: PersonalizationStateV1,
   activeTownId: string,
   towns: Town[],
-  townGoalOutlets = 5
+  townGoalOutlets = 5,
+  options?: { authoritativeOnly?: boolean }
 ): ExplorerSummary {
   const normalizedTown = normalizeTownId(activeTownId);
   const townRec = state.explorer_by_town[normalizedTown];
@@ -666,12 +673,14 @@ export function computeExplorerSummary(
     }))
     .sort((a, b) => Date.parse(b.last_explored_at) - Date.parse(a.last_explored_at));
 
-  const unlockedMilestones = Array.from(
-    new Set<DiscoveryMilestoneId>([
-      ...state.unlocked_milestones,
-      ...computeUnlockedMilestones(state),
-    ])
-  );
+  const unlockedMilestones = options?.authoritativeOnly
+    ? Array.from(new Set<DiscoveryMilestoneId>(state.unlocked_milestones))
+    : Array.from(
+        new Set<DiscoveryMilestoneId>([
+          ...state.unlocked_milestones,
+          ...computeUnlockedMilestones(state),
+        ])
+      );
 
   return {
     townId: normalizedTown,
@@ -679,7 +688,9 @@ export function computeExplorerSummary(
     townViewedItems,
     townGoalOutlets,
     townProgressPct: Math.min(100, Math.round((townVisitedOutlets / Math.max(1, townGoalOutlets)) * 100)),
-    totalUniqueOutlets: getAllUniqueVisitedOutletIds(state).length,
+    totalUniqueOutlets: options?.authoritativeOnly
+      ? getVerifiedVisitedOutletIds(state).length
+      : getAllUniqueVisitedOutletIds(state).length,
     totalUniqueItems: getAllUniqueViewedItemIds(state).length,
     totalFavourites: state.favourite_merchants.length + state.favourite_products.length,
     passportStamps,

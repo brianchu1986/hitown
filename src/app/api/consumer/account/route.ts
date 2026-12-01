@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { isMissingConsumerSchemaError } from "@/lib/consumer-server";
-import { checkSlidingWindowRateLimit } from "@/lib/rate-limit";
+import { checkSlidingWindowRateLimit, extractClientIp } from "@/lib/rate-limit";
 import {
   authenticateConsumerRequest,
   createSupabaseServiceClient,
@@ -29,19 +29,26 @@ export async function DELETE(request: NextRequest) {
     );
   }
 
+  const clientIp = extractClientIp(request);
+  const ipRate = checkSlidingWindowRateLimit({
+    key: `consumer_delete_ip:${clientIp}`,
+    limit: 10,
+    windowMs: 10 * 60_000,
+  });
   const rate = checkSlidingWindowRateLimit({
     key: `consumer_delete:${auth.user.id}`,
     limit: 5,
     windowMs: 10 * 60_000,
   });
-  if (!rate.allowed) {
+  if (!ipRate.allowed || !rate.allowed) {
+    const retryAfter = Math.max(ipRate.retryAfterSeconds, rate.retryAfterSeconds, 1);
     return NextResponse.json(
       { error: "Too many account deletion requests", code: "RATE_LIMITED" },
       {
         status: 429,
         headers: {
           "Cache-Control": "no-store",
-          "Retry-After": String(rate.retryAfterSeconds),
+          "Retry-After": String(retryAfter),
         },
       }
     );
@@ -87,32 +94,23 @@ export async function DELETE(request: NextRequest) {
 
   if (rpcError) {
     if (isMissingConsumerSchemaError(rpcError)) {
-      // Migration 202612030001 not yet applied — fall back safely to explicit RLS delete
-      // and check error explicitly before proceeding to Auth user deletion.
-      const { error: fallbackDelErr } = await auth.userClient
-        .from("consumer_profiles")
-        .delete()
-        .eq("id", auth.user.id);
-      if (fallbackDelErr && !isMissingConsumerSchemaError(fallbackDelErr)) {
-        return NextResponse.json(
-          {
-            error: "Unable to delete consumer profile data",
-            code: "DATA_DELETE_FAILED",
-            retryable: true,
-          },
-          { status: 503, headers: { "Cache-Control": "no-store" } }
-        );
-      }
-    } else {
       return NextResponse.json(
         {
-          error: "Unable to delete consumer data right now",
-          code: "DATA_DELETE_FAILED",
+          error: "Consumer account deletion migration is not yet applied",
+          code: "SCHEMA_NOT_READY",
           retryable: true,
         },
         { status: 503, headers: { "Cache-Control": "no-store" } }
       );
     }
+    return NextResponse.json(
+      {
+        error: "Unable to delete consumer data right now",
+        code: "DATA_DELETE_FAILED",
+        retryable: true,
+      },
+      { status: 503, headers: { "Cache-Control": "no-store" } }
+    );
   }
 
   // Step 2: Remove Supabase Auth user via service role (treat already-deleted as idempotent)

@@ -17,6 +17,8 @@ import {
   UserRound,
 } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
+import { TurnstileWidget } from "@/components/TurnstileWidget";
+import { isTurnstileConfigured } from "@/lib/turnstile";
 
 type AuthTab = "signin" | "signup" | "magic";
 
@@ -51,6 +53,9 @@ export function AccountSyncSection() {
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const [captchaToken, setCaptchaToken] = useState<string | null>(null);
+  const [turnstileResetKey, setTurnstileResetKey] = useState(0);
+  const turnstileEnabled = isTurnstileConfigured();
 
   useEffect(() => {
     setDisplayNameInput(consumerProfile.display_name || "");
@@ -78,9 +83,17 @@ export function AccountSyncSection() {
       setErrorMsg(a.errorShortPassword);
       return;
     }
+    if (turnstileEnabled && !captchaToken) {
+      setErrorMsg(a.errorCaptchaRequired);
+      return;
+    }
     setBusy(true);
     try {
-      const res = await signInWithEmail({ email, password });
+      const res = await signInWithEmail({
+        email,
+        password,
+        captchaToken: captchaToken ?? undefined,
+      });
       if (!res.ok) {
         setErrorMsg(res.error || a.errorGeneric);
       } else {
@@ -89,6 +102,7 @@ export function AccountSyncSection() {
       }
     } finally {
       setBusy(false);
+      if (turnstileEnabled) setTurnstileResetKey((k) => k + 1);
     }
   };
 
@@ -104,12 +118,17 @@ export function AccountSyncSection() {
       setErrorMsg(a.errorShortPassword);
       return;
     }
+    if (turnstileEnabled && !captchaToken) {
+      setErrorMsg(a.errorCaptchaRequired);
+      return;
+    }
     setBusy(true);
     try {
       const res = await signUpWithEmail({
         email,
         password,
         displayName: displayNameInput || undefined,
+        captchaToken: captchaToken ?? undefined,
       });
       if (!res.ok) {
         setErrorMsg(res.error || a.errorGeneric);
@@ -122,6 +141,7 @@ export function AccountSyncSection() {
       }
     } finally {
       setBusy(false);
+      if (turnstileEnabled) setTurnstileResetKey((k) => k + 1);
     }
   };
 
@@ -133,13 +153,18 @@ export function AccountSyncSection() {
       setErrorMsg(a.errorInvalidEmail);
       return;
     }
+    if (turnstileEnabled && !captchaToken) {
+      setErrorMsg(a.errorCaptchaRequired);
+      return;
+    }
     setBusy(true);
     try {
-      const res = await sendMagicLink(email);
+      const res = await sendMagicLink(email, captchaToken ?? undefined);
       if (!res.ok) setErrorMsg(res.error || a.errorGeneric);
       else setNotice(a.magicLinkSent);
     } finally {
       setBusy(false);
+      if (turnstileEnabled) setTurnstileResetKey((k) => k + 1);
     }
   };
 
@@ -150,13 +175,18 @@ export function AccountSyncSection() {
       setErrorMsg(a.errorInvalidEmail);
       return;
     }
+    if (turnstileEnabled && !captchaToken) {
+      setErrorMsg(a.errorCaptchaRequired);
+      return;
+    }
     setBusy(true);
     try {
-      const res = await sendPasswordReset(email);
+      const res = await sendPasswordReset(email, captchaToken ?? undefined);
       if (!res.ok) setErrorMsg(res.error || a.errorGeneric);
       else setNotice(a.resetPasswordSent);
     } finally {
       setBusy(false);
+      if (turnstileEnabled) setTurnstileResetKey((k) => k + 1);
     }
   };
 
@@ -490,6 +520,7 @@ export function AccountSyncSection() {
                       setAuthTab(tab.id);
                       setErrorMsg(null);
                       setNotice(null);
+                      setCaptchaToken(null);
                     }}
                     className={`min-h-[36px] rounded-lg px-2 py-1.5 text-[11px] font-extrabold transition-all ${
                       authTab === tab.id
@@ -543,6 +574,11 @@ export function AccountSyncSection() {
                       className="w-full rounded-xl bg-white border border-[#003D2B]/15 px-3 py-2.5 text-xs text-[#202520] focus:border-[#FF6500] focus:outline-none"
                     />
                   </div>
+                  <TurnstileWidget
+                    action="signin"
+                    resetKey={turnstileResetKey}
+                    onToken={setCaptchaToken}
+                  />
                   <div className="flex items-center justify-between gap-2 pt-0.5">
                     <button
                       type="button"
@@ -623,6 +659,11 @@ export function AccountSyncSection() {
                       className="w-full rounded-xl bg-white border border-[#003D2B]/15 px-3 py-2.5 text-xs text-[#202520] focus:border-[#FF6500] focus:outline-none"
                     />
                   </div>
+                  <TurnstileWidget
+                    action="signup"
+                    resetKey={turnstileResetKey}
+                    onToken={setCaptchaToken}
+                  />
                   <button
                     type="submit"
                     disabled={busy}
@@ -655,6 +696,11 @@ export function AccountSyncSection() {
                       className="w-full rounded-xl bg-white border border-[#003D2B]/15 px-3 py-2.5 text-xs text-[#202520] focus:border-[#FF6500] focus:outline-none"
                     />
                   </div>
+                  <TurnstileWidget
+                    action="magic_link"
+                    resetKey={turnstileResetKey}
+                    onToken={setCaptchaToken}
+                  />
                   <button
                     type="submit"
                     disabled={busy}

@@ -63,6 +63,7 @@ function hasLikelySupabaseSessionCookie(): boolean {
   if (typeof document === "undefined") return false;
   return document.cookie.includes("sb-");
 }
+import { isTurnstileConfigured } from "@/lib/turnstile";
 import {
   RECENT_TOWNS_STORAGE_KEY,
   recordRecentTown,
@@ -230,13 +231,18 @@ interface AppContextValue {
     email: string;
     password: string;
     displayName?: string;
+    captchaToken?: string;
   }) => Promise<{ ok: boolean; needsEmailConfirm?: boolean; upgraded?: boolean; error?: string }>;
   signInWithEmail: (params: {
     email: string;
     password: string;
+    captchaToken?: string;
   }) => Promise<{ ok: boolean; error?: string }>;
-  sendMagicLink: (email: string) => Promise<{ ok: boolean; error?: string }>;
-  sendPasswordReset: (email: string) => Promise<{ ok: boolean; error?: string }>;
+  sendMagicLink: (email: string, captchaToken?: string) => Promise<{ ok: boolean; error?: string }>;
+  sendPasswordReset: (
+    email: string,
+    captchaToken?: string
+  ) => Promise<{ ok: boolean; error?: string }>;
   updateAccountPassword: (newPassword: string) => Promise<{ ok: boolean; error?: string }>;
   signOutAccount: () => Promise<void>;
   deleteAccountAndData: () => Promise<{ ok: boolean; error?: string }>;
@@ -752,32 +758,42 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
 
   // Lazy anonymous Supabase Auth sign-in (ONLY when a real human triggers a syncable action;
-  // NEVER on passive page loads, bots/crawlers, or when Supabase Anonymous Sign-Ins are disabled).
-  const ensureLazyAnonymousSession = useCallback(async (): Promise<string | null> => {
-    if (accessTokenRef.current) return accessTokenRef.current;
-    if (typeof window === "undefined" || (typeof navigator !== "undefined" && !navigator.onLine)) {
-      return null;
-    }
-    if (!schemaReadyRef.current) return null;
+  // NEVER on passive page loads, bots/crawlers, when Turnstile requires a human token that
+  // hasn't been provided yet, or when Supabase Anonymous Sign-Ins are disabled).
+  const ensureLazyAnonymousSession = useCallback(
+    async (captchaToken?: string): Promise<string | null> => {
+      if (accessTokenRef.current) return accessTokenRef.current;
+      if (typeof window === "undefined" || (typeof navigator !== "undefined" && !navigator.onLine)) {
+        return null;
+      }
+      if (!schemaReadyRef.current) return null;
 
-    const guard = canAttemptAnonymousAuth(window.localStorage, {
-      userAgent: typeof navigator !== "undefined" ? navigator.userAgent : null,
-    });
-    if (!guard.allowed) {
-      return null;
-    }
+      // When Cloudflare Turnstile is configured, avoid unverified background anonymous sign-in
+      // without a fresh captchaToken (prevents burning Supabase Auth CAPTCHA/rate-limit quotas).
+      if (isTurnstileConfigured() && !captchaToken) {
+        return null;
+      }
 
-    const supabase = await loadSupabaseBrowserClient();
-    if (!supabase) return null;
+      const guard = canAttemptAnonymousAuth(window.localStorage, {
+        userAgent: typeof navigator !== "undefined" ? navigator.userAgent : null,
+      });
+      if (!guard.allowed) {
+        return null;
+      }
 
-    if (anonInitInFlightRef.current) {
-      return anonInitInFlightRef.current;
-    }
+      const supabase = await loadSupabaseBrowserClient();
+      if (!supabase) return null;
 
-    const epoch = sessionEpochRef.current;
-    const promise = (async () => {
-      try {
-        const { data, error } = await supabase.auth.signInAnonymously();
+      if (anonInitInFlightRef.current) {
+        return anonInitInFlightRef.current;
+      }
+
+      const epoch = sessionEpochRef.current;
+      const promise = (async () => {
+        try {
+          const { data, error } = await supabase.auth.signInAnonymously(
+            captchaToken ? { options: { captchaToken } } : undefined
+          );
         if (sessionEpochRef.current !== epoch) {
           return null;
         }
@@ -1862,6 +1878,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       email: string;
       password: string;
       displayName?: string;
+      captchaToken?: string;
     }): Promise<{ ok: boolean; needsEmailConfirm?: boolean; upgraded?: boolean; error?: string }> => {
       const supabase = await loadSupabaseBrowserClient();
       if (!supabase) {
@@ -1910,6 +1927,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         password: params.password,
         options: {
           emailRedirectTo,
+          ...(params.captchaToken ? { captchaToken: params.captchaToken } : {}),
           ...(cleanName ? { data: { display_name: cleanName } } : {}),
         },
       });
@@ -1947,6 +1965,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     async (params: {
       email: string;
       password: string;
+      captchaToken?: string;
     }): Promise<{ ok: boolean; error?: string }> => {
       const supabase = await loadSupabaseBrowserClient();
       if (!supabase) {
@@ -1962,6 +1981,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const { data, error } = await supabase.auth.signInWithPassword({
         email: params.email.trim().toLowerCase(),
         password: params.password,
+        ...(params.captchaToken ? { options: { captchaToken: params.captchaToken } } : {}),
       });
       if (error || !data.session?.access_token || !data.user) {
         return { ok: false, error: error?.message || DICTIONARIES[locale].account.errorGeneric };
@@ -2011,7 +2031,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
 
   const sendMagicLink = useCallback(
-    async (email: string): Promise<{ ok: boolean; error?: string }> => {
+    async (email: string, captchaToken?: string): Promise<{ ok: boolean; error?: string }> => {
       const supabase = await loadSupabaseBrowserClient();
       if (!supabase) {
         return { ok: false, error: DICTIONARIES[locale].account.errorGeneric };
@@ -2020,7 +2040,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         typeof window !== "undefined" ? `${window.location.origin}/auth/callback` : undefined;
       const { error } = await supabase.auth.signInWithOtp({
         email: email.trim().toLowerCase(),
-        options: { emailRedirectTo },
+        options: {
+          emailRedirectTo,
+          ...(captchaToken ? { captchaToken } : {}),
+        },
       });
       if (error) return { ok: false, error: error.message };
       return { ok: true };
@@ -2029,7 +2052,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
 
   const sendPasswordReset = useCallback(
-    async (email: string): Promise<{ ok: boolean; error?: string }> => {
+    async (email: string, captchaToken?: string): Promise<{ ok: boolean; error?: string }> => {
       const supabase = await loadSupabaseBrowserClient();
       if (!supabase) {
         return { ok: false, error: DICTIONARIES[locale].account.errorGeneric };
@@ -2040,7 +2063,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           : undefined;
       const { error } = await supabase.auth.resetPasswordForEmail(
         email.trim().toLowerCase(),
-        redirectTo ? { redirectTo } : undefined
+        redirectTo || captchaToken
+          ? {
+              ...(redirectTo ? { redirectTo } : {}),
+              ...(captchaToken ? { captchaToken } : {}),
+            }
+          : undefined
       );
       if (error) return { ok: false, error: error.message };
       return { ok: true };

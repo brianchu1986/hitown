@@ -270,6 +270,7 @@ export interface SyncOpInput {
 }
 
 export interface VerifiedProgressionEvent {
+  operation_id: string;
   event_kind: "verified_outlet_visit" | "verified_item_view" | "verified_favourite";
   town_id: string;
   merchant_id: string;
@@ -444,10 +445,11 @@ export async function verifyMarketplaceExplorationEvents(
       if (merchantId && merchantId !== matchedOutlet.merchantId && merchantId !== outletId) {
         continue;
       }
-      const dedupeKey = `outlet:${matchedOutlet.townId}:${outletId}`;
+      const dedupeKey = `outlet:${op.operation_id}:${matchedOutlet.townId}:${outletId}`;
       if (!seenKeys.has(dedupeKey)) {
         seenKeys.add(dedupeKey);
         verified.push({
+          operation_id: op.operation_id,
           event_kind: "verified_outlet_visit",
           town_id: matchedOutlet.townId,
           merchant_id: matchedOutlet.merchantId,
@@ -473,10 +475,11 @@ export async function verifyMarketplaceExplorationEvents(
       if (!matched) continue;
       if (merchantId && merchantId !== matched.merchantId) continue;
 
-      const dedupeKey = `item:${matched.townId}:${outletId}:${itemId}`;
+      const dedupeKey = `item:${op.operation_id}:${matched.townId}:${outletId}:${itemId}`;
       if (!seenKeys.has(dedupeKey)) {
         seenKeys.add(dedupeKey);
         verified.push({
+          operation_id: op.operation_id,
           event_kind: "verified_item_view",
           town_id: matched.townId,
           merchant_id: matched.merchantId,
@@ -490,10 +493,11 @@ export async function verifyMarketplaceExplorationEvents(
       if (!matchedOutlet) continue;
       if (merchantId && merchantId !== matchedOutlet.merchantId) continue;
 
-      const dedupeKey = `fav_m:${matchedOutlet.merchantId}:${outletId}`;
+      const dedupeKey = `fav_m:${op.operation_id}:${matchedOutlet.merchantId}:${outletId}`;
       if (!seenKeys.has(dedupeKey)) {
         seenKeys.add(dedupeKey);
         verified.push({
+          operation_id: op.operation_id,
           event_kind: "verified_favourite",
           town_id: matchedOutlet.townId,
           merchant_id: matchedOutlet.merchantId,
@@ -519,10 +523,11 @@ export async function verifyMarketplaceExplorationEvents(
       if (!matched) continue;
       if (merchantId && merchantId !== matched.merchantId) continue;
 
-      const dedupeKey = `fav_p:${outletId}:${itemId}`;
+      const dedupeKey = `fav_p:${op.operation_id}:${outletId}:${itemId}`;
       if (!seenKeys.has(dedupeKey)) {
         seenKeys.add(dedupeKey);
         verified.push({
+          operation_id: op.operation_id,
           event_kind: "verified_favourite",
           town_id: matched.townId,
           merchant_id: matched.merchantId,

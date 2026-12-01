@@ -1,7 +1,10 @@
 /**
- * Lightweight sliding-window in-memory rate limiter for consumer sync/auth API endpoints.
+ * Lightweight bounded sliding-window in-memory rate limiter for consumer sync/auth API endpoints.
  * Safe in both Node.js and Cloudflare Workers isolates (no timers or native modules).
+ * Enforces a hard upper bound on tracked bucket keys so high-cardinality floods cannot grow memory.
  */
+
+export const MAX_RATE_LIMIT_BUCKETS = 2000;
 
 interface WindowBucket {
   timestamps: number[];
@@ -18,6 +21,25 @@ function getBucketMap(): Map<string, WindowBucket> {
   return globalRateLimiter.__hitownRateLimits;
 }
 
+/**
+ * Extracts a bounded client IP key from Cloudflare / proxy headers for IP rate limiting.
+ */
+export function extractClientIp(request: Request): string {
+  const cfIp = request.headers.get("cf-connecting-ip")?.trim();
+  if (cfIp && cfIp.length <= 64) return cfIp;
+
+  const forwarded = request.headers.get("x-forwarded-for");
+  if (forwarded) {
+    const first = forwarded.split(",")[0]?.trim();
+    if (first && first.length <= 64) return first;
+  }
+
+  const realIp = request.headers.get("x-real-ip")?.trim();
+  if (realIp && realIp.length <= 64) return realIp;
+
+  return "unknown";
+}
+
 export function checkSlidingWindowRateLimit(params: {
   key: string;
   limit: number;
@@ -27,11 +49,16 @@ export function checkSlidingWindowRateLimit(params: {
   const now = params.nowMs ?? Date.now();
   const buckets = getBucketMap();
 
-  // Bound map size to avoid memory growth in long-lived isolates
-  if (buckets.size > 2000) {
+  // Bound map size strictly: first prune expired buckets, then evict oldest FIFO if still over cap
+  if (buckets.size >= MAX_RATE_LIMIT_BUCKETS) {
     for (const [k, b] of buckets.entries()) {
       const fresh = b.timestamps.filter((t) => now - t < params.windowMs);
       if (fresh.length === 0) buckets.delete(k);
+    }
+    while (buckets.size >= MAX_RATE_LIMIT_BUCKETS) {
+      const oldestKey = buckets.keys().next().value;
+      if (oldestKey === undefined) break;
+      buckets.delete(oldestKey);
     }
   }
 

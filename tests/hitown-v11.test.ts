@@ -112,7 +112,13 @@ import {
   resolveSafeAuthRedirect,
   verifyMarketplaceExplorationEvents,
 } from "@/lib/consumer-server";
-import { checkSlidingWindowRateLimit, resetRateLimitsForTests } from "@/lib/rate-limit";
+import {
+  checkSlidingWindowRateLimit,
+  extractClientIp,
+  MAX_RATE_LIMIT_BUCKETS,
+  resetRateLimitsForTests,
+} from "@/lib/rate-limit";
+import { verifyTurnstileTokenServer } from "@/lib/turnstile";
 import { recordRecentTown, requiresCartClearOnTownSwitch } from "@/lib/town-switch";
 import {
   applyInquiryStatusUpdate,
@@ -2808,5 +2814,115 @@ describe("HT-M10B Customer Sync, Auth & Gamification Security Hardening", () => 
     const userARestored = loadPendingSyncQueue(storage, "user_a");
     assert.equal(userARestored.length, 1);
     assert.equal(userARestored[0].payload?.merchant_id, "m_a");
+  });
+});
+
+describe("HT-M10C Turnstile Verification, Bounded Rate Limits & Legacy Isolation", () => {
+  it("enforces fail-closed Cloudflare Turnstile Siteverify (success, action, and approved hostname)", async () => {
+    const allowedHostnames = ["hitown-pwa.brianchu1986.workers.dev"];
+
+    // Missing token / missing secret fail closed
+    assert.equal(
+      (await verifyTurnstileTokenServer({ token: "", expectedAction: "signup", secretKey: "sec", allowedHostnames })).reason,
+      "missing_token"
+    );
+    assert.equal(
+      (await verifyTurnstileTokenServer({ token: "tok", expectedAction: "signup", secretKey: "", allowedHostnames })).reason,
+      "not_configured"
+    );
+
+    // Action mismatch rejected
+    const wrongAction = await verifyTurnstileTokenServer({
+      token: "valid_tok",
+      expectedAction: "signup",
+      secretKey: "sec",
+      allowedHostnames,
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({ success: true, action: "signin", hostname: "hitown-pwa.brianchu1986.workers.dev" }),
+          { status: 200 }
+        ),
+    });
+    assert.equal(wrongAction.ok, false);
+    assert.equal(wrongAction.reason, "action_mismatch");
+
+    // Localhost or external hostname rejected in production allowlist
+    const wrongHost = await verifyTurnstileTokenServer({
+      token: "valid_tok",
+      expectedAction: "signup",
+      secretKey: "sec",
+      allowedHostnames,
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({ success: true, action: "signup", hostname: "localhost" }),
+          { status: 200 }
+        ),
+    });
+    assert.equal(wrongHost.ok, false);
+    assert.equal(wrongHost.reason, "hostname_mismatch");
+
+    // Network/upstream failure fails closed
+    const netFail = await verifyTurnstileTokenServer({
+      token: "valid_tok",
+      expectedAction: "signup",
+      secretKey: "sec",
+      allowedHostnames,
+      fetchFn: async () => new Response("err", { status: 502 }),
+    });
+    assert.equal(netFail.ok, false);
+    assert.equal(netFail.reason, "upstream_error");
+
+    // Valid token + exact action + approved hostname passes
+    const valid = await verifyTurnstileTokenServer({
+      token: "valid_tok",
+      expectedAction: "signup",
+      clientIp: "203.0.113.10",
+      secretKey: "sec",
+      allowedHostnames,
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({ success: true, action: "signup", hostname: "hitown-pwa.brianchu1986.workers.dev" }),
+          { status: 200 }
+        ),
+    });
+    assert.equal(valid.ok, true);
+  });
+
+  it("extracts client IP safely, caps rate-limit bucket cardinality, keeps legacy localStorage separate from achievements, and preserves EN/BM/ZH captcha copy", () => {
+    const reqCf = new Request("https://hitown.my/api/consumer/sync", {
+      headers: { "cf-connecting-ip": "198.51.100.7", "x-forwarded-for": "10.0.0.1" },
+    });
+    assert.equal(extractClientIp(reqCf), "198.51.100.7");
+
+    const reqXff = new Request("https://hitown.my/api/consumer/sync", {
+      headers: { "x-forwarded-for": "198.51.100.8, 10.0.0.1" },
+    });
+    assert.equal(extractClientIp(reqXff), "198.51.100.8");
+
+    resetRateLimitsForTests();
+    for (let i = 0; i < MAX_RATE_LIMIT_BUCKETS + 50; i++) {
+      const r = checkSlidingWindowRateLimit({ key: `flood_${i}`, limit: 5, windowMs: 60_000, nowMs: 10_000 });
+      assert.equal(r.allowed, true);
+    }
+
+    // Legacy localStorage history MUST NOT unlock milestones or pollute authoritative-only summary
+    const map = new Map<string, string>();
+    const storage: StorageLike = {
+      getItem: (k) => (map.has(k) ? map.get(k)! : null),
+      setItem: (k, v) => void map.set(k, v),
+      removeItem: (k) => void map.delete(k),
+    };
+    storage.setItem(LEGACY_VISITED_OUTLETS_KEY, JSON.stringify(["leg_1", "leg_2", "leg_3", "leg_4", "leg_5"]));
+    const imported = loadPersonalizationState(storage, { defaultTownId: "batu_pahat" });
+    assert.deepEqual(imported.unlocked_milestones, []);
+    const authSummary = computeExplorerSummary(imported, "batu_pahat", BASELINE_MALAYSIA_TOWNS, 5, {
+      authoritativeOnly: true,
+    });
+    assert.equal(authSummary.totalUniqueOutlets, 0);
+    assert.deepEqual(authSummary.unlockedMilestones, []);
+
+    for (const locale of ["en", "bm", "zh"] as const) {
+      assert.ok(DICTIONARIES[locale].account.errorCaptchaRequired.length > 0);
+    }
   });
 });

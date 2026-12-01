@@ -83,6 +83,7 @@ export default function MePage() {
     toggleFavouriteProduct,
     clearBrowsingHistory,
     clearPersonalizationData,
+    authUser,
     consumerProfile,
     updateConsumerProfile,
     t,
@@ -310,14 +311,23 @@ export default function MePage() {
   ]);
 
   const explorerSummary = useMemo(
-    () => computeExplorerSummary(personalization, activeTown.id, towns, 5),
-    [personalization, activeTown.id, towns]
+    () =>
+      computeExplorerSummary(personalization, activeTown.id, towns, 5, {
+        authoritativeOnly: Boolean(authUser),
+      }),
+    [personalization, activeTown.id, towns, authUser]
   );
 
-  const explorerProgression = useMemo(
-    () => computeExplorerProgression(personalization),
-    [personalization]
-  );
+  const explorerProgression = useMemo(() => {
+    const localProg = computeExplorerProgression(personalization);
+    if (!authUser) return localProg;
+    return {
+      ...localProg,
+      xp: consumerProfile.explorer_xp,
+      level: consumerProfile.explorer_level,
+      unlockedMilestones: personalization.unlocked_milestones,
+    };
+  }, [authUser, consumerProfile.explorer_xp, consumerProfile.explorer_level, personalization]);
 
   const handleClearInquiries = () => {
     clearGuestInquiries();

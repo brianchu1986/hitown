@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { isMissingConsumerSchemaError } from "@/lib/consumer-server";
-import { checkSlidingWindowRateLimit } from "@/lib/rate-limit";
+import { checkSlidingWindowRateLimit, extractClientIp } from "@/lib/rate-limit";
 import {
   authenticateConsumerRequest,
   createSupabaseServiceClient,
@@ -40,19 +40,26 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  const clientIp = extractClientIp(request);
+  const ipRate = checkSlidingWindowRateLimit({
+    key: `consumer_merge_ip:${clientIp}`,
+    limit: 20,
+    windowMs: 10 * 60_000,
+  });
   const rate = checkSlidingWindowRateLimit({
     key: `consumer_merge:${targetAuth.user.id}`,
     limit: 10,
     windowMs: 10 * 60_000,
   });
-  if (!rate.allowed) {
+  if (!ipRate.allowed || !rate.allowed) {
+    const retryAfter = Math.max(ipRate.retryAfterSeconds, rate.retryAfterSeconds, 1);
     return NextResponse.json(
       { error: "Too many merge attempts", code: "RATE_LIMITED" },
       {
         status: 429,
         headers: {
           "Cache-Control": "no-store",
-          "Retry-After": String(rate.retryAfterSeconds),
+          "Retry-After": String(retryAfter),
         },
       }
     );

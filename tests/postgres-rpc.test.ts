@@ -38,6 +38,7 @@ const MIGRATION_FILES = [
   "supabase/migrations/202612010001_nationwide_marketplace_config.sql",
   "supabase/migrations/202612020001_customer_identity_sync_gamification.sql",
   "supabase/migrations/202612030001_customer_sync_security_hardening.sql",
+  "supabase/migrations/202612030002_ht_m10c_security_lock.sql",
 ];
 
 async function createMigratedPostgres(): Promise<PGlite> {
@@ -1393,18 +1394,13 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
     assert.deepEqual(recoveredFromPg.categories, []);
   });
 
-  it("enforces HT-M10/HT-M10B 74-town FK alignment, strict RLS + tamper guards, atomic op-based sync RPC, replay-safe merge RPC, and account deletion RPC", async () => {
-    // 1. Re-running HT-M10 & HT-M10B migrations is 100% idempotent
-    const m10Sql = fs.readFileSync(
-      path.join(process.cwd(), "supabase/migrations/202612020001_customer_identity_sync_gamification.sql"),
+  it("enforces HT-M10/HT-M10B/HT-M10C 74-town FK alignment, SELECT-only client lock, operation-bound anti-replay progression, transactional rollout, merge & delete RPCs", async () => {
+    // 1. Execute the exact single-transaction SQL Editor rollout script (`BEGIN; ... COMMIT;`) to prove idempotency
+    const rolloutSql = fs.readFileSync(
+      path.join(process.cwd(), "supabase/rollouts/ht_m10_production_activation.sql"),
       "utf8"
     );
-    await db.exec(m10Sql);
-    const m10bSql = fs.readFileSync(
-      path.join(process.cwd(), "supabase/migrations/202612030001_customer_sync_security_hardening.sql"),
-      "utf8"
-    );
-    await db.exec(m10bSql);
+    await db.exec(rolloutSql);
 
     // 2. All 74 starter Malaysian towns exist without altering batu_pahat active status
     const townsCountRes = await db.query<{ cnt: string }>(`select count(*)::text as cnt from public.towns`);
@@ -1454,38 +1450,37 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
       await db.exec(`rollback;`);
     }
 
-    // 5. Verify authenticated clients are BLOCKED from direct writes to authoritative gamification/sync tables
-    //    and BLOCKED from tampering with explorer_xp / explorer_level / cart_revision on consumer_profiles
+    // 5. Bootstrap User A profile via service_role-only `hitown_ensure_consumer_profile` RPC
+    const ensuredA = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_ensure_consumer_profile($1, true, null, 'Guest Explorer') as res`,
+      [userA]
+    );
+    assert.equal(ensuredA.rows[0].res.id, userA);
+    assert.equal(ensuredA.rows[0].res.explorer_xp, 0);
+
+    // 6. Verify authenticated clients are BLOCKED from ALL direct INSERT/UPDATE/DELETE mutations
+    //    on `consumer_profiles` AND ALL 6 sync-managed tables + authoritative progression tables
     await db.exec(`
       begin;
       set local role authenticated;
       select set_config('request.jwt.claim.sub', '${userA}', true);
     `);
 
-    // Normal profile creation with default XP=0, level=1, cart_revision=0 succeeds under RLS
-    await db.exec(`
-      insert into public.consumer_profiles (id, display_name, preferred_town_id, preferred_locale, is_anonymous)
-      values ('${userA}', 'Guest Explorer', 'batu_pahat', 'bm', true);
-    `);
+    // Authenticated user CAN read own profile under RLS
+    const selfRead = await db.query(`select id, display_name from public.consumer_profiles where id = '${userA}'`);
+    assert.equal(selfRead.rows.length, 1);
 
-    // Direct tampering with explorer_xp / explorer_level MUST be blocked by trigger (42501)
-    await db.exec(`savepoint sp_tamper_xp;`);
-    await assert.rejects(
-      () => db.exec(`update public.consumer_profiles set explorer_xp = 9999, explorer_level = 6 where id = '${userA}';`),
-      /server-authoritative progression columns is forbidden/i
-    );
-    await db.exec(`rollback to savepoint sp_tamper_xp;`);
-
-    // Direct tampering with cart_revision MUST be blocked by trigger
-    await db.exec(`savepoint sp_tamper_rev;`);
-    await assert.rejects(
-      () => db.exec(`update public.consumer_profiles set cart_revision = 42 where id = '${userA}';`),
-      /server-authoritative progression columns is forbidden/i
-    );
-    await db.exec(`rollback to savepoint sp_tamper_rev;`);
-
-    // Direct authenticated writes to authoritative gamification & sync tables MUST fail permission denied
     for (const stmt of [
+      `insert into public.consumer_profiles (id, display_name, preferred_town_id, preferred_locale, is_anonymous) values ('${userA}', 'Spoof', 'batu_pahat', 'en', false)`,
+      `update public.consumer_profiles set explorer_xp = 9999, explorer_level = 6 where id = '${userA}'`,
+      `update public.consumer_profiles set display_name = 'DirectEdit' where id = '${userA}'`,
+      `delete from public.consumer_profiles where id = '${userA}'`,
+      `insert into public.consumer_favourite_merchants (consumer_id, merchant_id, outlet_id, town_id) values ('${userA}', 'm_direct', 'o_direct', 'batu_pahat')`,
+      `insert into public.consumer_favourite_products (consumer_id, item_id, merchant_id, outlet_id, town_id) values ('${userA}', 'i_direct', 'm_direct', 'o_direct', 'batu_pahat')`,
+      `insert into public.consumer_recent_outlets (consumer_id, merchant_id, outlet_id, town_id) values ('${userA}', 'm_direct', 'o_direct', 'batu_pahat')`,
+      `insert into public.consumer_recent_products (consumer_id, item_id, merchant_id, outlet_id, town_id) values ('${userA}', 'i_direct', 'm_direct', 'o_direct', 'batu_pahat')`,
+      `insert into public.consumer_carts (consumer_id, merchant_id, merchant_name, outlet_id, outlet_name, town_id) values ('${userA}', 'm_direct', 'Direct', 'o_direct', 'Direct', 'batu_pahat')`,
+      `insert into public.consumer_cart_items (consumer_id, cart_line_id, product_id, product_name, unit_price_sen, quantity) values ('${userA}', 'line1', 'p1', '{}'::jsonb, 100, 1)`,
       `insert into public.consumer_town_explorer (consumer_id, town_id, visited_outlet_ids) values ('${userA}', 'batu_pahat', array['fake_1']::text[])`,
       `insert into public.consumer_achievements (consumer_id, milestone_id, xp_awarded) values ('${userA}', 'first_spot', 25)`,
       `insert into public.consumer_sync_operations (consumer_id, operation_id, op_type, client_timestamp) values ('${userA}', 'op_spoof', 'fav_merchant_add', now())`,
@@ -1494,12 +1489,13 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
       `select * from public.consumer_merged_accounts`,
     ]) {
       await db.exec(`savepoint sp_auth_deny;`);
-      await assert.rejects(() => db.exec(stmt), /permission denied/i);
+      await assert.rejects(() => db.exec(stmt), /permission denied/i, `Expected permission denied for: ${stmt}`);
       await db.exec(`rollback to savepoint sp_auth_deny;`);
     }
 
-    // Authenticated users MUST be denied direct execution of ALL service_role RPCs
+    // Authenticated users MUST be denied direct execution of ALL 5 service_role RPCs
     for (const rpcSql of [
+      `select public.hitown_ensure_consumer_profile('${userA}', true, null, null)`,
       `select public.hitown_apply_consumer_sync_batch('${userA}', true, null, '[]'::jsonb, '[]'::jsonb)`,
       `select public.hitown_recompute_consumer_progression('${userA}')`,
       `select public.hitown_merge_consumer_account('${userA}', '${userB}')`,
@@ -1509,20 +1505,30 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
       await assert.rejects(() => db.query(rpcSql), /permission denied/i);
       await db.exec(`rollback to savepoint sp_rpc_deny;`);
     }
+    await db.exec(`commit;`);
 
-    // Invalid town_id MUST fail FK constraint against public.towns(id)
-    await db.exec(`savepoint sp_fk;`);
+    // Invalid town_id inside service_role batch MUST fail FK constraint and roll back entire batch
     await assert.rejects(
       () =>
-        db.exec(`
-          insert into public.consumer_favourite_merchants (consumer_id, merchant_id, outlet_id, town_id)
-          values ('${userA}', 'm_bad', 'out_bad', 'nonexistent_town_999');
-        `),
+        db.query(
+          `select public.hitown_apply_consumer_sync_batch($1, true, null, $2::jsonb, '[]'::jsonb)`,
+          [
+            userA,
+            JSON.stringify([
+              {
+                operation_id: "op_fk_bad_town",
+                op_type: "fav_merchant_add",
+                client_timestamp: "2026-12-03T00:59:00Z",
+                payload: { merchant_id: "m_bad", outlet_id: "out_bad", town_id: "nonexistent_town_999" },
+                payload_hash: "h_bad_fk",
+              },
+            ]),
+          ]
+        ),
       /foreign key constraint/i
     );
-    await db.exec(`rollback to savepoint sp_fk; commit;`);
 
-    // 6. Execute atomic service_role `hitown_apply_consumer_sync_batch` for User A
+    // 7. Execute atomic service_role `hitown_apply_consumer_sync_batch` for User A with operation-bound verified events
     const batch1Ops = [
       {
         operation_id: "op_a_fav_m1",
@@ -1544,6 +1550,13 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
         client_timestamp: "2026-12-03T01:02:00Z",
         payload: { merchant_id: "m_pg_test_01", outlet_id: "out_pg_test_01", town_id: "batu_pahat" },
         payload_hash: "hash_a_recent_1",
+      },
+      {
+        operation_id: "op_a_recent_item_1",
+        op_type: "recent_product_add",
+        client_timestamp: "2026-12-03T01:02:30Z",
+        payload: { item_id: "itm_1", merchant_id: "m_pg_test_01", outlet_id: "out_pg_test_01", town_id: "batu_pahat" },
+        payload_hash: "hash_a_recent_item_1",
       },
       {
         operation_id: "op_a_cart_1",
@@ -1581,6 +1594,7 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
     ];
     const batch1Verified = [
       {
+        operation_id: "op_a_recent_1",
         event_kind: "verified_outlet_visit",
         town_id: "batu_pahat",
         merchant_id: "m_pg_test_01",
@@ -1588,12 +1602,22 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
         observed_at: "2026-12-03T01:02:00Z",
       },
       {
+        operation_id: "op_a_recent_item_1",
         event_kind: "verified_item_view",
         town_id: "batu_pahat",
         merchant_id: "m_pg_test_01",
         outlet_id: "out_pg_test_01",
         item_id: "itm_1",
         observed_at: "2026-12-03T01:02:30Z",
+      },
+      // Unlinked verified event without a matching applied operation_id MUST be ignored!
+      {
+        operation_id: "op_not_in_applied_batch",
+        event_kind: "verified_outlet_visit",
+        town_id: "ipoh",
+        merchant_id: "m_ghost",
+        outlet_id: "out_ghost",
+        observed_at: "2026-12-03T01:02:45Z",
       },
     ];
 
@@ -1606,13 +1630,14 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
       "op_a_fav_m1",
       "op_a_fav_p1",
       "op_a_recent_1",
+      "op_a_recent_item_1",
       "op_a_cart_1",
     ]);
     assert.equal(syncRes1.rows[0].res.cart_revision, 1);
-    // Verified outlet visit unlocked `first_spot` (25 XP) + 1 town stamp (15 XP) = 40 XP
+    // Only Batu Pahat verified visit counted (`first_spot` 25 XP + 1 town stamp 15 XP = 40 XP); unlinked Ipoh event ignored!
     assert.equal(syncRes1.rows[0].res.explorer_xp, 40);
 
-    // 7. Exact duplicate replay MUST be idempotent (`duplicate_op_ids`, zero side effects)
+    // 8. Exact duplicate replay MUST be idempotent (`duplicate_op_ids`, zero side effects)
     const replayRes = await db.query<{ res: Record<string, unknown> }>(
       `select public.hitown_apply_consumer_sync_batch($1, true, null, $2::jsonb, '[]'::jsonb) as res`,
       [userA, JSON.stringify([batch1Ops[0]])]
@@ -1620,7 +1645,7 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
     assert.deepEqual(replayRes.rows[0].res.duplicate_op_ids, ["op_a_fav_m1"]);
     assert.deepEqual(replayRes.rows[0].res.applied_op_ids, []);
 
-    // 8. Conflicting reuse of an `operation_id` with a DIFFERENT payload_hash MUST reject & roll back entire batch
+    // 9. Conflicting reuse of an `operation_id` with a DIFFERENT payload_hash MUST reject & roll back entire batch
     await assert.rejects(
       () =>
         db.query(
@@ -1653,7 +1678,7 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
     );
     assert.equal(rolledBackRow.rows.length, 0, "Conflicting batch must roll back earlier ops atomically");
 
-    // 9. Stale offline `cart_clear` with outdated expected_revision MUST raise `cart_revision_conflict`
+    // 10. Stale offline `cart_clear` with outdated expected_revision MUST raise `cart_revision_conflict`
     await assert.rejects(
       () =>
         db.query(
@@ -1674,9 +1699,9 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
       /cart_revision_conflict:0:1/i
     );
 
-    // 10. Tombstones & Clear Watermarks: stale offline add MUST NEVER resurrect removed favourite or cleared history
+    // 11. Tombstones & Clear Watermarks: stale offline add MUST NEVER resurrect removed favourite, cleared history, OR earn progression
     const removeAndStaleAddRes = await db.query<{ res: Record<string, unknown> }>(
-      `select public.hitown_apply_consumer_sync_batch($1, true, null, $2::jsonb, '[]'::jsonb) as res`,
+      `select public.hitown_apply_consumer_sync_batch($1, true, null, $2::jsonb, $3::jsonb) as res`,
       [
         userA,
         JSON.stringify([
@@ -1705,8 +1730,18 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
             operation_id: "op_stale_recent",
             op_type: "recent_outlet_add",
             client_timestamp: "2026-12-03T02:05:00Z",
-            payload: { merchant_id: "m_old", outlet_id: "out_old", town_id: "batu_pahat" },
+            payload: { merchant_id: "m_old", outlet_id: "out_old", town_id: "ipoh" },
             payload_hash: "hash_stale_recent",
+          },
+        ]),
+        JSON.stringify([
+          {
+            operation_id: "op_stale_recent",
+            event_kind: "verified_outlet_visit",
+            town_id: "ipoh",
+            merchant_id: "m_old",
+            outlet_id: "out_old",
+            observed_at: "2026-12-03T02:05:00Z",
           },
         ]),
       ]
@@ -1715,6 +1750,8 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
       "op_stale_add_m2",
       "op_stale_recent",
     ]);
+    // Stale `op_stale_recent` was ignored -> MUST NOT award Ipoh town stamp or XP (still 40 XP)!
+    assert.equal(removeAndStaleAddRes.rows[0].res.explorer_xp, 40);
     const tombstoneRow = await db.query<{ deleted_at: string | null }>(
       `select deleted_at from public.consumer_favourite_merchants where consumer_id = $1 and merchant_id = 'm_tombstone'`,
       [userA]
@@ -1726,7 +1763,7 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
     );
     assert.equal(recentsAfterClear.rows.length, 0, "Stale offline view must NOT resurrect cleared history");
 
-    // 11. Unverified fabricated favourites/visits (empty p_verified_events) MUST grant ZERO XP / milestones
+    // 12. Personalization reset anti-replay + unverified 0-XP check on User C
     const unverifiedRes = await db.query<{ res: Record<string, unknown> }>(
       `select public.hitown_apply_consumer_sync_batch($1, false, 'userc@example.com', $2::jsonb, '[]'::jsonb) as res`,
       [
@@ -1766,7 +1803,71 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
     assert.equal(unverifiedRes.rows[0].res.explorer_xp, 0, "Unverified/fabricated entities must earn 0 XP");
     assert.deepEqual(unverifiedRes.rows[0].res.unlocked_milestones, []);
 
-    // 12. As authenticated User B, verify strict cross-user RLS isolation (0 rows visible & write blocked)
+    // User C gets a verified visit, resets personalization, then attempts to replay pre-reset verified event -> MUST stay 0 XP!
+    const cVerifiedBeforeReset = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_apply_consumer_sync_batch($1, false, 'userc@example.com', $2::jsonb, $3::jsonb) as res`,
+      [
+        userC,
+        JSON.stringify([
+          {
+            operation_id: "op_c_real_1",
+            op_type: "recent_outlet_add",
+            client_timestamp: "2026-12-03T03:10:00Z",
+            payload: { merchant_id: "m_c", outlet_id: "out_c", town_id: "batu_pahat" },
+            payload_hash: "hc_r1",
+          },
+        ]),
+        JSON.stringify([
+          {
+            operation_id: "op_c_real_1",
+            event_kind: "verified_outlet_visit",
+            town_id: "batu_pahat",
+            merchant_id: "m_c",
+            outlet_id: "out_c",
+            observed_at: "2026-12-03T03:10:00Z",
+          },
+        ]),
+      ]
+    );
+    assert.equal(cVerifiedBeforeReset.rows[0].res.explorer_xp, 40);
+
+    const cAfterResetAndReplay = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_apply_consumer_sync_batch($1, false, 'userc@example.com', $2::jsonb, $3::jsonb) as res`,
+      [
+        userC,
+        JSON.stringify([
+          {
+            operation_id: "op_c_reset",
+            op_type: "clear_personalization",
+            client_timestamp: "2026-12-03T03:20:00Z",
+            payload: {},
+            payload_hash: "hc_reset",
+          },
+          {
+            operation_id: "op_c_old_replay",
+            op_type: "recent_outlet_add",
+            client_timestamp: "2026-12-03T03:15:00Z",
+            payload: { merchant_id: "m_c", outlet_id: "out_c", town_id: "batu_pahat" },
+            payload_hash: "hc_old_replay",
+          },
+        ]),
+        JSON.stringify([
+          {
+            operation_id: "op_c_old_replay",
+            event_kind: "verified_outlet_visit",
+            town_id: "batu_pahat",
+            merchant_id: "m_c",
+            outlet_id: "out_c",
+            observed_at: "2026-12-03T03:15:00Z",
+          },
+        ]),
+      ]
+    );
+    assert.equal(cAfterResetAndReplay.rows[0].res.explorer_xp, 0, "Pre-reset replay must NEVER restore XP");
+    assert.deepEqual(cAfterResetAndReplay.rows[0].res.unlocked_milestones, []);
+    assert.deepEqual(cAfterResetAndReplay.rows[0].res.stale_op_ids, ["op_c_old_replay"]);
+
+    // 13. As authenticated User B, verify strict cross-user RLS isolation (0 rows visible)
     await db.exec(`
       begin;
       set local role authenticated;
@@ -1778,18 +1879,7 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
     assert.equal(bReadAFavs.rows.length, 0);
     const bReadACart = await db.query(`select * from public.consumer_carts`);
     assert.equal(bReadACart.rows.length, 0);
-
-    // User B cannot insert a row claiming consumer_id = userA
-    await db.exec(`savepoint sp_rls_ins;`);
-    await assert.rejects(
-      () =>
-        db.exec(`
-          insert into public.consumer_favourite_merchants (consumer_id, merchant_id, outlet_id, town_id)
-          values ('${userA}', 'm_spoof', 'out_spoof', 'batu_pahat');
-        `),
-      /row-level security/i
-    );
-    await db.exec(`rollback to savepoint sp_rls_ins; commit;`);
+    await db.exec(`commit;`);
 
     // Create User B's profile & verified town stamp in batu_pahat (different outlet) via service_role RPC
     await db.query(
@@ -1804,9 +1894,17 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
             payload: { display_name: "Verified User", preferred_town_id: "ipoh", preferred_locale: "en" },
             payload_hash: "hb_prof",
           },
+          {
+            operation_id: "op_b_visit",
+            op_type: "recent_outlet_add",
+            client_timestamp: "2026-12-03T01:00:00Z",
+            payload: { merchant_id: "m_b", outlet_id: "out_existing_b", town_id: "batu_pahat" },
+            payload_hash: "hb_visit",
+          },
         ]),
         JSON.stringify([
           {
+            operation_id: "op_b_visit",
             event_kind: "verified_outlet_visit",
             town_id: "batu_pahat",
             merchant_id: "m_b",
@@ -1832,7 +1930,7 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
       );
     `);
 
-    // 13. Execute atomic guest-to-permanent merge RPC as service_role
+    // 14. Execute atomic guest-to-permanent merge RPC as service_role
     const mergeRes = await db.query<{ res: Record<string, unknown> }>(
       `select public.hitown_merge_consumer_account($1, $2) as res`,
       [userA, userB]
@@ -1853,11 +1951,19 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
     );
     assert.equal(mergeElsewhere.rows[0].res.outcome, "already_merged_elsewhere");
 
-    // Merged anonymous account MUST be blocked from replaying old activity via sync RPC
+    // Merged anonymous account MUST be blocked from replaying via BOTH sync AND ensure_profile RPCs
     await assert.rejects(
       () =>
         db.query(
           `select public.hitown_apply_consumer_sync_batch($1, true, null, '[]'::jsonb, '[]'::jsonb)`,
+          [userA]
+        ),
+      /consumer_account_merged/i
+    );
+    await assert.rejects(
+      () =>
+        db.query(
+          `select public.hitown_ensure_consumer_profile($1, true, null, null)`,
           [userA]
         ),
       /consumer_account_merged/i
@@ -1886,7 +1992,7 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
     );
     assert.equal(inqOwnerAfter.rows[0].consumer_id, userB);
 
-    // 14. Atomic account deletion RPC: cascades all consumer tables while preserving inquiry with consumer_id = NULL
+    // 15. Atomic account deletion RPC: cascades all consumer tables while preserving inquiry with consumer_id = NULL
     const delRes = await db.query<{ res: Record<string, unknown> }>(
       `select public.hitown_delete_consumer_account($1) as res`,
       [userB]

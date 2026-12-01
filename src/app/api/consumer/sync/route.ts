@@ -27,7 +27,7 @@ import {
   type TownExplorerRecord,
 } from "@/lib/personalization";
 import { normalizeTownId } from "@/lib/pricing";
-import { checkSlidingWindowRateLimit } from "@/lib/rate-limit";
+import { checkSlidingWindowRateLimit, extractClientIp } from "@/lib/rate-limit";
 import {
   authenticateConsumerRequest,
   createSupabaseServiceClient,
@@ -101,10 +101,12 @@ const syncPostBodySchema = z.object({
 
 async function loadCloudSnapshot(
   userClient: SupabaseClient,
+  serviceClient: SupabaseClient | null,
   user: User
 ): Promise<{
   snapshot: ConsumerCloudSnapshot | null;
   schemaReady: boolean;
+  mergedAccount?: boolean;
   errorMessage?: string;
 }> {
   const userId = user.id;
@@ -129,38 +131,54 @@ async function loadCloudSnapshot(
 
   let profileRow = existingProfile;
   if (!profileRow) {
+    if (!serviceClient) {
+      return {
+        snapshot: null,
+        schemaReady: true,
+        errorMessage: "Consumer sync service temporarily unavailable",
+      };
+    }
     const defaultMetaName =
       typeof user.user_metadata?.display_name === "string" &&
       user.user_metadata.display_name.trim()
         ? user.user_metadata.display_name.trim().slice(0, 80)
         : null;
-    const { data: inserted, error: insertErr } = await userClient
-      .from("consumer_profiles")
-      .upsert(
-        {
-          id: userId,
-          display_name: defaultMetaName,
-          email: userEmail,
-          preferred_town_id: "batu_pahat",
-          preferred_locale: "en",
-          recent_town_ids: ["batu_pahat"],
-          is_anonymous: isAnonymous,
-          last_synced_at: nowIso,
-        },
-        { onConflict: "id" }
-      )
-      .select(
-        "id, display_name, email, preferred_town_id, preferred_locale, recent_town_ids, notification_preferences, is_anonymous, explorer_xp, explorer_level, cart_revision, last_synced_at"
-      )
-      .single();
 
-    if (insertErr) {
-      if (isMissingConsumerSchemaError(insertErr)) {
+    // Bootstrap profile strictly via service_role-only RPC (direct authenticated INSERT is revoked in HT-M10C)
+    const { data: ensured, error: ensureErr } = await serviceClient.rpc(
+      "hitown_ensure_consumer_profile",
+      {
+        p_consumer_id: userId,
+        p_is_anonymous: isAnonymous,
+        p_email: userEmail,
+        p_display_name: defaultMetaName,
+      }
+    );
+
+    if (ensureErr) {
+      if (isMissingConsumerSchemaError(ensureErr)) {
         return { snapshot: null, schemaReady: false };
       }
-      return { snapshot: null, schemaReady: true, errorMessage: insertErr.message };
+      if ((ensureErr.message || "").includes("consumer_account_merged")) {
+        return { snapshot: null, schemaReady: true, mergedAccount: true };
+      }
+      return { snapshot: null, schemaReady: true, errorMessage: ensureErr.message };
     }
-    profileRow = inserted;
+    if (!ensured || typeof ensured !== "object") {
+      return {
+        snapshot: null,
+        schemaReady: true,
+        errorMessage: "Unable to initialize consumer profile",
+      };
+    }
+    profileRow = ensured as NonNullable<typeof existingProfile>;
+  }
+  if (!profileRow) {
+    return {
+      snapshot: null,
+      schemaReady: true,
+      errorMessage: "Unable to load consumer profile",
+    };
   }
 
   const [
@@ -403,19 +421,26 @@ export async function GET(request: NextRequest) {
     );
   }
 
+  const clientIp = extractClientIp(request);
+  const ipRate = checkSlidingWindowRateLimit({
+    key: `consumer_sync_get_ip:${clientIp}`,
+    limit: 120,
+    windowMs: 60_000,
+  });
   const rate = checkSlidingWindowRateLimit({
     key: `consumer_sync_get:${auth.user.id}`,
     limit: 60,
     windowMs: 60_000,
   });
-  if (!rate.allowed) {
+  if (!ipRate.allowed || !rate.allowed) {
+    const retryAfter = Math.max(ipRate.retryAfterSeconds, rate.retryAfterSeconds, 1);
     return NextResponse.json(
       { error: "Too many sync requests", code: "RATE_LIMITED" },
       {
         status: 429,
         headers: {
           "Cache-Control": "no-store",
-          "Retry-After": String(rate.retryAfterSeconds),
+          "Retry-After": String(retryAfter),
         },
       }
     );
@@ -424,11 +449,17 @@ export async function GET(request: NextRequest) {
   // Block stale merged anonymous sessions early on GET as well
   const serviceClient = createSupabaseServiceClient();
   if (serviceClient && auth.user.is_anonymous) {
-    const { data: mergedRow } = await serviceClient
+    const { data: mergedRow, error: mergedErr } = await serviceClient
       .from("consumer_merged_accounts")
       .select("source_consumer_id")
       .eq("source_consumer_id", auth.user.id)
       .maybeSingle();
+    if (mergedErr && isMissingConsumerSchemaError(mergedErr)) {
+      return NextResponse.json(
+        { schema_ready: false, message: "Consumer sync migration not yet applied." },
+        { status: 200, headers: { "Cache-Control": "no-store" } }
+      );
+    }
     if (mergedRow) {
       return NextResponse.json(
         {
@@ -440,11 +471,20 @@ export async function GET(request: NextRequest) {
     }
   }
 
-  const loaded = await loadCloudSnapshot(auth.userClient, auth.user);
+  const loaded = await loadCloudSnapshot(auth.userClient, serviceClient, auth.user);
   if (!loaded.schemaReady) {
     return NextResponse.json(
       { schema_ready: false, message: "Consumer sync migration not yet applied." },
       { status: 200, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+  if (loaded.mergedAccount) {
+    return NextResponse.json(
+      {
+        error: "This anonymous session was already merged into a permanent account",
+        code: "CONSUMER_ACCOUNT_MERGED",
+      },
+      { status: 409, headers: { "Cache-Control": "no-store" } }
     );
   }
   if (!loaded.snapshot) {
@@ -478,19 +518,26 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  const clientIp = extractClientIp(request);
+  const ipRate = checkSlidingWindowRateLimit({
+    key: `consumer_sync_post_ip:${clientIp}`,
+    limit: 90,
+    windowMs: 60_000,
+  });
   const rate = checkSlidingWindowRateLimit({
     key: `consumer_sync_post:${auth.user.id}`,
     limit: 45,
     windowMs: 60_000,
   });
-  if (!rate.allowed) {
+  if (!ipRate.allowed || !rate.allowed) {
+    const retryAfter = Math.max(ipRate.retryAfterSeconds, rate.retryAfterSeconds, 1);
     return NextResponse.json(
       { error: "Too many sync updates", code: "RATE_LIMITED" },
       {
         status: 429,
         headers: {
           "Cache-Control": "no-store",
-          "Retry-After": String(rate.retryAfterSeconds),
+          "Retry-After": String(retryAfter),
         },
       }
     );
@@ -826,7 +873,7 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const refreshed = await loadCloudSnapshot(auth.userClient, auth.user);
+  const refreshed = await loadCloudSnapshot(auth.userClient, serviceClient, auth.user);
   if (!refreshed.schemaReady) {
     return NextResponse.json(
       { schema_ready: false, message: "Consumer sync migration not yet applied." },
