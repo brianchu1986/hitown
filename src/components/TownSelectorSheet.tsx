@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Check,
   ChevronDown,
@@ -57,6 +57,20 @@ export function TownSelectorSheet({
   );
 
   const normalizedCurrent = normalizeTownId(currentTownId);
+
+  // Reset transient search query and geolocation hint whenever the sheet closes/reopens
+  useEffect(() => {
+    if (!open) {
+      setQuery("");
+      setGeoMessage(null);
+      setGeoSuggestion(null);
+      return;
+    }
+    const active = towns.find((item) => normalizeTownId(item.id) === normalizedCurrent);
+    if (active?.state_code) {
+      setExpandedStateCode(active.state_code);
+    }
+  }, [open, normalizedCurrent, towns]);
 
   const recentTowns = useMemo(() => {
     const byId = new Map(towns.map((item) => [normalizeTownId(item.id), item]));
@@ -138,7 +152,7 @@ export function TownSelectorSheet({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md max-h-[88dvh] flex flex-col rounded-t-3xl bg-[#FFF7E8] shadow-2xl border-t border-[#003D2B]/10 overflow-hidden"
+        className="w-full max-w-md md:max-w-xl max-h-[88dvh] flex flex-col rounded-t-3xl bg-[#FFF7E8] shadow-2xl border-t border-[#003D2B]/10 overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header & Search */}
@@ -154,7 +168,7 @@ export function TownSelectorSheet({
             <button
               type="button"
               onClick={onClose}
-              className="rounded-full bg-white p-2 text-[#003D2B] border border-[#003D2B]/10 shrink-0"
+              className="flex h-10 w-10 items-center justify-center rounded-full bg-white text-[#003D2B] border border-[#003D2B]/10 shrink-0"
               aria-label="Close"
             >
               <X className="h-4 w-4" />
@@ -165,21 +179,23 @@ export function TownSelectorSheet({
           <div className="mt-3.5 relative">
             <Search className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-[#667085]" />
             <input
+              id="town-selector-search"
+              name="town_query"
               type="search"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder={t.nationwide.searchPlaceholder}
               aria-label={t.nationwide.searchPlaceholder}
-              className="w-full rounded-2xl bg-white border border-[#003D2B]/12 py-2.5 pl-10 pr-9 text-sm font-medium text-[#202520] placeholder:text-[#667085] focus:border-[#FF6500] focus:ring-2 focus:ring-[#FF6500]/15 focus:outline-none"
+              className="w-full rounded-2xl bg-white border border-[#003D2B]/12 py-2.5 pl-10 pr-10 text-sm font-medium text-[#202520] placeholder:text-[#667085] focus:border-[#FF6500] focus:ring-2 focus:ring-[#FF6500]/15 focus:outline-none"
             />
             {query && (
               <button
                 type="button"
                 onClick={() => setQuery("")}
                 aria-label="Clear search"
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-full p-1 text-[#667085] hover:text-[#003D2B]"
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 flex h-9 w-9 items-center justify-center rounded-full text-[#667085] hover:text-[#003D2B]"
               >
-                <X className="h-3.5 w-3.5" />
+                <X className="h-4 w-4" />
               </button>
             )}
           </div>

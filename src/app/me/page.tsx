@@ -1,13 +1,14 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
   ArrowRight,
   Award,
   Bell,
-  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   ClipboardList,
   Compass,
   Download,
@@ -28,6 +29,11 @@ import {
 import { useApp } from "@/components/AppProvider";
 import { usePwa } from "@/components/PwaProvider";
 import { TopHeader } from "@/components/TopHeader";
+import { useCatalogFreshness } from "@/components/useCatalogFreshness";
+import {
+  evaluateClientCatalogFreshness,
+  hasDistinctOutletName,
+} from "@/lib/catalog-freshness";
 import { formatMYR, pickLocalized, PRIVACY_NOTICE_VERSION } from "@/lib/i18n";
 import { buildBecomeMerchantHref, resolveKnownTown } from "@/lib/merchant-onboarding";
 import {
@@ -39,10 +45,10 @@ import {
 import { normalizeTownId } from "@/lib/pricing";
 import type { Locale, MerchantOutletCard, ProductWithOutlet, Town } from "@/types/hitown";
 
-const LOCALE_OPTIONS: Array<{ id: Locale; title: string; subtitle: string }> = [
-  { id: "en", title: "English", subtitle: "Shop Local. Live Local." },
-  { id: "bm", title: "Bahasa Melayu", subtitle: "Beli Lokal. Sokong Lokal." },
-  { id: "zh", title: "简体中文", subtitle: "好东西，就在身边。" },
+const LOCALE_OPTIONS: Array<{ id: Locale; title: string; shortLabel: string }> = [
+  { id: "en", title: "English", shortLabel: "EN" },
+  { id: "bm", title: "Bahasa Melayu", shortLabel: "BM" },
+  { id: "zh", title: "简体中文", shortLabel: "中文" },
 ];
 
 const MILESTONE_ORDER: DiscoveryMilestoneId[] = [
@@ -53,8 +59,6 @@ const MILESTONE_ORDER: DiscoveryMilestoneId[] = [
   "town_hopper",
   "favourite_curator",
 ];
-
-const CATALOG_CLIENT_FRESH_MS = 5 * 60 * 1000;
 
 export default function MePage() {
   const {
@@ -67,7 +71,8 @@ export default function MePage() {
     towns,
     categories,
     liveTownCatalog,
-    syncLiveTownCatalog,
+    expireLiveTownCatalog,
+    fetchLiveTownCatalog,
     openTownPicker,
     guestInquiries,
     clearGuestInquiries,
@@ -107,8 +112,13 @@ export default function MePage() {
   const [catalogUnavailable, setCatalogUnavailable] = useState(
     Boolean(liveTownCatalog && liveTownCatalog.townId === normalizedTownId && liveTownCatalog.expired)
   );
+  const [catalogFetchedAtMs, setCatalogFetchedAtMs] = useState<number | null>(
+    liveTownCatalog && liveTownCatalog.townId === normalizedTownId ? liveTownCatalog.fetchedAtMs : null
+  );
   const [loadingCatalog, setLoadingCatalog] = useState(false);
 
+  const [milestonesExpanded, setMilestonesExpanded] = useState(false);
+  const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
   const [clearedInquiries, setClearedInquiries] = useState(false);
   const [clearedHistory, setClearedHistory] = useState(false);
   const [clearedPersonalization, setClearedPersonalization] = useState(false);
@@ -123,26 +133,53 @@ export default function MePage() {
     );
   }, [personalization, normalizedTownId]);
 
-  // Reuse AppProvider's fresh catalog snapshot if present; fetch `/api/catalog` ONLY if cold & needed
+  const refreshMeCatalog = useCallback(
+    async (forceRefresh = false) => {
+      if (activeTown.status !== "active") return;
+      setLoadingCatalog(true);
+      try {
+        const result = await fetchLiveTownCatalog(normalizedTownId, { forceRefresh });
+        setCatalogCards(result.merchantCards);
+        setCatalogProducts(result.products);
+        setCatalogUnavailable(!result.ok);
+        if (result.ok) {
+          setCatalogFetchedAtMs(result.fetchedAtMs);
+        }
+      } finally {
+        setLoadingCatalog(false);
+      }
+    },
+    [activeTown.status, fetchLiveTownCatalog, normalizedTownId]
+  );
+
+  // Reuse AppProvider's fresh catalog snapshot if present; fetch `/api/catalog` ONLY if cold/stale & needed
   useEffect(() => {
     if (!hydrated) return;
     if (activeTown.status !== "active") {
       setCatalogCards([]);
       setCatalogProducts([]);
       setCatalogUnavailable(false);
+      setCatalogFetchedAtMs(null);
       return;
     }
 
-    const hasFreshShared =
-      liveTownCatalog &&
-      liveTownCatalog.townId === normalizedTownId &&
-      Date.now() - liveTownCatalog.fetchedAtMs < CATALOG_CLIENT_FRESH_MS;
+    const sharedMatches = liveTownCatalog && liveTownCatalog.townId === normalizedTownId;
+    const sharedFreshness = sharedMatches
+      ? evaluateClientCatalogFreshness(liveTownCatalog.fetchedAtMs)
+      : "expired";
 
-    if (hasFreshShared) {
+    if (sharedMatches && sharedFreshness === "fresh") {
       setCatalogCards(liveTownCatalog.merchantCards);
       setCatalogProducts(liveTownCatalog.products);
       setCatalogUnavailable(liveTownCatalog.expired);
+      setCatalogFetchedAtMs(liveTownCatalog.fetchedAtMs);
       return;
+    }
+
+    if (sharedMatches && sharedFreshness === "expired") {
+      setCatalogCards([]);
+      setCatalogProducts([]);
+      setCatalogUnavailable(true);
     }
 
     if (!hasSavedOrRecentInActiveTown) {
@@ -150,42 +187,16 @@ export default function MePage() {
     }
 
     let active = true;
-    const controller = new AbortController();
     setLoadingCatalog(true);
 
-    fetch(`/api/catalog?town=${encodeURIComponent(normalizedTownId)}`, {
-      signal: controller.signal,
-    })
-      .then(async (res) => {
+    fetchLiveTownCatalog(normalizedTownId, { forceRefresh: sharedFreshness !== "fresh" })
+      .then((result) => {
         if (!active) return;
-        if (!res.ok) {
-          setCatalogCards([]);
-          setCatalogProducts([]);
-          setCatalogUnavailable(true);
-          return;
-        }
-        const data = await res.json();
-        if (!active) return;
-        const cards: MerchantOutletCard[] = Array.isArray(data.merchantCards)
-          ? data.merchantCards
-          : [];
-        const prods: ProductWithOutlet[] = Array.isArray(data.products) ? data.products : [];
-        const expired = Boolean(data.liveSyncError);
-        setCatalogCards(cards);
-        setCatalogProducts(prods);
-        setCatalogUnavailable(expired);
-        syncLiveTownCatalog({
-          townId: normalizedTownId,
-          merchantCards: cards,
-          products: prods,
-          expired,
-        });
-      })
-      .catch(() => {
-        if (active) {
-          setCatalogCards([]);
-          setCatalogProducts([]);
-          setCatalogUnavailable(true);
+        setCatalogCards(result.merchantCards);
+        setCatalogProducts(result.products);
+        setCatalogUnavailable(!result.ok);
+        if (result.ok) {
+          setCatalogFetchedAtMs(result.fetchedAtMs);
         }
       })
       .finally(() => {
@@ -194,7 +205,6 @@ export default function MePage() {
 
     return () => {
       active = false;
-      controller.abort();
     };
   }, [
     hydrated,
@@ -202,8 +212,29 @@ export default function MePage() {
     normalizedTownId,
     liveTownCatalog,
     hasSavedOrRecentInActiveTown,
-    syncLiveTownCatalog,
+    fetchLiveTownCatalog,
   ]);
+
+  const handleCatalogExpire = useCallback(() => {
+    setCatalogCards([]);
+    setCatalogProducts([]);
+    setCatalogUnavailable(true);
+    expireLiveTownCatalog(normalizedTownId);
+  }, [expireLiveTownCatalog, normalizedTownId]);
+
+  useCatalogFreshness({
+    enabled:
+      hydrated &&
+      activeTown.status === "active" &&
+      hasSavedOrRecentInActiveTown &&
+      catalogFetchedAtMs !== null,
+    fetchedAtMs: catalogFetchedAtMs,
+    isRefreshing: loadingCatalog,
+    onBackgroundRefresh: () => {
+      void refreshMeCatalog(true);
+    },
+    onExpire: handleCatalogExpire,
+  });
 
   const activeCategoryIdSet = useMemo(
     () => new Set(categories.map((c) => c.id)),
@@ -293,6 +324,7 @@ export default function MePage() {
 
   const handleClearPersonalization = () => {
     clearPersonalizationData();
+    setClearConfirmOpen(false);
     setClearedPersonalization(true);
     setTimeout(() => setClearedPersonalization(false), 3000);
   };
@@ -350,26 +382,35 @@ export default function MePage() {
             </span>
           </div>
 
-          {/* 3 Compact Non-Financial Discovery Counters */}
+          {/* 3 Compact Non-Financial Discovery Counters (clickable quick-jumps) */}
           <div className="relative grid grid-cols-3 gap-2">
-            <div className="rounded-2xl bg-white/10 p-2.5 text-center border border-white/10">
+            <a
+              href="#saved"
+              className="rounded-2xl bg-white/10 p-2.5 text-center border border-white/10 hover:bg-white/15 transition-colors"
+            >
               <p className="text-lg font-extrabold text-[#FFC400]">
                 {explorerSummary.totalFavourites}
               </p>
               <p className="text-[10px] font-bold text-[#E8F3EC]">{p.savedCountLabel}</p>
-            </div>
-            <div className="rounded-2xl bg-white/10 p-2.5 text-center border border-white/10">
+            </a>
+            <a
+              href="#recent"
+              className="rounded-2xl bg-white/10 p-2.5 text-center border border-white/10 hover:bg-white/15 transition-colors"
+            >
               <p className="text-lg font-extrabold text-white">
                 {explorerSummary.totalUniqueOutlets}
               </p>
               <p className="text-[10px] font-bold text-[#E8F3EC]">{p.outletsVisitedLabel}</p>
-            </div>
-            <div className="rounded-2xl bg-white/10 p-2.5 text-center border border-white/10">
+            </a>
+            <a
+              href="#recent"
+              className="rounded-2xl bg-white/10 p-2.5 text-center border border-white/10 hover:bg-white/15 transition-colors"
+            >
               <p className="text-lg font-extrabold text-white">
                 {explorerSummary.totalUniqueItems}
               </p>
               <p className="text-[10px] font-bold text-[#E8F3EC]">{p.itemsExploredLabel}</p>
-            </div>
+            </a>
           </div>
 
           {/* Active Town Explorer Progress */}
@@ -393,10 +434,33 @@ export default function MePage() {
 
           {/* Town Passport Stamps */}
           <div className="relative space-y-2">
-            <p className="text-[11px] font-extrabold uppercase tracking-wider text-[#FFC400] flex items-center gap-1.5">
-              <Compass className="h-3.5 w-3.5" />
-              {p.townPassportTitle}
-            </p>
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-[11px] font-extrabold uppercase tracking-wider text-[#FFC400] flex items-center gap-1.5">
+                <Compass className="h-3.5 w-3.5" />
+                {p.townPassportTitle}
+              </p>
+              <button
+                type="button"
+                aria-expanded={milestonesExpanded}
+                onClick={() => setMilestonesExpanded((prev) => !prev)}
+                className="inline-flex min-h-[34px] items-center gap-1 rounded-full bg-white/15 border border-white/20 px-3 py-1 text-[11px] font-extrabold text-white hover:bg-white/20 transition-colors"
+              >
+                <Sparkles className="h-3 w-3 text-[#FFC400]" />
+                <span>
+                  {milestonesExpanded
+                    ? p.hideMilestonesCta
+                    : p.viewMilestonesCta(
+                        explorerSummary.unlockedMilestones.length,
+                        MILESTONE_ORDER.length
+                      )}
+                </span>
+                {milestonesExpanded ? (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                )}
+              </button>
+            </div>
             {explorerSummary.passportStamps.length === 0 ? (
               <p className="text-xs text-[#E8F3EC]/85 leading-relaxed">{p.townPassportEmpty}</p>
             ) : (
@@ -408,7 +472,7 @@ export default function MePage() {
                       key={stamp.town_id}
                       type="button"
                       onClick={() => requestTownChange(stamp.town_id)}
-                      className="inline-flex items-center gap-1.5 rounded-full bg-white/15 border border-white/20 px-3 py-1 text-[11px] font-bold text-white hover:bg-white/20 transition-colors"
+                      className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-white/15 border border-white/20 px-3 py-1 text-[11px] font-bold text-white hover:bg-white/20 transition-colors"
                     >
                       <MapPin className="h-3 w-3 text-[#FFC400]" />
                       <span>{pickLocalized(townObj.name, locale)}</span>
@@ -422,38 +486,40 @@ export default function MePage() {
             )}
           </div>
 
-          {/* Non-Financial Discovery Milestones */}
-          <div className="relative space-y-2 pt-1 border-t border-white/10">
-            <p className="text-[11px] font-extrabold uppercase tracking-wider text-[#E8F3EC]">
-              {p.milestonesTitle}
-            </p>
-            <div className="grid grid-cols-2 gap-2">
-              {MILESTONE_ORDER.map((id) => {
-                const unlocked = explorerSummary.unlockedMilestones.includes(id);
-                const info = p.milestones[id];
-                return (
-                  <div
-                    key={id}
-                    className={`rounded-2xl p-2.5 border text-left ${
-                      unlocked
-                        ? "bg-[#FFC400]/20 border-[#FFC400]/60 text-white"
-                        : "bg-white/5 border-white/10 text-white/65"
-                    }`}
-                  >
-                    <div className="flex items-center gap-1.5">
-                      <Sparkles
-                        className={`h-3.5 w-3.5 shrink-0 ${
-                          unlocked ? "text-[#FFC400]" : "text-white/40"
-                        }`}
-                      />
-                      <span className="text-[11px] font-extrabold truncate">{info.title}</span>
+          {/* Collapsible Non-Financial Discovery Milestones (reduces initial scroll bloat) */}
+          {milestonesExpanded && (
+            <div className="relative space-y-2 pt-2 border-t border-white/10">
+              <p className="text-[11px] font-extrabold uppercase tracking-wider text-[#E8F3EC]">
+                {p.milestonesTitle}
+              </p>
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                {MILESTONE_ORDER.map((id) => {
+                  const unlocked = explorerSummary.unlockedMilestones.includes(id);
+                  const info = p.milestones[id];
+                  return (
+                    <div
+                      key={id}
+                      className={`rounded-2xl p-2.5 border text-left ${
+                        unlocked
+                          ? "bg-[#FFC400]/20 border-[#FFC400]/60 text-white"
+                          : "bg-white/5 border-white/10 text-white/65"
+                      }`}
+                    >
+                      <div className="flex items-center gap-1.5">
+                        <Sparkles
+                          className={`h-3.5 w-3.5 shrink-0 ${
+                            unlocked ? "text-[#FFC400]" : "text-white/40"
+                          }`}
+                        />
+                        <span className="text-[11px] font-extrabold truncate">{info.title}</span>
+                      </div>
+                      <p className="mt-1 text-[10px] leading-snug opacity-85">{info.description}</p>
                     </div>
-                    <p className="mt-1 text-[10px] leading-snug opacity-85">{info.description}</p>
-                  </div>
-                );
-              })}
+                  );
+                })}
+              </div>
             </div>
-          </div>
+          )}
         </section>
 
         {/* 2. Saved Merchants */}
@@ -499,6 +565,8 @@ export default function MePage() {
                         <img
                           src={merchant.cover_image_url}
                           alt={merchant.merchant_name}
+                          width={44}
+                          height={44}
                           className="h-11 w-11 shrink-0 rounded-xl object-cover bg-[#E8F3EC]"
                         />
                         <div className="min-w-0">
@@ -506,7 +574,10 @@ export default function MePage() {
                             {merchant.merchant_name}
                           </p>
                           <p className="text-[11px] text-[#667085] truncate">
-                            {outlet.outlet_name} · {outlet.is_open ? t.common.open : t.common.closed}
+                            {hasDistinctOutletName(merchant.merchant_name, outlet.outlet_name)
+                              ? `${outlet.outlet_name} · `
+                              : ""}
+                            {outlet.is_open ? t.common.open : t.common.closed}
                           </p>
                         </div>
                       </Link>
@@ -520,9 +591,9 @@ export default function MePage() {
                           })
                         }
                         aria-label={p.unsaveMerchantAria(merchant.merchant_name)}
-                        className="shrink-0 rounded-xl bg-white border border-[#003D2B]/10 p-2 text-[#667085] hover:text-red-600"
+                        className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white border border-[#003D2B]/10 text-[#667085] hover:text-red-600"
                       >
-                        <X className="h-3.5 w-3.5" />
+                        <X className="h-4 w-4" />
                       </button>
                     </div>
                   );
@@ -609,6 +680,8 @@ export default function MePage() {
                         <img
                           src={prod.image_url}
                           alt={pickLocalized(prod.name, locale)}
+                          width={44}
+                          height={44}
                           className="h-11 w-11 shrink-0 rounded-xl object-cover bg-[#E8F3EC]"
                         />
                         <div className="min-w-0">
@@ -634,9 +707,9 @@ export default function MePage() {
                           })
                         }
                         aria-label={p.unsaveProductAria(pickLocalized(prod.name, locale))}
-                        className="shrink-0 rounded-xl bg-white border border-[#003D2B]/10 p-2 text-[#667085] hover:text-red-600"
+                        className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white border border-[#003D2B]/10 text-[#667085] hover:text-red-600"
                       >
-                        <X className="h-3.5 w-3.5" />
+                        <X className="h-4 w-4" />
                       </button>
                     </div>
                   );
@@ -741,15 +814,19 @@ export default function MePage() {
                     <img
                       src={card.merchant.cover_image_url}
                       alt={card.merchant.merchant_name}
+                      width={40}
+                      height={40}
                       className="h-10 w-10 shrink-0 rounded-xl object-cover bg-[#E8F3EC]"
                     />
                     <div className="min-w-0">
                       <p className="text-xs font-extrabold text-[#003D2B] truncate">
                         {card.merchant.merchant_name}
                       </p>
-                      <p className="text-[11px] text-[#667085] truncate">
-                        {card.outlet.outlet_name}
-                      </p>
+                      {hasDistinctOutletName(card.merchant.merchant_name, card.outlet.outlet_name) && (
+                        <p className="text-[11px] text-[#667085] truncate">
+                          {card.outlet.outlet_name}
+                        </p>
+                      )}
                     </div>
                   </div>
                   <ArrowRight className="h-4 w-4 text-[#FF6500] shrink-0" />
@@ -765,6 +842,8 @@ export default function MePage() {
                     <img
                       src={prod.image_url}
                       alt={pickLocalized(prod.name, locale)}
+                      width={40}
+                      height={40}
                       className="h-10 w-10 shrink-0 rounded-xl object-cover bg-[#E8F3EC]"
                     />
                     <div className="min-w-0">
@@ -888,35 +967,35 @@ export default function MePage() {
           )}
         </section>
 
-        {/* 7. Language Preferences */}
-        <section className="rounded-3xl bg-white p-4 border border-[#003D2B]/10 shadow-xs space-y-3">
+        {/* 7. Language Preferences (compact single-row segmented selector) */}
+        <section className="rounded-3xl bg-white p-4 border border-[#003D2B]/10 shadow-xs space-y-2.5">
           <h2 className="text-sm font-extrabold text-[#003D2B] flex items-center gap-2">
             <Globe className="h-4 w-4 text-[#003D2B]" />
             {t.me.languageTitle}
           </h2>
-          <div className="space-y-2">
+          <div className="grid grid-cols-3 gap-2" role="group" aria-label={t.me.languageTitle}>
             {LOCALE_OPTIONS.map((opt) => {
               const active = locale === opt.id;
               return (
                 <button
                   key={opt.id}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => setLocale(opt.id)}
-                  className={`w-full flex items-center justify-between rounded-2xl p-3 border text-left transition-all ${
+                  className={`flex min-h-[44px] flex-col items-center justify-center rounded-2xl px-2 py-2 border text-center transition-all ${
                     active
-                      ? "bg-[#E8F3EC] border-[#003D2B]"
-                      : "bg-[#FFF7E8]/50 border-[#003D2B]/10"
+                      ? "bg-[#003D2B] text-white border-[#003D2B] shadow-xs"
+                      : "bg-[#FFF7E8]/60 text-[#003D2B] border-[#003D2B]/10 hover:border-[#003D2B]/30"
                   }`}
                 >
-                  <div>
-                    <p className="text-xs font-extrabold text-[#003D2B]">{opt.title}</p>
-                    <p className="text-[11px] text-[#667085]">{opt.subtitle}</p>
-                  </div>
-                  {active && (
-                    <span className="flex h-6 w-6 items-center justify-center rounded-full bg-[#003D2B] text-white">
-                      <Check className="h-3.5 w-3.5" />
-                    </span>
-                  )}
+                  <span className="text-xs font-extrabold">{opt.shortLabel}</span>
+                  <span
+                    className={`text-[10px] font-semibold truncate max-w-full ${
+                      active ? "text-[#E8F3EC]" : "text-[#667085]"
+                    }`}
+                  >
+                    {opt.title}
+                  </span>
                 </button>
               );
             })}
@@ -1080,15 +1159,42 @@ export default function MePage() {
             <p className="text-[11px] font-semibold text-[#003D2B] leading-relaxed">
               {p.inquiriesPreservedNote}
             </p>
-            <button
-              type="button"
-              disabled={!hasAnyPersonalization}
-              onClick={handleClearPersonalization}
-              className="w-full flex items-center justify-center gap-2 rounded-2xl border border-[#003D2B]/15 bg-white py-2.5 text-xs font-extrabold text-[#003D2B] hover:border-[#FF6500] disabled:opacity-45 transition-colors"
-            >
-              <Trash2 className="h-3.5 w-3.5 text-[#FF6500]" />
-              {p.clearPersonalizationCta}
-            </button>
+            {!clearConfirmOpen ? (
+              <button
+                type="button"
+                disabled={!hasAnyPersonalization}
+                onClick={() => setClearConfirmOpen(true)}
+                className="w-full min-h-[44px] flex items-center justify-center gap-2 rounded-2xl border border-[#003D2B]/15 bg-white py-2.5 text-xs font-extrabold text-[#003D2B] hover:border-[#FF6500] disabled:opacity-45 transition-colors"
+              >
+                <Trash2 className="h-3.5 w-3.5 text-[#FF6500]" />
+                {p.clearPersonalizationCta}
+              </button>
+            ) : (
+              <div className="rounded-2xl bg-white border border-[#FF6500]/30 p-3 space-y-2.5">
+                <p className="text-xs font-extrabold text-[#003D2B]">
+                  {p.clearPersonalizationConfirmTitle}
+                </p>
+                <p className="text-[11px] text-[#667085] leading-relaxed">
+                  {p.clearPersonalizationConfirmBody}
+                </p>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setClearConfirmOpen(false)}
+                    className="flex-1 min-h-[40px] rounded-xl border border-[#003D2B]/15 bg-[#FFF7E8] px-3 py-2 text-xs font-extrabold text-[#003D2B]"
+                  >
+                    {p.clearPersonalizationCancelCta}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleClearPersonalization}
+                    className="flex-1 min-h-[40px] rounded-xl bg-red-600 px-3 py-2 text-xs font-extrabold text-white"
+                  >
+                    {p.clearPersonalizationConfirmCta}
+                  </button>
+                </div>
+              </div>
+            )}
             {clearedPersonalization && (
               <p className="text-xs font-bold text-[#003D2B] text-center">
                 {p.clearPersonalizationDone}
@@ -1102,6 +1208,8 @@ export default function MePage() {
           <img
             src="/images/logo.png"
             alt="Hi!Town"
+            width={96}
+            height={32}
             className="h-8 w-auto rounded-xl bg-[#FFF7E8] px-2.5 py-1 object-contain"
           />
           <h2 className="text-sm font-extrabold flex items-center gap-1.5">

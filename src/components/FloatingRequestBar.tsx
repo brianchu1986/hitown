@@ -17,7 +17,7 @@ export function FloatingRequestBar({ aboveBottomNav = true }: FloatingRequestBar
 
   return (
     <div
-      className={`fixed left-1/2 -translate-x-1/2 z-40 w-full max-w-md px-4 pointer-events-none ${
+      className={`fixed left-1/2 -translate-x-1/2 z-40 w-full max-w-md md:max-w-2xl lg:max-w-4xl px-4 pointer-events-none ${
         aboveBottomNav ? "bottom-[76px]" : "bottom-4"
       }`}
     >

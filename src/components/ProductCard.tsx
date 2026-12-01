@@ -50,6 +50,8 @@ export const ProductCard = React.memo(function ProductCard({
           <img
             src={product.image_url}
             alt={productLabel}
+            width={240}
+            height={180}
             loading="lazy"
             decoding="async"
             className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
@@ -135,7 +137,7 @@ export const ProductCard = React.memo(function ProductCard({
             disabled={!canOrder}
             onClick={() => onQuickAdd(product)}
             aria-label={`${t.outlet.addToRequest} ${pickLocalized(product.name, locale)}`}
-            className="flex h-10 w-10 items-center justify-center rounded-2xl btn-tactile-orange disabled:opacity-40"
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl btn-tactile-orange disabled:opacity-40"
           >
             <Plus className="h-5 w-5" strokeWidth={3} />
           </button>

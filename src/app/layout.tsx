@@ -49,7 +49,7 @@ export default function RootLayout({
       <body className="min-h-dvh bg-[#FFF7E8] text-[#202520] antialiased selection:bg-[#FFC400]/40">
         <AppProvider>
           <PwaProvider>
-            <div className="mx-auto min-h-dvh w-full max-w-md bg-[#FFF7E8] shadow-[0_0_40px_rgba(0,61,43,0.06)] relative flex flex-col">
+            <div className="mx-auto min-h-dvh w-full max-w-md md:max-w-2xl lg:max-w-4xl bg-[#FFF7E8] shadow-[0_0_40px_rgba(0,61,43,0.06)] relative flex flex-col">
               <main className="flex-1 pb-24">{children}</main>
               <BottomNav />
             </div>

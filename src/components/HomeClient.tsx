@@ -27,6 +27,7 @@ import { ShopCard } from "@/components/ShopCard";
 import { MerchantCardSkeleton, ProductCardSkeleton } from "@/components/Skeletons";
 import { TopHeader } from "@/components/TopHeader";
 import { TownStatusCard } from "@/components/TownStatusCard";
+import { useCatalogFreshness } from "@/components/useCatalogFreshness";
 import { pickLocalized } from "@/lib/i18n";
 import { getDynamicCategoryTileStyle } from "@/lib/marketplace-categories";
 import { buildBecomeMerchantHref, resolveKnownTown } from "@/lib/merchant-onboarding";
@@ -78,6 +79,8 @@ export function HomeClient({
     towns: appTowns,
     syncMarketplaceMeta,
     syncLiveTownCatalog,
+    expireLiveTownCatalog,
+    fetchLiveTownCatalog,
     openTownPicker,
     personalization,
     addItemToCart,
@@ -88,6 +91,7 @@ export function HomeClient({
   const [categories, setCategories] = useState<Category[]>(initialCategories);
   const [merchantCards, setMerchantCards] = useState<MerchantOutletCard[]>(initialMerchantCards);
   const [products, setProducts] = useState<ProductWithOutlet[]>(initialProducts);
+  const [catalogFetchedAtMs, setCatalogFetchedAtMs] = useState<number>(() => Date.now());
   const [refreshingLive, setRefreshingLive] = useState(false);
   const [catalogError, setCatalogError] = useState<"network" | "unavailable" | null>(
     initialLiveSyncError ? "unavailable" : null
@@ -133,35 +137,21 @@ export function HomeClient({
     }
 
     let active = true;
-    const controller = new AbortController();
     loadedTownRef.current = normalizedTownId;
     setMerchantCards([]);
     setProducts([]);
     setRefreshingLive(true);
     setCatalogError(null);
 
-    fetch(`/api/catalog?town=${encodeURIComponent(normalizedTownId)}`, {
-      signal: controller.signal,
-    })
-      .then(async (res) => {
+    fetchLiveTownCatalog(normalizedTownId)
+      .then((result) => {
         if (!active) return;
-        if (!res.ok) {
-          setCatalogError("unavailable");
-          return;
-        }
-        const data = await res.json();
-        if (!active) return;
-        if (Array.isArray(data.towns) && data.towns.length > 0) setTowns(data.towns);
-        if (Array.isArray(data.categories)) {
-          setCategories(data.categories);
-        }
-        setMerchantCards(Array.isArray(data.merchantCards) ? data.merchantCards : []);
-        setProducts(Array.isArray(data.products) ? data.products : []);
-        setCatalogError(data.liveSyncError ? "unavailable" : null);
-      })
-      .catch((err) => {
-        if (!active || (err instanceof DOMException && err.name === "AbortError")) return;
-        setCatalogError("network");
+        if (result.towns && result.towns.length > 0) setTowns(result.towns);
+        if (result.categories) setCategories(result.categories);
+        setMerchantCards(result.merchantCards);
+        setProducts(result.products);
+        setCatalogFetchedAtMs(result.fetchedAtMs);
+        setCatalogError(result.errorKind);
       })
       .finally(() => {
         if (active) setRefreshingLive(false);
@@ -169,17 +159,17 @@ export function HomeClient({
 
     return () => {
       active = false;
-      controller.abort();
     };
-  }, [normalizedTownId, isTownActive]);
+  }, [normalizedTownId, isTownActive, fetchLiveTownCatalog]);
 
   const townProducts = useMemo(
     () => products.filter((p) => normalizeTownId(p.town_id) === normalizedTownId),
     [products, normalizedTownId]
   );
 
+  // Cap Home horizontal popular shelf to 10 items to keep initial mobile DOM light & fast
   const popularProducts = useMemo(
-    () => townProducts.filter((p) => p.is_popular),
+    () => townProducts.filter((p) => p.is_popular).slice(0, 10),
     [townProducts]
   );
 
@@ -195,9 +185,18 @@ export function HomeClient({
       townId: normalizedTownId,
       merchantCards: townMerchants,
       products: townProducts,
+      fetchedAtMs: catalogFetchedAtMs,
       expired: catalogError !== null,
     });
-  }, [isTownActive, normalizedTownId, townMerchants, townProducts, catalogError, syncLiveTownCatalog]);
+  }, [
+    isTownActive,
+    normalizedTownId,
+    townMerchants,
+    townProducts,
+    catalogFetchedAtMs,
+    catalogError,
+    syncLiveTownCatalog,
+  ]);
 
   const activeCategoryIdSet = useMemo(
     () => new Set(effectiveCategories.map((c) => c.id)),
@@ -241,34 +240,38 @@ export function HomeClient({
   const handleRefreshLive = useCallback(async () => {
     setRefreshingLive(true);
     try {
-      const res = await fetch(
-        `/api/catalog?town=${encodeURIComponent(normalizedTownId)}&refresh=1`,
-        { cache: "no-store" }
-      );
-      if (!res.ok) {
-        setCatalogError("unavailable");
-        return;
+      const result = await fetchLiveTownCatalog(normalizedTownId, { forceRefresh: true });
+      if (result.towns && result.towns.length > 0) setTowns(result.towns);
+      if (result.categories && result.categories.length > 0) {
+        setCategories(result.categories);
       }
-      const data = await res.json();
-      if (Array.isArray(data.towns) && data.towns.length > 0) setTowns(data.towns);
-      if (Array.isArray(data.categories) && data.categories.length > 0) {
-        setCategories(data.categories);
+      setCatalogError(result.errorKind);
+      if (result.ok) {
+        setMerchantCards(result.merchantCards);
+        setProducts(result.products);
+        setCatalogFetchedAtMs(result.fetchedAtMs);
       }
-      syncMarketplaceMeta({
-        states: data.states,
-        towns: data.towns,
-        categories: data.categories,
-        freePlanOffer: data.freePlanOffer,
-      });
-      setCatalogError(data.liveSyncError ? "unavailable" : null);
-      setMerchantCards(Array.isArray(data.merchantCards) ? data.merchantCards : []);
-      setProducts(Array.isArray(data.products) ? data.products : []);
-    } catch {
-      setCatalogError("network");
     } finally {
       setRefreshingLive(false);
     }
-  }, [normalizedTownId, syncMarketplaceMeta]);
+  }, [normalizedTownId, fetchLiveTownCatalog]);
+
+  const handleCatalogExpire = useCallback(() => {
+    setMerchantCards([]);
+    setProducts([]);
+    setCatalogError("unavailable");
+    expireLiveTownCatalog(normalizedTownId);
+  }, [expireLiveTownCatalog, normalizedTownId]);
+
+  useCatalogFreshness({
+    enabled: isTownActive && (merchantCards.length > 0 || products.length > 0),
+    fetchedAtMs: catalogFetchedAtMs,
+    isRefreshing: refreshingLive,
+    onBackgroundRefresh: () => {
+      void handleRefreshLive();
+    },
+    onExpire: handleCatalogExpire,
+  });
 
   const explorerGoal = explorerSummary.townGoalOutlets;
   const explorerCount = Math.min(explorerGoal, explorerSummary.townVisitedOutlets);
@@ -328,9 +331,9 @@ export function HomeClient({
             <button
               type="button"
               onClick={openTownPicker}
-              className="inline-flex items-center gap-1 rounded-full bg-[#E8F3EC] px-2.5 py-1 text-[11px] font-extrabold text-[#003D2B] active:scale-95 transition-transform"
+              className="inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-full bg-[#E8F3EC] px-3 py-1.5 text-[11px] font-extrabold text-[#003D2B] active:scale-95 transition-transform"
             >
-              <MapPin className="h-3 w-3 text-[#FF6500]" />
+              <MapPin className="h-3.5 w-3.5 text-[#FF6500]" />
               <span>{activeTown.state}</span>
             </button>
           </div>
@@ -363,25 +366,25 @@ export function HomeClient({
           <TownStatusCard town={activeTown} />
         ) : (
           <>
-            {/* Dynamic Responsive Marketplace Category Grid (10+ categories + All Categories) */}
+            {/* Dynamic Responsive Marketplace Category Strip (single-row swipe on mobile -> keeps live cards above the fold; clean grid on tablet/desktop) */}
             <section>
-              <div className="flex items-center justify-between mb-2.5">
+              <div className="flex items-center justify-between mb-2">
                 <h2 className="text-sm font-extrabold text-[#003D2B]">
                   {t.home.categoriesTitle}
                 </h2>
                 <Link
                   href="/explore"
-                  className="text-xs font-extrabold text-[#FF6500] hover:underline"
+                  className="inline-flex min-h-[32px] items-center text-xs font-extrabold text-[#FF6500] hover:underline"
                 >
                   {t.nationwide.allCategoriesLabel}
                 </Link>
               </div>
-              <div className="grid grid-cols-4 sm:grid-cols-5 gap-2.5">
+              <div className="-mx-4 flex gap-3 overflow-x-auto px-4 pb-1 no-scrollbar md:mx-0 md:px-0 md:grid md:grid-cols-6 md:gap-2.5 md:overflow-visible">
                 <Link
                   href="/explore"
-                  className="group flex flex-col items-center text-center active:scale-95 transition-transform"
+                  className="group flex w-[68px] shrink-0 md:w-auto flex-col items-center text-center active:scale-95 transition-transform"
                 >
-                  <div className="flex h-13 w-13 items-center justify-center rounded-2xl border border-[#003D2B]/15 bg-[#003D2B] text-[#FFC400] shadow-xs transition-transform group-hover:-translate-y-0.5">
+                  <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-[#003D2B]/15 bg-[#003D2B] text-[#FFC400] shadow-xs transition-transform group-hover:-translate-y-0.5">
                     <LayoutGrid className="h-5 w-5" strokeWidth={2.3} />
                   </div>
                   <span className="mt-1.5 text-[11px] font-bold text-[#003D2B] leading-tight line-clamp-2">
@@ -395,11 +398,11 @@ export function HomeClient({
                     <Link
                       key={cat.id}
                       href={`/explore?category=${encodeURIComponent(cat.id)}`}
-                      className="group flex flex-col items-center text-center active:scale-95 transition-transform"
+                      className="group flex w-[68px] shrink-0 md:w-auto flex-col items-center text-center active:scale-95 transition-transform"
                     >
                       <div
                         style={tileStyle}
-                        className="flex h-13 w-13 items-center justify-center rounded-2xl border shadow-xs transition-transform group-hover:-translate-y-0.5"
+                        className="flex h-12 w-12 items-center justify-center rounded-2xl border shadow-xs transition-transform group-hover:-translate-y-0.5"
                       >
                         <CategoryIcon iconKey={cat.icon_key} className="h-5 w-5" strokeWidth={2.3} />
                       </div>
@@ -845,9 +848,11 @@ export function HomeClient({
                       </button>
                     </div>
                   )}
-                  {townMerchants.map((card) => (
-                    <ShopCard key={card.outlet.id} card={card} />
-                  ))}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {townMerchants.map((card) => (
+                      <ShopCard key={card.outlet.id} card={card} />
+                    ))}
+                  </div>
                 </div>
               )}
             </section>

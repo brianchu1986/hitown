@@ -19,6 +19,8 @@ import { FloatingRequestBar } from "@/components/FloatingRequestBar";
 import { ProductCardSkeleton } from "@/components/Skeletons";
 import { TopHeader } from "@/components/TopHeader";
 import { TownStatusCard } from "@/components/TownStatusCard";
+import { useCatalogFreshness } from "@/components/useCatalogFreshness";
+import { hasDistinctOutletName } from "@/lib/catalog-freshness";
 import { formatMYR, pickLocalized } from "@/lib/i18n";
 import { buildBecomeMerchantHref, resolveKnownTown } from "@/lib/merchant-onboarding";
 import { normalizeTownId } from "@/lib/pricing";
@@ -54,6 +56,7 @@ export function DealsClient({
     townId,
     towns: appTowns,
     syncMarketplaceMeta,
+    expireLiveTownCatalog,
     t,
     addItemToCart,
   } = useApp();
@@ -63,6 +66,7 @@ export function DealsClient({
   const [selectedCategory, setSelectedCategory] = useState<string>("all");
   const [dealProducts, setDealProducts] = useState(initialDealProducts);
   const [merchantCards, setMerchantCards] = useState(initialMerchantCards);
+  const [catalogFetchedAtMs, setCatalogFetchedAtMs] = useState<number>(() => Date.now());
   const [refreshing, setRefreshing] = useState(false);
   const [catalogError, setCatalogError] = useState<"network" | "unavailable" | null>(
     initialLiveSyncError ? "unavailable" : null
@@ -130,6 +134,7 @@ export function DealsClient({
         }
         setDealProducts(Array.isArray(data.products) ? data.products : []);
         setMerchantCards(Array.isArray(data.merchantCards) ? data.merchantCards : []);
+        setCatalogFetchedAtMs(Date.now());
         setCatalogError(data.liveSyncError ? "unavailable" : null);
       })
       .catch((err) => {
@@ -177,12 +182,30 @@ export function DealsClient({
       if (Array.isArray(data.merchantCards)) {
         setMerchantCards(data.merchantCards);
       }
+      setCatalogFetchedAtMs(Date.now());
     } catch {
       setCatalogError("network");
     } finally {
       setRefreshing(false);
     }
   }, [normalizedTownId]);
+
+  const handleCatalogExpire = useCallback(() => {
+    setDealProducts([]);
+    setMerchantCards([]);
+    setCatalogError("unavailable");
+    expireLiveTownCatalog(normalizedTownId);
+  }, [expireLiveTownCatalog, normalizedTownId]);
+
+  useCatalogFreshness({
+    enabled: isTownActive && (dealProducts.length > 0 || merchantCards.length > 0),
+    fetchedAtMs: catalogFetchedAtMs,
+    isRefreshing: refreshing,
+    onBackgroundRefresh: () => {
+      void handleRefresh();
+    },
+    onExpire: handleCatalogExpire,
+  });
 
   const handleQuickAdd = useCallback(
     (product: ProductWithOutlet) => {
@@ -307,19 +330,46 @@ export function DealsClient({
                   <Flame className="h-6 w-6 text-[#FF6500]" />
                 </div>
                 <h3 className="mt-3 text-base font-extrabold text-[#003D2B]">
-                  {selectedCategory !== "all" ? t.explore.noResultsTitle : t.home.liveEmptyTownTitle}
+                  {selectedCategory !== "all"
+                    ? t.explore.noResultsTitle
+                    : merchantCards.length > 0
+                    ? t.deals.noDealsYetTitle(activeTownName)
+                    : t.home.liveEmptyTownTitle}
                 </h3>
                 <p className="mt-1.5 text-xs text-[#667085] leading-relaxed">
-                  {selectedCategory !== "all" ? t.explore.noResultsBody : t.home.liveEmptyTownBody}
+                  {selectedCategory !== "all"
+                    ? t.explore.noResultsBody
+                    : merchantCards.length > 0
+                    ? t.deals.noDealsYetBody(activeTownName, merchantCards.length)
+                    : t.home.liveEmptyTownBody}
                 </p>
                 {selectedCategory !== "all" ? (
                   <button
                     type="button"
                     onClick={() => setSelectedCategory("all")}
-                    className="mt-4 inline-flex items-center gap-1.5 rounded-2xl px-4 py-2 text-xs font-extrabold btn-tactile-orange"
+                    className="mt-4 inline-flex min-h-[42px] items-center gap-1.5 rounded-2xl px-4 py-2 text-xs font-extrabold btn-tactile-orange"
                   >
                     {t.explore.resetFilters}
                   </button>
+                ) : merchantCards.length > 0 ? (
+                  <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
+                    <Link
+                      href="/explore"
+                      className="inline-flex min-h-[42px] items-center gap-1.5 rounded-2xl px-4 py-2.5 text-xs font-extrabold btn-tactile-orange"
+                    >
+                      <span>{t.deals.browseLiveMenuCta}</span>
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </Link>
+                    <button
+                      type="button"
+                      disabled={refreshing}
+                      onClick={handleRefresh}
+                      className="inline-flex min-h-[42px] items-center gap-1.5 rounded-2xl border border-[#003D2B]/15 bg-[#FFF7E8] px-4 py-2.5 text-xs font-extrabold text-[#003D2B] disabled:opacity-60"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 text-[#FF6500] ${refreshing ? "animate-spin" : ""}`} />
+                      {t.common.refresh}
+                    </button>
+                  </div>
                 ) : (
                   <div className="mt-4 pt-3 border-t border-[#003D2B]/8 space-y-2.5">
                     <p className="text-[11px] text-[#667085] leading-relaxed">
@@ -330,7 +380,7 @@ export function DealsClient({
                         type="button"
                         disabled={refreshing}
                         onClick={handleRefresh}
-                        className="inline-flex items-center gap-1.5 rounded-2xl px-4 py-2 text-xs font-extrabold btn-tactile-orange disabled:opacity-60"
+                        className="inline-flex min-h-[42px] items-center gap-1.5 rounded-2xl px-4 py-2 text-xs font-extrabold btn-tactile-orange disabled:opacity-60"
                       >
                         <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
                         {t.home.liveEmptyRefreshCta}
@@ -341,7 +391,7 @@ export function DealsClient({
                           activeTown.state_slug,
                           effectiveTowns
                         )}
-                        className="inline-flex items-center gap-1.5 rounded-2xl border border-[#003D2B]/15 bg-[#FFF7E8] px-4 py-2 text-xs font-extrabold text-[#003D2B] hover:border-[#FF6500] transition-colors"
+                        className="inline-flex min-h-[42px] items-center gap-1.5 rounded-2xl border border-[#003D2B]/15 bg-[#FFF7E8] px-4 py-2 text-xs font-extrabold text-[#003D2B] hover:border-[#FF6500] transition-colors"
                       >
                         <Store className="h-3.5 w-3.5 text-[#FF6500]" />
                         <span>{t.merchant.emptyTownCta}</span>
@@ -352,72 +402,78 @@ export function DealsClient({
                 )}
               </div>
             ) : (
-              filteredDeals.map((product) => (
-                <div
-                  key={product.id}
-                  className="overflow-hidden rounded-3xl bg-white border border-[#003D2B]/8 shadow-[0_6px_22px_rgba(0,61,43,0.06)]"
-                >
-                  <Link
-                    href={`/m/${product.merchant_id}?outlet=${product.outlet_id}`}
-                    className="relative block h-44 w-full overflow-hidden bg-[#E8F3EC]"
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {filteredDeals.map((product) => (
+                  <div
+                    key={product.id}
+                    className="overflow-hidden rounded-3xl bg-white border border-[#003D2B]/8 shadow-[0_6px_22px_rgba(0,61,43,0.06)]"
                   >
-                    <img
-                      src={product.image_url}
-                      alt={pickLocalized(product.name, locale)}
-                      loading="lazy"
-                      decoding="async"
-                      className="h-full w-full object-cover"
-                    />
-                    {product.badge_label && (
-                      <span className="absolute top-3 left-3 rounded-full bg-[#FFC400] px-3 py-1 text-[11px] font-extrabold text-[#003D2B] shadow-xs">
-                        {pickLocalized(product.badge_label, locale)}
-                      </span>
-                    )}
-                  </Link>
-
-                  <div className="p-4">
                     <Link
                       href={`/m/${product.merchant_id}?outlet=${product.outlet_id}`}
-                      className="inline-flex items-center gap-1.5 text-xs font-bold text-[#667085] hover:text-[#003D2B]"
+                      className="relative block h-44 w-full overflow-hidden bg-[#E8F3EC]"
                     >
-                      <Store className="h-3.5 w-3.5 text-[#FF6500]" />
-                      {product.merchant_name} · {product.outlet_name}
+                      <img
+                        src={product.image_url}
+                        alt={pickLocalized(product.name, locale)}
+                        width={420}
+                        height={176}
+                        loading="lazy"
+                        decoding="async"
+                        className="h-full w-full object-cover"
+                      />
+                      {product.badge_label && (
+                        <span className="absolute top-3 left-3 rounded-full bg-[#FFC400] px-3 py-1 text-[11px] font-extrabold text-[#003D2B] shadow-xs">
+                          {pickLocalized(product.badge_label, locale)}
+                        </span>
+                      )}
                     </Link>
 
-                    <h3 className="mt-1 text-base font-extrabold text-[#003D2B]">
-                      {pickLocalized(product.name, locale)}
-                    </h3>
-
-                    {product.deal_highlight && (
-                      <div className="mt-2 inline-flex items-center gap-1.5 rounded-xl bg-[#E8F3EC] px-3 py-1.5 text-xs font-bold text-[#003D2B]">
-                        <Sparkles className="h-3.5 w-3.5 text-[#FF6500] shrink-0" />
-                        <span>{pickLocalized(product.deal_highlight, locale)}</span>
-                      </div>
-                    )}
-
-                    <p className="mt-2 text-xs text-[#667085] leading-relaxed">
-                      {pickLocalized(product.description, locale)}
-                    </p>
-
-                    <div className="mt-4 flex items-center justify-between gap-3">
-                      <div>
-                        <p className="text-lg font-extrabold text-[#003D2B]">
-                          {formatMYR(product.price_sen)}
-                        </p>
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() => handleQuickAdd(product)}
-                        className="inline-flex items-center gap-1.5 rounded-2xl px-4 py-2.5 text-xs font-extrabold btn-tactile-orange"
+                    <div className="p-4">
+                      <Link
+                        href={`/m/${product.merchant_id}?outlet=${product.outlet_id}`}
+                        className="inline-flex items-center gap-1.5 text-xs font-bold text-[#667085] hover:text-[#003D2B]"
                       >
-                        <Plus className="h-4 w-4" strokeWidth={3} />
-                        {t.deals.addToRequest}
-                      </button>
+                        <Store className="h-3.5 w-3.5 text-[#FF6500]" />
+                        {hasDistinctOutletName(product.merchant_name, product.outlet_name)
+                          ? `${product.merchant_name} · ${product.outlet_name}`
+                          : product.merchant_name}
+                      </Link>
+
+                      <h3 className="mt-1 text-base font-extrabold text-[#003D2B]">
+                        {pickLocalized(product.name, locale)}
+                      </h3>
+
+                      {product.deal_highlight && (
+                        <div className="mt-2 inline-flex items-center gap-1.5 rounded-xl bg-[#E8F3EC] px-3 py-1.5 text-xs font-bold text-[#003D2B]">
+                          <Sparkles className="h-3.5 w-3.5 text-[#FF6500] shrink-0" />
+                          <span>{pickLocalized(product.deal_highlight, locale)}</span>
+                        </div>
+                      )}
+
+                      <p className="mt-2 text-xs text-[#667085] leading-relaxed">
+                        {pickLocalized(product.description, locale)}
+                      </p>
+
+                      <div className="mt-4 flex items-center justify-between gap-3">
+                        <div>
+                          <p className="text-lg font-extrabold text-[#003D2B]">
+                            {formatMYR(product.price_sen)}
+                          </p>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => handleQuickAdd(product)}
+                          className="inline-flex min-h-[42px] items-center gap-1.5 rounded-2xl px-4 py-2.5 text-xs font-extrabold btn-tactile-orange"
+                        >
+                          <Plus className="h-4 w-4" strokeWidth={3} />
+                          {t.deals.addToRequest}
+                        </button>
+                      </div>
                     </div>
                   </div>
-                </div>
-              ))
+                ))}
+              </div>
             )}
           </section>
         )}

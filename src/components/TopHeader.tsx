@@ -26,38 +26,41 @@ export function TopHeader({ surface = "cream", towns: propTowns }: TopHeaderProp
 
   return (
     <header
-      className={`sticky top-0 z-30 px-4 pt-3 pb-2.5 border-b border-[#003D2B]/8 backdrop-blur-md ${
+      className={`sticky top-0 z-30 px-3.5 sm:px-4 pt-2.5 pb-2 border-b border-[#003D2B]/8 backdrop-blur-md ${
         surface === "white" ? "bg-white/95" : "bg-[#FFF7E8]/95"
       }`}
     >
       <div className="flex items-center justify-between gap-2">
         {/* Official Brand Logo Asset */}
-        <Link href="/" className="flex items-center shrink-0 focus:outline-none">
+        <Link
+          href="/"
+          className="flex min-h-[40px] items-center shrink-0 rounded-lg focus:outline-none"
+        >
           <img
             src="/images/logo.png"
             alt="Hi!Town"
-            width={108}
-            height={36}
-            className="h-8 w-auto object-contain select-none"
+            width={96}
+            height={32}
+            className="h-7 sm:h-8 w-auto object-contain select-none"
           />
         </Link>
 
-        <div className="flex items-center gap-1.5 min-w-0">
-          {/* Nationwide Town Selector Pill */}
+        <div className="flex items-center gap-1.5 min-w-0 shrink">
+          {/* Nationwide Town Selector Pill (never wraps language toggle on 360px screens) */}
           <button
             type="button"
             onClick={openTownPicker}
             aria-label={t.common.selectTown}
-            className="inline-flex items-center gap-1 rounded-full bg-white border border-[#003D2B]/12 px-2.5 py-1.5 text-xs font-bold text-[#003D2B] shadow-xs active:scale-95 transition-transform max-w-[138px]"
+            className="inline-flex min-h-[38px] items-center gap-1 rounded-full bg-white border border-[#003D2B]/12 px-2.5 py-1.5 text-xs font-bold text-[#003D2B] shadow-xs active:scale-95 transition-transform max-w-[116px] min-[390px]:max-w-[140px] sm:max-w-[196px] min-w-0"
           >
             <MapPin className="h-3.5 w-3.5 text-[#FF6500] shrink-0" />
             <span className="truncate">{pickLocalized(activeTown.name, locale)}</span>
             <ChevronDown className="h-3 w-3 text-[#667085] shrink-0" />
           </button>
 
-          {/* Instant EN | BM | 中文 Toggle */}
+          {/* Instant EN | BM | 中文 Toggle (strict single-line nowrap, >=36px tap height) */}
           <div
-            className="inline-flex items-center rounded-full bg-[#E8F3EC] p-0.5 border border-[#003D2B]/10"
+            className="inline-flex shrink-0 items-center rounded-full bg-[#E8F3EC] p-0.5 border border-[#003D2B]/10"
             role="group"
             aria-label="Language"
           >
@@ -67,8 +70,9 @@ export function TopHeader({ surface = "cream", towns: propTowns }: TopHeaderProp
                 <button
                   key={item.id}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => setLocale(item.id)}
-                  className={`rounded-full px-2 py-1 text-[11px] font-extrabold transition-all ${
+                  className={`min-h-[34px] shrink-0 whitespace-nowrap rounded-full px-2 sm:px-2.5 py-1 text-[11px] font-extrabold leading-none transition-all ${
                     active
                       ? "bg-[#003D2B] text-white shadow-xs"
                       : "text-[#003D2B]/75 hover:text-[#003D2B]"

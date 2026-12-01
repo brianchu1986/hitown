@@ -6,6 +6,7 @@ import { Bike, Clock, MapPin, ShoppingBag, ChevronRight } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
 import { CategoryIcon } from "@/components/CategoryIcon";
 import { SaveButton } from "@/components/SaveButton";
+import { hasDistinctOutletName } from "@/lib/catalog-freshness";
 import { formatMYR, pickLocalized } from "@/lib/i18n";
 import type { MerchantOutletCard } from "@/types/hitown";
 
@@ -36,6 +37,8 @@ export const ShopCard = React.memo(function ShopCard({ card }: ShopCardProps) {
         <img
           src={merchant.cover_image_url}
           alt={merchant.merchant_name}
+          width={96}
+          height={96}
           loading="lazy"
           decoding="async"
           className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
@@ -53,7 +56,9 @@ export const ShopCard = React.memo(function ShopCard({ card }: ShopCardProps) {
                 merchantId: merchant.id,
                 outletId: outlet.id,
                 townId: outlet.town_id,
-                labelHint: `${merchant.merchant_name} — ${outlet.outlet_name}`,
+                labelHint: hasDistinctOutletName(merchant.merchant_name, outlet.outlet_name)
+                  ? `${merchant.merchant_name} — ${outlet.outlet_name}`
+                  : merchant.merchant_name,
               })
             }
           />
@@ -67,9 +72,11 @@ export const ShopCard = React.memo(function ShopCard({ card }: ShopCardProps) {
               <h3 className="truncate text-sm font-extrabold text-[#003D2B]">
                 {merchant.merchant_name}
               </h3>
-              <p className="truncate text-xs font-semibold text-[#667085]">
-                {outlet.outlet_name}
-              </p>
+              {hasDistinctOutletName(merchant.merchant_name, outlet.outlet_name) && (
+                <p className="truncate text-xs font-semibold text-[#667085]">
+                  {outlet.outlet_name}
+                </p>
+              )}
             </div>
             <span
               className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-extrabold ${statusPill.cls}`}

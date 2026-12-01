@@ -48,7 +48,7 @@ export function BottomNav() {
   return (
     <nav
       aria-label="Primary Navigation"
-      className="fixed bottom-0 left-1/2 -translate-x-1/2 z-40 w-full max-w-md bg-white/95 backdrop-blur-md border-t border-[#003D2B]/10 px-2 pt-2 pb-safe shadow-[0_-4px_20px_rgba(0,61,43,0.06)]"
+      className="fixed bottom-0 left-1/2 -translate-x-1/2 z-40 w-full max-w-md md:max-w-2xl lg:max-w-4xl bg-white/95 backdrop-blur-md border-t border-[#003D2B]/10 px-2 pt-2 pb-safe shadow-[0_-4px_20px_rgba(0,61,43,0.06)]"
     >
       <div className="grid grid-cols-5 gap-1">
         {tabs.map((tab) => {
@@ -58,7 +58,8 @@ export function BottomNav() {
             <Link
               key={tab.href}
               href={tab.href}
-              className={`relative flex flex-col items-center justify-center rounded-2xl py-1.5 transition-all active:scale-95 ${
+              aria-current={active ? "page" : undefined}
+              className={`relative flex min-h-[52px] flex-col items-center justify-center rounded-2xl py-1.5 transition-all active:scale-95 ${
                 active ? "text-[#FF6500]" : "text-[#667085] hover:text-[#003D2B]"
               }`}
             >

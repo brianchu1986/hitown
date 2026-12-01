@@ -24,6 +24,7 @@ import { ShopCard } from "@/components/ShopCard";
 import { MerchantCardSkeleton, ProductCardSkeleton } from "@/components/Skeletons";
 import { TopHeader } from "@/components/TopHeader";
 import { TownStatusCard } from "@/components/TownStatusCard";
+import { useCatalogFreshness } from "@/components/useCatalogFreshness";
 import { pickLocalized } from "@/lib/i18n";
 import { buildBecomeMerchantHref, resolveKnownTown } from "@/lib/merchant-onboarding";
 import { normalizeTownId } from "@/lib/pricing";
@@ -65,6 +66,7 @@ export function ExploreClient({
     towns: appTowns,
     syncMarketplaceMeta,
     syncLiveTownCatalog,
+    expireLiveTownCatalog,
     addItemToCart,
   } = useApp();
 
@@ -94,6 +96,7 @@ export function ExploreClient({
 
   const [merchantCards, setMerchantCards] = useState<MerchantOutletCard[]>(initialMerchantCards);
   const [products, setProducts] = useState<ProductWithOutlet[]>(initialProducts);
+  const [catalogFetchedAtMs, setCatalogFetchedAtMs] = useState<number>(() => Date.now());
   const [fetchState, setFetchState] = useState<ExploreFetchState>(
     initialLiveSyncError ? "unavailable" : "idle"
   );
@@ -180,13 +183,16 @@ export function ExploreClient({
           ? data.merchantCards
           : [];
         const nextProducts: ProductWithOutlet[] = Array.isArray(data.products) ? data.products : [];
+        const fetchedAtMs = Date.now();
         setMerchantCards(nextMerchants);
         setProducts(nextProducts);
+        setCatalogFetchedAtMs(fetchedAtMs);
         if (selectedCategory === "all" && fulfillment === "all" && !debouncedQuery.trim()) {
           syncLiveTownCatalog({
             townId: normalizedTownId,
             merchantCards: nextMerchants,
             products: nextProducts,
+            fetchedAtMs,
             expired: Boolean(data.liveSyncError),
           });
         }
@@ -206,6 +212,22 @@ export function ExploreClient({
       controller.abort();
     };
   }, [normalizedTownId, isTownActive, selectedCategory, fulfillment, debouncedQuery, retryCounter]);
+
+  const handleCatalogExpire = useCallback(() => {
+    setMerchantCards([]);
+    setProducts([]);
+    hasLoadedDataRef.current = false;
+    setFetchState("unavailable");
+    expireLiveTownCatalog(normalizedTownId);
+  }, [expireLiveTownCatalog, normalizedTownId]);
+
+  useCatalogFreshness({
+    enabled: isTownActive && (merchantCards.length > 0 || products.length > 0),
+    fetchedAtMs: catalogFetchedAtMs,
+    isRefreshing: fetchState === "refreshing" || fetchState === "initial_loading",
+    onBackgroundRefresh: () => setRetryCounter((n) => n + 1),
+    onExpire: handleCatalogExpire,
+  });
 
   const handleQuickAdd = useCallback(
     (product: ProductWithOutlet) => {
@@ -361,8 +383,8 @@ export function ExploreClient({
               })}
             </div>
 
-            {/* Fulfillment Mode Filter */}
-            <div className="flex flex-wrap gap-2">
+            {/* Fulfillment Mode Filter (single clean scrollable row on mobile) */}
+            <div className="-mx-4 flex flex-nowrap gap-2 overflow-x-auto px-4 pb-0.5 no-scrollbar">
               {(
                 [
                   { id: "all", label: t.explore.allFulfillment, icon: null },
@@ -377,13 +399,13 @@ export function ExploreClient({
                     key={opt.id}
                     type="button"
                     onClick={() => setFulfillment(opt.id)}
-                    className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[11px] font-bold border transition-all ${
+                    className={`inline-flex min-h-[36px] shrink-0 whitespace-nowrap items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-bold border transition-all ${
                       active
                         ? "bg-[#FFC400] text-[#003D2B] border-[#FFC400]"
                         : "bg-white text-[#667085] border-[#003D2B]/10"
                     }`}
                   >
-                    {Icon && <Icon className="h-3 w-3" />}
+                    {Icon && <Icon className="h-3.5 w-3.5" />}
                     {opt.label}
                   </button>
                 );
@@ -503,7 +525,7 @@ export function ExploreClient({
                 )}
               </div>
             ) : viewMode === "products" ? (
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3">
                 {products.map((product) => (
                   <ProductCard
                     key={product.id}
@@ -513,7 +535,7 @@ export function ExploreClient({
                 ))}
               </div>
             ) : (
-              <div className="space-y-3">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 {merchantCards.map((card) => (
                   <ShopCard key={card.outlet.id} card={card} />
                 ))}

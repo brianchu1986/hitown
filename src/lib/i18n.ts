@@ -93,6 +93,9 @@ export interface Dictionary {
     featuredPicksTitle: string;
     neighborhoodHighlights: string;
     addToRequest: string;
+    noDealsYetTitle: (townName: string) => string;
+    noDealsYetBody: (townName: string, shopCount: number) => string;
+    browseLiveMenuCta: string;
   };
   outlet: {
     operatingHours: string;
@@ -403,6 +406,12 @@ export interface Dictionary {
     itemsExploredLabel: string;
     savedCountLabel: string;
     milestonesTitle: string;
+    viewMilestonesCta: (unlocked: number, total: number) => string;
+    hideMilestonesCta: string;
+    clearPersonalizationConfirmTitle: string;
+    clearPersonalizationConfirmBody: string;
+    clearPersonalizationConfirmCta: string;
+    clearPersonalizationCancelCta: string;
     milestoneUnlockedToast: (title: string) => string;
     milestones: Record<DiscoveryMilestoneId, { title: string; description: string }>;
   };
@@ -482,11 +491,17 @@ const en: Dictionary = {
   },
   deals: {
     title: "Town Picks & Deals",
-    subtitle: "Handpicked local bundles and morning favorites around Batu Pahat",
+    subtitle: "Handpicked local bundles and morning favorites around town",
     townPicksBadge: "Local Highlight",
     featuredPicksTitle: "Today's Neighborhood Picks",
     neighborhoodHighlights: "Why locals love these spots",
     addToRequest: "Add to Request",
+    noDealsYetTitle: (townName) => `No special deals posted in ${townName} yet`,
+    noDealsYetBody: (townName, shopCount) =>
+      `${shopCount} live shop${shopCount === 1 ? "" : "s"} in ${townName} ${
+        shopCount === 1 ? "is" : "are"
+      } open to browse right now. Explore the full live menu!`,
+    browseLiveMenuCta: "Browse Live Menu",
   },
   outlet: {
     operatingHours: "Hours",
@@ -911,6 +926,13 @@ const en: Dictionary = {
     itemsExploredLabel: "Items Explored",
     savedCountLabel: "Saved",
     milestonesTitle: "Discovery Milestones",
+    viewMilestonesCta: (unlocked, total) => `Milestones (${unlocked}/${total})`,
+    hideMilestonesCta: "Hide",
+    clearPersonalizationConfirmTitle: "Reset personalization on this device?",
+    clearPersonalizationConfirmBody:
+      "This clears saved shops, saved items, browsing history, and Town Passport stamps. Your guest inquiry tracking links stay safe.",
+    clearPersonalizationConfirmCta: "Yes, clear data",
+    clearPersonalizationCancelCta: "Cancel",
     milestoneUnlockedToast: (title) => `Milestone unlocked: ${title}`,
     milestones: {
       first_spot: {
@@ -1111,11 +1133,15 @@ const bm: Dictionary = {
   },
   deals: {
     title: "Pilihan & Tawaran Bandar",
-    subtitle: "Kombo tempatan dan kegemaran pagi sekitar Batu Pahat",
+    subtitle: "Kombo tempatan dan kegemaran pagi sekitar bandar anda",
     townPicksBadge: "Sorotan Lokal",
     featuredPicksTitle: "Pilihan Kejiranan Hari Ini",
     neighborhoodHighlights: "Mengapa warga tempatan suka",
     addToRequest: "Tambah ke Permintaan",
+    noDealsYetTitle: (townName) => `Tiada tawaran khas di ${townName} buat masa ini`,
+    noDealsYetBody: (townName, shopCount) =>
+      `${shopCount} kedai langsung di ${townName} tersedia untuk dilayari sekarang. Lihat menu penuh di Teroka!`,
+    browseLiveMenuCta: "Lihat Menu Langsung",
   },
   outlet: {
     operatingHours: "Waktu Operasi",
@@ -1541,6 +1567,13 @@ const bm: Dictionary = {
     itemsExploredLabel: "Item Diterokai",
     savedCountLabel: "Disimpan",
     milestonesTitle: "Pencapaian Penerokaan",
+    viewMilestonesCta: (unlocked, total) => `Pencapaian (${unlocked}/${total})`,
+    hideMilestonesCta: "Sembunyi",
+    clearPersonalizationConfirmTitle: "Set semula pemperibadian pada peranti ini?",
+    clearPersonalizationConfirmBody:
+      "Ini akan mengosongkan kedai & produk disimpan, sejarah baru dilihat dan cop Pasport Bandar. Pautan jejak permintaan anda kekal selamat.",
+    clearPersonalizationConfirmCta: "Ya, kosongkan",
+    clearPersonalizationCancelCta: "Batal",
     milestoneUnlockedToast: (title) => `Pencapaian dibuka: ${title}`,
     milestones: {
       first_spot: {
@@ -1739,11 +1772,15 @@ const zh: Dictionary = {
   },
   deals: {
     title: "小镇精选与优惠",
-    subtitle: "峇株巴辖本地人推荐的晨间组合与社区好物",
+    subtitle: "本地人推荐的晨间组合与社区好物",
     townPicksBadge: "小镇推荐",
     featuredPicksTitle: "今日邻里精选",
     neighborhoodHighlights: "本地街坊力荐",
     addToRequest: "加入咨询单",
+    noDealsYetTitle: (townName) => `${townName} 暂未发布特别优惠`,
+    noDealsYetBody: (townName, shopCount) =>
+      `${townName} 当前有 ${shopCount} 家本地好店正在营业，快去「发现」浏览完整实时菜单吧！`,
+    browseLiveMenuCta: "浏览实时菜单",
   },
   outlet: {
     operatingHours: "营业时间",
@@ -2139,6 +2176,13 @@ const zh: Dictionary = {
     itemsExploredLabel: "看过商品",
     savedCountLabel: "已收藏",
     milestonesTitle: "探索成就",
+    viewMilestonesCta: (unlocked, total) => `探索成就 (${unlocked}/${total})`,
+    hideMilestonesCta: "收起",
+    clearPersonalizationConfirmTitle: "确认清除本机个性化数据？",
+    clearPersonalizationConfirmBody:
+      "将清空收藏门店、收藏商品、浏览记录与小镇护照印章。您的咨询单私密追踪记录将完好保留。",
+    clearPersonalizationConfirmCta: "确认清除",
+    clearPersonalizationCancelCta: "取消",
     milestoneUnlockedToast: (title) => `解锁成就：${title}`,
     milestones: {
       first_spot: {

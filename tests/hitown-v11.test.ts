@@ -67,6 +67,7 @@ import {
   clearPersonalizationStorage,
   computeExplorerSummary,
   createEmptyPersonalizationState,
+  getAllUniqueVisitedOutletIds,
   LEGACY_VISITED_OUTLETS_KEY,
   loadPersonalizationState,
   MAX_RECENT_OUTLETS,
@@ -81,6 +82,12 @@ import {
   toggleFavouriteProductInState,
   type StorageLike,
 } from "@/lib/personalization";
+import {
+  CLIENT_CATALOG_EXPIRY_MS,
+  CLIENT_CATALOG_REFRESH_MS,
+  evaluateClientCatalogFreshness,
+  hasDistinctOutletName,
+} from "@/lib/catalog-freshness";
 import { recordRecentTown, requiresCartClearOnTownSwitch } from "@/lib/town-switch";
 import {
   applyInquiryStatusUpdate,
@@ -1974,9 +1981,11 @@ describe("HT-M03 Guest Personalization, Catalog Validation & Discovery Achieveme
     storage.setItem("hitown_guest_inquiries_v1", JSON.stringify([{ hitown_inquiry_id: "ht_keep_1" }]));
     storage.setItem(LEGACY_VISITED_OUTLETS_KEY, JSON.stringify(["out_legacy_1", "out_legacy_1"]));
 
-    // Migrates legacy visited outlets cleanly
+    // Migrates legacy visited outlets WITHOUT inventing unearned town-specific Town Passport stamps
     let state = loadPersonalizationState(storage, { defaultTownId: "batu_pahat" });
-    assert.deepEqual(state.explorer_by_town.batu_pahat?.visited_outlet_ids, ["out_legacy_1"]);
+    assert.deepEqual(state.legacy_visited_outlet_ids, ["out_legacy_1"]);
+    assert.equal(Object.keys(state.explorer_by_town).length, 0);
+    assert.deepEqual(getAllUniqueVisitedOutletIds(state), ["out_legacy_1"]);
 
     // Bounds & most-recent-first deduplication for recent outlets & products
     for (let i = 1; i <= MAX_RECENT_OUTLETS + 5; i++) {
@@ -2246,5 +2255,131 @@ describe("HT-M03 Guest Personalization, Catalog Validation & Discovery Achieveme
     const css = fs.readFileSync(path.join(process.cwd(), "src/app/globals.css"), "utf8");
     assert.ok(css.includes(".heart-pop"));
     assert.ok(css.includes("prefers-reduced-motion: reduce"));
+  });
+});
+
+describe("HT-M04 Mobile UX Polish, Active Catalog Expiry & Personalization Hardening", () => {
+  it("evaluates active client catalog freshness (fresh < 5m, stale_needs_refresh 5m-10m, expired >= 10m)", () => {
+    const t0 = 1_760_000_000_000;
+    assert.equal(evaluateClientCatalogFreshness(null, t0), "expired");
+    assert.equal(evaluateClientCatalogFreshness(undefined, t0), "expired");
+    assert.equal(evaluateClientCatalogFreshness(0, t0), "expired");
+    assert.equal(evaluateClientCatalogFreshness(t0, t0 + 60_000), "fresh");
+    assert.equal(
+      evaluateClientCatalogFreshness(t0, t0 + CLIENT_CATALOG_REFRESH_MS - 1),
+      "fresh"
+    );
+    assert.equal(
+      evaluateClientCatalogFreshness(t0, t0 + CLIENT_CATALOG_REFRESH_MS),
+      "stale_needs_refresh"
+    );
+    assert.equal(
+      evaluateClientCatalogFreshness(t0, t0 + CLIENT_CATALOG_EXPIRY_MS - 1),
+      "stale_needs_refresh"
+    );
+    assert.equal(
+      evaluateClientCatalogFreshness(t0, t0 + CLIENT_CATALOG_EXPIRY_MS),
+      "expired"
+    );
+
+    // Distinct outlet subtitle helper avoids repeating identical merchant & outlet names
+    assert.equal(hasDistinctOutletName("Muu Tea Cafe", "Muu Tea Cafe"), false);
+    assert.equal(hasDistinctOutletName("Muu Tea Cafe", "  muu tea cafe  "), false);
+    assert.equal(hasDistinctOutletName("Muu Tea Cafe", ""), false);
+    assert.equal(hasDistinctOutletName("Muu Tea Cafe", "Jalan Rahmat"), true);
+  });
+
+  it("prevents unearned Town Passport stamps on legacy migration and transitions cleanly upon verified visit", () => {
+    const store = new Map<string, string>();
+    const storage: StorageLike = {
+      getItem: (k) => (store.has(k) ? store.get(k)! : null),
+      setItem: (k, v) => void store.set(k, v),
+      removeItem: (k) => void store.delete(k),
+    };
+    storage.setItem(LEGACY_VISITED_OUTLETS_KEY, JSON.stringify(["out_legacy_a", "out_legacy_b"]));
+
+    let state = loadPersonalizationState(storage, { defaultTownId: "batu_pahat" });
+    const summaryBefore = computeExplorerSummary(state, "batu_pahat", BASELINE_MALAYSIA_TOWNS);
+    // Zero unearned Town Passport stamps before a verified town-scoped visit
+    assert.equal(summaryBefore.passportStamps.length, 0);
+    assert.equal(summaryBefore.townVisitedOutlets, 0);
+    // Engagement count still preserves unique visited outlets
+    assert.equal(summaryBefore.totalUniqueOutlets, 2);
+
+    // Visiting out_legacy_a in batu_pahat promotes it to a real town stamp without double-counting
+    state = recordVisitedOutletInState(state, {
+      merchant_id: "m_a",
+      outlet_id: "out_legacy_a",
+      town_id: "batu_pahat",
+    }).next;
+    assert.deepEqual(state.legacy_visited_outlet_ids, ["out_legacy_b"]);
+    const summaryAfter = computeExplorerSummary(state, "batu_pahat", BASELINE_MALAYSIA_TOWNS);
+    assert.equal(summaryAfter.passportStamps.length, 1);
+    assert.equal(summaryAfter.passportStamps[0].town_id, "batu_pahat");
+    assert.equal(summaryAfter.townVisitedOutlets, 1);
+    assert.equal(summaryAfter.totalUniqueOutlets, 2);
+  });
+
+  it("handles rapid favourite toggling deterministically and keeps optimized logo + trilingual HT-M04 copy", () => {
+    let state = createEmptyPersonalizationState();
+    // Rapidly toggle the same item on -> off -> on
+    const r1 = toggleFavouriteProductInState(state, {
+      item_id: "itm_1",
+      merchant_id: "m_1",
+      outlet_id: "out_1",
+      town_id: "batu_pahat",
+    });
+    assert.equal(r1.saved, true);
+    const r2 = toggleFavouriteProductInState(r1.next, {
+      item_id: "itm_1",
+      merchant_id: "m_1",
+      outlet_id: "out_1",
+      town_id: "batu_pahat",
+    });
+    assert.equal(r2.saved, false);
+    assert.equal(r2.next.favourite_products.length, 0);
+    const r3 = toggleFavouriteProductInState(r2.next, {
+      item_id: "itm_1",
+      merchant_id: "m_1",
+      outlet_id: "out_1",
+      town_id: "batu_pahat",
+    });
+    assert.equal(r3.saved, true);
+    state = r3.next;
+
+    // 2 more favourites -> deterministically unlocks favourite_curator on 3rd save
+    state = toggleFavouriteProductInState(state, {
+      item_id: "itm_2",
+      merchant_id: "m_1",
+      outlet_id: "out_1",
+      town_id: "batu_pahat",
+    }).next;
+    const thirdSave = toggleFavouriteMerchantInState(state, {
+      merchant_id: "m_1",
+      outlet_id: "out_1",
+      town_id: "batu_pahat",
+    });
+    assert.equal(thirdSave.saved, true);
+    assert.equal(thirdSave.newlyUnlocked, "favourite_curator");
+    assert.equal(thirdSave.next.unlocked_milestones.includes("favourite_curator"), true);
+
+    // EN/BM/ZH parity for HT-M04 Deals & Me hub additions
+    for (const locale of ["en", "bm", "zh"] as const) {
+      const d = DICTIONARIES[locale].deals;
+      assert.ok(d.noDealsYetTitle("Batu Pahat").includes("Batu Pahat"));
+      assert.ok(d.noDealsYetBody("Batu Pahat", 1).includes("1"));
+      assert.ok(d.browseLiveMenuCta.length > 0);
+      const p = DICTIONARIES[locale].personalization;
+      assert.ok(p.viewMilestonesCta(1, 6).includes("1/6"));
+      assert.ok(p.hideMilestonesCta.length > 0);
+      assert.ok(p.clearPersonalizationConfirmTitle.length > 0);
+      assert.ok(p.clearPersonalizationConfirmBody.length > 0);
+      assert.ok(p.clearPersonalizationConfirmCta.length > 0);
+      assert.ok(p.clearPersonalizationCancelCta.length > 0);
+    }
+
+    // Optimized logo asset guardrail (< 40 KB vs 674 KB baseline)
+    const logoBytes = fs.statSync(path.join(process.cwd(), "public/images/logo.png")).size;
+    assert.ok(logoBytes > 0 && logoBytes < 40_000, `Expected optimized logo.png < 40KB, got ${logoBytes}`);
   });
 });

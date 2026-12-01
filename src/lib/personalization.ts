@@ -80,6 +80,12 @@ export interface PersonalizationStateV1 {
   recent_outlets: RecentOutletEntry[];
   recent_products: RecentProductEntry[];
   explorer_by_town: Record<string, TownExplorerRecord>;
+  /**
+   * Outlet IDs migrated from legacy `hitown_visited_outlets_v1` (which lacked `town_id`).
+   * Counted in unique visited outlets for engagement tracking without awarding
+   * unearned town-specific Town Passport stamps.
+   */
+  legacy_visited_outlet_ids: string[];
   unlocked_milestones: DiscoveryMilestoneId[];
 }
 
@@ -91,6 +97,7 @@ export function createEmptyPersonalizationState(): PersonalizationStateV1 {
     recent_outlets: [],
     recent_products: [],
     explorer_by_town: {},
+    legacy_visited_outlet_ids: [],
     unlocked_milestones: [],
   };
 }
@@ -262,6 +269,10 @@ export function loadPersonalizationState(
           }
         }
 
+        if (Array.isArray(parsed.legacy_visited_outlet_ids)) {
+          base.legacy_visited_outlet_ids = dedupeStrings(parsed.legacy_visited_outlet_ids, 100);
+        }
+
         if (Array.isArray(parsed.unlocked_milestones)) {
           const validMilestones = new Set<DiscoveryMilestoneId>([
             "first_spot",
@@ -280,20 +291,15 @@ export function loadPersonalizationState(
       }
     }
 
-    // Legacy migration: hydrate previously visited outlets if no v1 personalization store exists yet
+    // Legacy migration: hydrate previously visited outlets without inventing town-specific passport stamps
+    // because legacy `hitown_visited_outlets_v1` did not record which town each outlet belonged to.
     const legacyRaw = storage.getItem(LEGACY_VISITED_OUTLETS_KEY);
     if (legacyRaw) {
       const parsedLegacy = JSON.parse(legacyRaw);
       if (Array.isArray(parsedLegacy)) {
         const legacyIds = dedupeStrings(parsedLegacy, 100);
         if (legacyIds.length > 0) {
-          base.explorer_by_town[defaultTown] = {
-            town_id: defaultTown,
-            visited_outlet_ids: legacyIds,
-            viewed_item_ids: [],
-            first_explored_at: fallbackIso,
-            last_explored_at: fallbackIso,
-          };
+          base.legacy_visited_outlet_ids = legacyIds;
           base.unlocked_milestones = computeUnlockedMilestones(base);
         }
       }
@@ -459,6 +465,9 @@ export function recordVisitedOutletInState(
   const draft: PersonalizationStateV1 = {
     ...state,
     recent_outlets: nextRecentOutlets,
+    legacy_visited_outlet_ids: (state.legacy_visited_outlet_ids || []).filter(
+      (id) => id !== outletId
+    ),
     explorer_by_town: {
       ...state.explorer_by_town,
       [townId]: {
@@ -554,6 +563,9 @@ export function getAllUniqueVisitedOutletIds(state: PersonalizationStateV1): str
   const set = new Set<string>();
   for (const record of Object.values(state.explorer_by_town)) {
     for (const id of record.visited_outlet_ids) set.add(id);
+  }
+  for (const id of state.legacy_visited_outlet_ids || []) {
+    if (isNonEmptyString(id)) set.add(id.trim());
   }
   return Array.from(set);
 }
@@ -972,7 +984,12 @@ export function buildPersonalizedHomeSections(
   }
 
   const recommendedProducts: ProductWithOutlet[] = [];
-  if (affinityCategories.size > 0 || affinitySections.size > 0) {
+  // In a single-merchant town, skip stacking a redundant Recommended rail when Continue Exploring
+  // already surfaces fresh sibling items from that same shop.
+  if (
+    (affinityCategories.size > 0 || affinitySections.size > 0) &&
+    !(singleMerchantTown && continueProducts.length > 0)
+  ) {
     const scored = liveProducts
       .filter((p) => !usedProductIds.has(p.id))
       .map((p) => {
@@ -986,7 +1003,7 @@ export function buildPersonalizedHomeSections(
       .filter((entry) => entry.score > 0)
       .sort((a, b) => b.score - a.score || a.p.sort_order - b.p.sort_order);
 
-    for (const { p } of scored.slice(0, 6)) {
+    for (const { p } of scored.slice(0, singleMerchantTown ? 4 : 6)) {
       recommendedProducts.push(p);
       usedProductIds.add(p.id);
     }

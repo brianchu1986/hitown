@@ -32,8 +32,8 @@ export function SaveButton({
     window.setTimeout(() => setPopping(false), 260);
   };
 
-  const dim = size === "md" ? "h-10 w-10" : "h-8 w-8";
-  const iconDim = size === "md" ? "h-4.5 w-4.5" : "h-4 w-4";
+  const dim = size === "md" ? "h-11 w-11" : "h-9 w-9";
+  const iconDim = size === "md" ? "h-5 w-5" : "h-4 w-4";
 
   return (
     <button
@@ -41,7 +41,7 @@ export function SaveButton({
       onClick={handleClick}
       aria-pressed={saved}
       aria-label={ariaLabel}
-      className={`inline-flex items-center justify-center rounded-full border shadow-xs transition-colors active:scale-95 ${dim} ${
+      className={`relative inline-flex items-center justify-center rounded-full border shadow-xs transition-colors active:scale-95 after:content-[''] after:absolute after:-inset-1.5 ${dim} ${
         saved
           ? "bg-[#FFF7E8] border-[#FF6500]/35 text-[#FF6500]"
           : "bg-white/95 border-[#003D2B]/12 text-[#003D2B]/70 hover:text-[#FF6500]"

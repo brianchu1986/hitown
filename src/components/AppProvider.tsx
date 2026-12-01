@@ -1,8 +1,9 @@
 "use client";
 
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { BASELINE_MALAYSIA_TOWNS, MALAYSIA_STATES } from "@/data/malaysia-locations";
 import { TownSelectorSheet } from "@/components/TownSelectorSheet";
+import { evaluateClientCatalogFreshness } from "@/lib/catalog-freshness";
 import { DICTIONARIES, pickLocalized, type Dictionary } from "@/lib/i18n";
 import { DEFAULT_MARKETPLACE_CATEGORIES } from "@/lib/marketplace-categories";
 import { resolveKnownTown } from "@/lib/merchant-onboarding";
@@ -17,6 +18,7 @@ import {
   savePersonalizationState,
   toggleFavouriteMerchantInState,
   toggleFavouriteProductInState,
+  type DiscoveryMilestoneId,
   type PersonalizationStateV1,
 } from "@/lib/personalization";
 import {
@@ -78,6 +80,17 @@ export interface LiveTownCatalogCache {
   expired: boolean;
 }
 
+export interface LiveTownCatalogFetchResult {
+  ok: boolean;
+  errorKind: "network" | "unavailable" | null;
+  townId: string;
+  merchantCards: MerchantOutletCard[];
+  products: ProductWithOutlet[];
+  towns?: Town[];
+  categories?: Category[];
+  fetchedAtMs: number;
+}
+
 interface AppContextValue {
   hydrated: boolean;
   locale: Locale;
@@ -97,8 +110,14 @@ interface AppContextValue {
     townId: string;
     merchantCards: MerchantOutletCard[];
     products: ProductWithOutlet[];
+    fetchedAtMs?: number;
     expired?: boolean;
   }) => void;
+  expireLiveTownCatalog: (townId: string) => void;
+  fetchLiveTownCatalog: (
+    townId: string,
+    options?: { forceRefresh?: boolean }
+  ) => Promise<LiveTownCatalogFetchResult>;
   townPickerOpen: boolean;
   openTownPicker: () => void;
   closeTownPicker: () => void;
@@ -202,6 +221,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [hasUnsavedFormInput, setHasUnsavedFormInput] = useState(false);
   const [isSubmittingInquiry, setIsSubmittingInquiry] = useState(false);
 
+  // Refs for deterministic React 18/19 state transitions, deduplication, and zero redundant SSR fetches
+  const hasSyncedMarketplaceMetaRef = useRef(false);
+  const liveTownCatalogRef = useRef<LiveTownCatalogCache | null>(null);
+  const inFlightCatalogRef = useRef<Map<string, Promise<LiveTownCatalogFetchResult>>>(new Map());
+  const personalizationRef = useRef<PersonalizationStateV1>(personalization);
+  const seenMilestonesRef = useRef<Set<DiscoveryMilestoneId> | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  liveTownCatalogRef.current = liveTownCatalog;
+  personalizationRef.current = personalization;
+
   // Hydrate persisted state safely on client
   useEffect(() => {
     try {
@@ -236,40 +266,49 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const savedInquiries = localStorage.getItem(STORAGE_KEYS.inquiries);
       if (savedInquiries) setGuestInquiries(JSON.parse(savedInquiries));
 
-      setPersonalization(
-        loadPersonalizationState(localStorage, { defaultTownId: initialTown })
-      );
+      const loadedPersonalization = loadPersonalizationState(localStorage, {
+        defaultTownId: initialTown,
+      });
+      personalizationRef.current = loadedPersonalization;
+      seenMilestonesRef.current = new Set(loadedPersonalization.unlocked_milestones);
+      setPersonalization(loadedPersonalization);
     } catch {
-      // Ignore corrupt localStorage entries
+      seenMilestonesRef.current = new Set();
     }
     setHydrated(true);
   }, []);
 
-  // Background refresh of dynamic nationwide marketplace config on mount (non-blocking)
+  // Fallback refresh of dynamic nationwide marketplace config ONLY on routes without SSR metadata sync
   useEffect(() => {
     let active = true;
-    fetch("/api/marketplace-config")
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (!active || !data || typeof data !== "object") return;
-        if (Array.isArray(data.states) && data.states.length > 0) {
-          setStates(data.states);
-        }
-        if (Array.isArray(data.towns) && data.towns.length > 0) {
-          setTowns(data.towns);
-        }
-        if (Array.isArray(data.categories)) {
-          setCategories(data.categories);
-        }
-        if ("free_plan_offer" in data) {
-          setFreePlanOffer(data.free_plan_offer ?? null);
-        }
-      })
-      .catch(() => {
-        // Offline or transient error: keep baseline nationwide config cleanly
-      });
+    const timer = window.setTimeout(() => {
+      if (!active || hasSyncedMarketplaceMetaRef.current) return;
+      fetch("/api/marketplace-config")
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (!active || !data || typeof data !== "object") return;
+          hasSyncedMarketplaceMetaRef.current = true;
+          if (Array.isArray(data.states) && data.states.length > 0) {
+            setStates(data.states);
+          }
+          if (Array.isArray(data.towns) && data.towns.length > 0) {
+            setTowns(data.towns);
+          }
+          if (Array.isArray(data.categories)) {
+            setCategories(data.categories);
+          }
+          if ("free_plan_offer" in data) {
+            setFreePlanOffer(data.free_plan_offer ?? null);
+          }
+        })
+        .catch(() => {
+          // Offline or transient error: keep baseline nationwide config cleanly
+        });
+    }, 180);
+
     return () => {
       active = false;
+      window.clearTimeout(timer);
     };
   }, []);
 
@@ -320,10 +359,37 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
-    setTimeout(() => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
       setToastMessage((prev) => (prev === msg ? null : prev));
-    }, 2200);
+    }, 2400);
   }, []);
+
+  // Announce newly unlocked discovery milestones deterministically (React 18/19 safe, never on hydration)
+  useEffect(() => {
+    if (!hydrated) return;
+    if (seenMilestonesRef.current === null) {
+      seenMilestonesRef.current = new Set(personalization.unlocked_milestones);
+      return;
+    }
+    const newlyUnlocked: DiscoveryMilestoneId[] = [];
+    for (const id of personalization.unlocked_milestones) {
+      if (!seenMilestonesRef.current.has(id)) {
+        seenMilestonesRef.current.add(id);
+        newlyUnlocked.push(id);
+      }
+    }
+    if (newlyUnlocked.length > 0) {
+      const dict = DICTIONARIES[locale].personalization;
+      const milestone = dict.milestones[newlyUnlocked[0]];
+      if (milestone) {
+        showToast(dict.milestoneUnlockedToast(milestone.title));
+      }
+    }
+  }, [hydrated, personalization.unlocked_milestones, locale, showToast]);
 
   const setLocale = useCallback((next: Locale) => {
     setLocaleState(next);
@@ -358,6 +424,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
 
   const syncMarketplaceMeta = useCallback((patch: MarketplaceMetaPatch) => {
+    if (
+      (patch.states && patch.states.length > 0) ||
+      (patch.towns && patch.towns.length > 0) ||
+      patch.categories !== undefined
+    ) {
+      hasSyncedMarketplaceMetaRef.current = true;
+    }
     if (patch.states && patch.states.length > 0) {
       setStates(patch.states);
     }
@@ -377,17 +450,143 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       townId: string;
       merchantCards: MerchantOutletCard[];
       products: ProductWithOutlet[];
+      fetchedAtMs?: number;
       expired?: boolean;
     }) => {
-      setLiveTownCatalog({
+      const nextCache: LiveTownCatalogCache = {
         townId: normalizeTownId(patch.townId),
         merchantCards: patch.merchantCards,
         products: patch.products,
-        fetchedAtMs: Date.now(),
+        fetchedAtMs: patch.fetchedAtMs ?? Date.now(),
         expired: Boolean(patch.expired),
-      });
+      };
+      liveTownCatalogRef.current = nextCache;
+      setLiveTownCatalog(nextCache);
     },
     []
+  );
+
+  const expireLiveTownCatalog = useCallback((targetTownId: string) => {
+    const normalized = normalizeTownId(targetTownId);
+    setLiveTownCatalog((prev) => {
+      if (!prev || prev.townId !== normalized) return prev;
+      if (prev.expired && prev.merchantCards.length === 0 && prev.products.length === 0) {
+        return prev;
+      }
+      const expiredCache: LiveTownCatalogCache = {
+        townId: normalized,
+        merchantCards: [],
+        products: [],
+        fetchedAtMs: prev.fetchedAtMs,
+        expired: true,
+      };
+      liveTownCatalogRef.current = expiredCache;
+      return expiredCache;
+    });
+  }, []);
+
+  const fetchLiveTownCatalog = useCallback(
+    async (
+      targetTownId: string,
+      options?: { forceRefresh?: boolean }
+    ): Promise<LiveTownCatalogFetchResult> => {
+      const normalized = normalizeTownId(targetTownId);
+      const forceRefresh = Boolean(options?.forceRefresh);
+      const current = liveTownCatalogRef.current;
+
+      if (
+        !forceRefresh &&
+        current &&
+        current.townId === normalized &&
+        !current.expired &&
+        evaluateClientCatalogFreshness(current.fetchedAtMs) === "fresh"
+      ) {
+        return {
+          ok: true,
+          errorKind: null,
+          townId: normalized,
+          merchantCards: current.merchantCards,
+          products: current.products,
+          fetchedAtMs: current.fetchedAtMs,
+        };
+      }
+
+      const key = `${normalized}::${forceRefresh ? "refresh" : "normal"}`;
+      const existing = inFlightCatalogRef.current.get(key);
+      if (existing) {
+        return existing;
+      }
+
+      const promise = (async (): Promise<LiveTownCatalogFetchResult> => {
+        try {
+          const url = forceRefresh
+            ? `/api/catalog?town=${encodeURIComponent(normalized)}&refresh=1`
+            : `/api/catalog?town=${encodeURIComponent(normalized)}`;
+          const res = await fetch(url, forceRefresh ? { cache: "no-store" } : undefined);
+          if (!res.ok) {
+            expireLiveTownCatalog(normalized);
+            return {
+              ok: false,
+              errorKind: "unavailable",
+              townId: normalized,
+              merchantCards: [],
+              products: [],
+              fetchedAtMs: Date.now(),
+            };
+          }
+          const data = await res.json();
+          const fetchedAtMs = Date.now();
+          const nextMerchants: MerchantOutletCard[] = Array.isArray(data.merchantCards)
+            ? data.merchantCards
+            : [];
+          const nextProducts: ProductWithOutlet[] = Array.isArray(data.products)
+            ? data.products
+            : [];
+          const hasLiveError = Boolean(data.liveSyncError);
+
+          syncMarketplaceMeta({
+            states: Array.isArray(data.states) ? data.states : undefined,
+            towns: Array.isArray(data.towns) ? data.towns : undefined,
+            categories: Array.isArray(data.categories) ? data.categories : undefined,
+            freePlanOffer: "freePlanOffer" in data ? data.freePlanOffer : undefined,
+          });
+
+          syncLiveTownCatalog({
+            townId: normalized,
+            merchantCards: hasLiveError ? [] : nextMerchants,
+            products: hasLiveError ? [] : nextProducts,
+            fetchedAtMs,
+            expired: hasLiveError,
+          });
+
+          return {
+            ok: !hasLiveError,
+            errorKind: hasLiveError ? "unavailable" : null,
+            townId: normalized,
+            merchantCards: hasLiveError ? [] : nextMerchants,
+            products: hasLiveError ? [] : nextProducts,
+            towns: Array.isArray(data.towns) ? data.towns : undefined,
+            categories: Array.isArray(data.categories) ? data.categories : undefined,
+            fetchedAtMs,
+          };
+        } catch {
+          return {
+            ok: false,
+            errorKind: "network",
+            townId: normalized,
+            merchantCards: [],
+            products: [],
+            fetchedAtMs: Date.now(),
+          };
+        } finally {
+          inFlightCatalogRef.current.delete(key);
+        }
+      })();
+
+      inFlightCatalogRef.current.set(key, promise);
+      return promise;
+    },
+    [expireLiveTownCatalog, syncLiveTownCatalog, syncMarketplaceMeta]
   );
 
   const openTownPicker = useCallback(() => setTownPickerOpen(true), []);
@@ -560,7 +759,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       outletId: string,
       meta?: { merchantId?: string; townId?: string; categoryId?: string }
     ) => {
-      let unlockedId: string | null = null;
       setPersonalization((prev) => {
         const res = recordVisitedOutletInState(prev, {
           merchant_id: meta?.merchantId || outletId,
@@ -568,16 +766,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           town_id: meta?.townId || townId,
           category_id: meta?.categoryId,
         });
-        unlockedId = res.newlyUnlocked;
+        personalizationRef.current = res.next;
         return res.next;
       });
-      if (unlockedId) {
-        const dict = DICTIONARIES[locale].personalization;
-        const milestone = dict.milestones[unlockedId as keyof typeof dict.milestones];
-        if (milestone) showToast(dict.milestoneUnlockedToast(milestone.title));
-      }
     },
-    [locale, showToast, townId]
+    [townId]
   );
 
   const markProductViewed = useCallback(
@@ -588,7 +781,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       townId: string;
       categoryId?: string;
     }) => {
-      let unlockedId: string | null = null;
       setPersonalization((prev) => {
         const res = recordViewedProductInState(prev, {
           item_id: entry.itemId,
@@ -597,16 +789,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           town_id: entry.townId,
           category_id: entry.categoryId,
         });
-        unlockedId = res.newlyUnlocked;
+        personalizationRef.current = res.next;
         return res.next;
       });
-      if (unlockedId) {
-        const dict = DICTIONARIES[locale].personalization;
-        const milestone = dict.milestones[unlockedId as keyof typeof dict.milestones];
-        if (milestone) showToast(dict.milestoneUnlockedToast(milestone.title));
-      }
     },
-    [locale, showToast]
+    []
   );
 
   const isMerchantSaved = useCallback(
@@ -632,29 +819,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       townId: string;
       labelHint?: string;
     }): boolean => {
-      let savedNow = false;
-      let unlockedId: string | null = null;
-      setPersonalization((prev) => {
-        const res = toggleFavouriteMerchantInState(prev, {
-          merchant_id: entry.merchantId,
-          outlet_id: entry.outletId,
-          town_id: entry.townId,
-          label_hint: entry.labelHint,
-        });
-        savedNow = res.saved;
-        unlockedId = res.newlyUnlocked;
-        return res.next;
+      // Compute deterministically from latest synchronized state ref so rapid toggling
+      // never races with React 18/19 batched updater execution.
+      const res = toggleFavouriteMerchantInState(personalizationRef.current, {
+        merchant_id: entry.merchantId,
+        outlet_id: entry.outletId,
+        town_id: entry.townId,
+        label_hint: entry.labelHint,
       });
-      const dict = DICTIONARIES[locale].personalization;
-      if (unlockedId) {
-        const milestone = dict.milestones[unlockedId as keyof typeof dict.milestones];
-        showToast(
-          milestone ? dict.milestoneUnlockedToast(milestone.title) : dict.savedToFavourites
-        );
-      } else {
-        showToast(savedNow ? dict.savedToFavourites : dict.removedFromFavourites);
+      personalizationRef.current = res.next;
+      setPersonalization(res.next);
+
+      if (!res.newlyUnlocked) {
+        const dict = DICTIONARIES[locale].personalization;
+        showToast(res.saved ? dict.savedToFavourites : dict.removedFromFavourites);
       }
-      return savedNow;
+      return res.saved;
     },
     [locale, showToast]
   );
@@ -667,40 +847,38 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       townId: string;
       labelHint?: string;
     }): boolean => {
-      let savedNow = false;
-      let unlockedId: string | null = null;
-      setPersonalization((prev) => {
-        const res = toggleFavouriteProductInState(prev, {
-          item_id: entry.itemId,
-          merchant_id: entry.merchantId,
-          outlet_id: entry.outletId,
-          town_id: entry.townId,
-          label_hint: entry.labelHint,
-        });
-        savedNow = res.saved;
-        unlockedId = res.newlyUnlocked;
-        return res.next;
+      const res = toggleFavouriteProductInState(personalizationRef.current, {
+        item_id: entry.itemId,
+        merchant_id: entry.merchantId,
+        outlet_id: entry.outletId,
+        town_id: entry.townId,
+        label_hint: entry.labelHint,
       });
-      const dict = DICTIONARIES[locale].personalization;
-      if (unlockedId) {
-        const milestone = dict.milestones[unlockedId as keyof typeof dict.milestones];
-        showToast(
-          milestone ? dict.milestoneUnlockedToast(milestone.title) : dict.savedToFavourites
-        );
-      } else {
-        showToast(savedNow ? dict.savedToFavourites : dict.removedFromFavourites);
+      personalizationRef.current = res.next;
+      setPersonalization(res.next);
+
+      if (!res.newlyUnlocked) {
+        const dict = DICTIONARIES[locale].personalization;
+        showToast(res.saved ? dict.savedToFavourites : dict.removedFromFavourites);
       }
-      return savedNow;
+      return res.saved;
     },
     [locale, showToast]
   );
 
   const clearBrowsingHistory = useCallback(() => {
-    setPersonalization((prev) => clearBrowsingHistoryInState(prev));
+    setPersonalization((prev) => {
+      const next = clearBrowsingHistoryInState(prev);
+      personalizationRef.current = next;
+      return next;
+    });
   }, []);
 
   const clearPersonalizationData = useCallback(() => {
-    setPersonalization(createEmptyPersonalizationState());
+    const empty = createEmptyPersonalizationState();
+    personalizationRef.current = empty;
+    seenMilestonesRef.current = new Set();
+    setPersonalization(empty);
     if (typeof window !== "undefined") {
       clearPersonalizationStorage(window.localStorage);
     }
@@ -736,59 +914,113 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     ? pickLocalized(resolveKnownTown(pendingTownSwitch, towns).name, locale)
     : "";
 
+  const contextValue = useMemo<AppContextValue>(
+    () => ({
+      hydrated,
+      locale,
+      setLocale,
+      t,
+      townId,
+      setTownId,
+      requestTownChange,
+      recentTownIds,
+      states,
+      towns,
+      categories,
+      freePlanOffer,
+      syncMarketplaceMeta,
+      liveTownCatalog,
+      syncLiveTownCatalog,
+      expireLiveTownCatalog,
+      fetchLiveTownCatalog,
+      townPickerOpen,
+      openTownPicker,
+      closeTownPicker,
+      cart,
+      cartItemCount,
+      cartSubtotalSen,
+      addItemToCart,
+      updateCartItemQuantity,
+      removeCartItem,
+      clearCart,
+      guestInquiries,
+      saveGuestInquiry,
+      updateGuestInquiryStatus,
+      clearGuestInquiries,
+      getTokenForInquiry,
+      personalization,
+      visitedOutletIds,
+      markOutletVisited,
+      markProductViewed,
+      isMerchantSaved,
+      isProductSaved,
+      toggleFavouriteMerchant,
+      toggleFavouriteProduct,
+      clearBrowsingHistory,
+      clearPersonalizationData,
+      toastMessage,
+      showToast,
+      hasOpenModal,
+      registerOpenModal,
+      hasUnsavedFormInput,
+      setHasUnsavedFormInput,
+      isSubmittingInquiry,
+      setIsSubmittingInquiry,
+    }),
+    [
+      hydrated,
+      locale,
+      setLocale,
+      t,
+      townId,
+      setTownId,
+      requestTownChange,
+      recentTownIds,
+      states,
+      towns,
+      categories,
+      freePlanOffer,
+      syncMarketplaceMeta,
+      liveTownCatalog,
+      syncLiveTownCatalog,
+      expireLiveTownCatalog,
+      fetchLiveTownCatalog,
+      townPickerOpen,
+      openTownPicker,
+      closeTownPicker,
+      cart,
+      cartItemCount,
+      cartSubtotalSen,
+      addItemToCart,
+      updateCartItemQuantity,
+      removeCartItem,
+      clearCart,
+      guestInquiries,
+      saveGuestInquiry,
+      updateGuestInquiryStatus,
+      clearGuestInquiries,
+      getTokenForInquiry,
+      personalization,
+      visitedOutletIds,
+      markOutletVisited,
+      markProductViewed,
+      isMerchantSaved,
+      isProductSaved,
+      toggleFavouriteMerchant,
+      toggleFavouriteProduct,
+      clearBrowsingHistory,
+      clearPersonalizationData,
+      toastMessage,
+      showToast,
+      hasOpenModal,
+      registerOpenModal,
+      hasUnsavedFormInput,
+      isSubmittingInquiry,
+    ]
+  );
+
   return (
-    <AppContext.Provider
-      value={{
-        hydrated,
-        locale,
-        setLocale,
-        t,
-        townId,
-        setTownId,
-        requestTownChange,
-        recentTownIds,
-        states,
-        towns,
-        categories,
-        freePlanOffer,
-        syncMarketplaceMeta,
-        liveTownCatalog,
-        syncLiveTownCatalog,
-        townPickerOpen,
-        openTownPicker,
-        closeTownPicker,
-        cart,
-        cartItemCount,
-        cartSubtotalSen,
-        addItemToCart,
-        updateCartItemQuantity,
-        removeCartItem,
-        clearCart,
-        guestInquiries,
-        saveGuestInquiry,
-        updateGuestInquiryStatus,
-        clearGuestInquiries,
-        getTokenForInquiry,
-        personalization,
-        visitedOutletIds,
-        markOutletVisited,
-        markProductViewed,
-        isMerchantSaved,
-        isProductSaved,
-        toggleFavouriteMerchant,
-        toggleFavouriteProduct,
-        clearBrowsingHistory,
-        clearPersonalizationData,
-        toastMessage,
-        showToast,
-        hasOpenModal,
-        registerOpenModal,
-        hasUnsavedFormInput,
-        setHasUnsavedFormInput,
-        isSubmittingInquiry,
-        setIsSubmittingInquiry,
-      }}
-    >
+    <AppContext.Provider value={contextValue}>
       {children}
 
       {/* Playful floating toast feedback (prefers-reduced-motion compliant) */}
