@@ -1,6 +1,7 @@
 "use client";
 
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { usePathname } from "next/navigation";
 import { BASELINE_MALAYSIA_TOWNS, MALAYSIA_STATES } from "@/data/malaysia-locations";
 import { TownSelectorSheet } from "@/components/TownSelectorSheet";
 import { evaluateClientCatalogFreshness } from "@/lib/catalog-freshness";
@@ -47,6 +48,8 @@ import type {
   SelectedOptionSnapshot,
   Town,
 } from "@/types/hitown";
+
+const SSR_CONFIG_ROUTES = new Set(["/", "/explore", "/deals", "/become-a-merchant"]);
 
 const STORAGE_KEYS = {
   locale: "hitown_locale_v1",
@@ -196,6 +199,7 @@ function makeCartLineId(productId: string, options: SelectedOptionSnapshot[], no
 }
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
+  const pathname = usePathname();
   const [locale, setLocaleState] = useState<Locale>("en");
   const [townId, setTownIdState] = useState<string>("batu_pahat");
   const [recentTownIds, setRecentTownIds] = useState<string[]>(["batu_pahat"]);
@@ -278,39 +282,40 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setHydrated(true);
   }, []);
 
-  // Fallback refresh of dynamic nationwide marketplace config ONLY on routes without SSR metadata sync
+  // Fallback refresh of dynamic nationwide marketplace config ONLY on non-SSR routes
+  // (SSR routes `/`, `/explore`, `/deals`, `/become-a-merchant` already pass server-fetched
+  // config via `syncMarketplaceMeta`, avoiding a redundant ~2s client fetch during streaming hydration.)
   useEffect(() => {
+    if (hasSyncedMarketplaceMetaRef.current || SSR_CONFIG_ROUTES.has(pathname)) {
+      return;
+    }
     let active = true;
-    const timer = window.setTimeout(() => {
-      if (!active || hasSyncedMarketplaceMetaRef.current) return;
-      fetch("/api/marketplace-config")
-        .then((res) => (res.ok ? res.json() : null))
-        .then((data) => {
-          if (!active || !data || typeof data !== "object") return;
-          hasSyncedMarketplaceMetaRef.current = true;
-          if (Array.isArray(data.states) && data.states.length > 0) {
-            setStates(data.states);
-          }
-          if (Array.isArray(data.towns) && data.towns.length > 0) {
-            setTowns(data.towns);
-          }
-          if (Array.isArray(data.categories)) {
-            setCategories(data.categories);
-          }
-          if ("free_plan_offer" in data) {
-            setFreePlanOffer(data.free_plan_offer ?? null);
-          }
-        })
-        .catch(() => {
-          // Offline or transient error: keep baseline nationwide config cleanly
-        });
-    }, 180);
+    fetch("/api/marketplace-config")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!active || !data || typeof data !== "object") return;
+        hasSyncedMarketplaceMetaRef.current = true;
+        if (Array.isArray(data.states) && data.states.length > 0) {
+          setStates(data.states);
+        }
+        if (Array.isArray(data.towns) && data.towns.length > 0) {
+          setTowns(data.towns);
+        }
+        if (Array.isArray(data.categories)) {
+          setCategories(data.categories);
+        }
+        if ("free_plan_offer" in data) {
+          setFreePlanOffer(data.free_plan_offer ?? null);
+        }
+      })
+      .catch(() => {
+        // Offline or transient error: keep baseline nationwide config cleanly
+      });
 
     return () => {
       active = false;
-      window.clearTimeout(timer);
     };
-  }, []);
+  }, [pathname]);
 
   useEffect(() => {
     if (!hydrated) return;
