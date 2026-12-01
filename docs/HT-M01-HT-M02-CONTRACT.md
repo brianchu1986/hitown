@@ -130,4 +130,17 @@ Hi!Town accepts standard 3-letter codes, ISO 3166-2:MY numeric codes (`MY-01`..`
 Before enabling live HT-M01 nationwide rollout:
 1. Confirm HT-M01 returns `GET /v1/hitown/marketplace-config` with `config_version`, `ETag`, `304 Not Modified`, `towns[].id`/`state_code`/`status`, `categories[].id`/`labels`/`is_active`, and (if offering RM0 starter tier) strictly verified `free_plan_offer`.
 2. Confirm `niagaai.my/niaga_ai/register` accepts `state=<state_slug>` and `town=<town_id>` alongside UTM parameters.
-3. Apply `supabase/migrations/202612010001_nationwide_marketplace_config.sql` to production Supabase (`fgbjokhxdhbrcdlxeuhw`) before live HT-M01 traffic starts writing to `public.sync_state.metadata` and `last_validated_at`.
+3. Confirm `supabase/migrations/202612010001_nationwide_marketplace_config.sql` is applied in production Supabase (`fgbjokhxdhbrcdlxeuhw`) — verified applied on 2026-12-01.
+
+## 6. Production HT-M01 Activation Sequence (Fail-Closed Cold-Start Protection)
+
+`HITOWN_REQUIRE_AUTHORITATIVE_CONFIG` prevents a cold Worker start from falling back to the starter baseline during simultaneous Supabase and Niaga AI outages:
+
+1. **Pre-HT-M01 (Current State):** `HITOWN_REQUIRE_AUTHORITATIVE_CONFIG="false"` in `wrangler.jsonc`. Hi!Town safely serves the starter Malaysia registry while upstream `GET /v1/hitown/marketplace-config` returns `404`.
+2. **Deploy HT-M01 on Niaga AI:** Enable signed `GET /v1/hitown/marketplace-config` on `api.niagaai.my` (`200` + `ETag` + `304`).
+3. **Warm & Verify Persistence:** Call `GET https://hitown-pwa.brianchu1986.workers.dev/api/marketplace-config?refresh=1` and verify:
+   - Response returns `source: "niaga_live"`, `authoritative: true`, `is_expired: false`, expected towns/categories, and `304` on `If-None-Match`.
+   - Production Supabase `public.sync_state` contains `sync_key = 'marketplace_config'` with `last_status = 'succeeded'`, non-null `last_validated_at`, and populated `metadata`.
+4. **Enable Strict Fail-Closed Mode:** Update `"HITOWN_REQUIRE_AUTHORITATIVE_CONFIG": "true"` in `wrangler.jsonc` and redeploy `hitown-pwa` (`npm run deploy`).
+5. **Post-Activation Guarantee:** Even on a cold Worker isolate where **both** Supabase and Niaga AI are simultaneously unreachable, Hi!Town returns a fail-closed unavailable snapshot (`source: "authoritative_expired"`, `is_expired: true`, all towns `suspended`, `categories: []`, `free_plan_offer: null`) and retries immediately on the next request—never reactivating suspended towns or disabled categories via starter baseline fallback.
+6. **Keep Webhooks Disabled:** Leave `HITOWN_WEBHOOKS_ENABLED="false"` until webhook activation is explicitly scheduled.

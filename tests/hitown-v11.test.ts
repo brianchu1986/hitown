@@ -41,6 +41,7 @@ import {
   resolveMarketplaceCategoryId,
 } from "@/lib/marketplace-categories";
 import {
+  isAuthoritativeConfigRequired,
   MARKETPLACE_CONFIG_MAX_STALE_MS,
   MARKETPLACE_CONFIG_REFRESH_MS,
   MarketplaceConfigManager,
@@ -1811,5 +1812,56 @@ describe("HT-M02 Nationwide Malaysia Marketplace & Dynamic Config", () => {
     assert.equal(expired.last_validated_at, new Date(t5m).toISOString());
     assert.equal(expired.towns.find((t) => t.id === "batu_pahat")?.status, "suspended");
     assert.deepEqual(expired.categories, []);
+
+    // 5. Cold Worker start with HITOWN_REQUIRE_AUTHORITATIVE_CONFIG=true during simultaneous DB + Niaga AI outage:
+    //    MUST fail closed (never fall back to baseline and reactivate suspended towns) and recover immediately once upstream returns 200
+    const prevAuthFlag = process.env.HITOWN_REQUIRE_AUTHORITATIVE_CONFIG;
+    try {
+      delete process.env.HITOWN_REQUIRE_AUTHORITATIVE_CONFIG;
+      assert.equal(isAuthoritativeConfigRequired(), false);
+      process.env.HITOWN_REQUIRE_AUTHORITATIVE_CONFIG = "true";
+      assert.equal(isAuthoritativeConfigRequired(), true);
+    } finally {
+      if (prevAuthFlag === undefined) delete process.env.HITOWN_REQUIRE_AUTHORITATIVE_CONFIG;
+      else process.env.HITOWN_REQUIRE_AUTHORITATIVE_CONFIG = prevAuthFlag;
+    }
+
+    const coldFailClosedMgr = new MarketplaceConfigManager();
+    const failClosedSnap = await coldFailClosedMgr.resolveConfig({
+      nowMs: t0,
+      requireAuthoritative: true,
+      loadPersisted: async () => {
+        throw new Error("Simulated Supabase outage");
+      },
+      fetchConfig: async () => ({
+        status: 503,
+        code: "TEMPORARILY_UNAVAILABLE",
+        message: "Simulated Niaga AI outage",
+      }),
+    });
+    assert.equal(failClosedSnap.source, "authoritative_expired");
+    assert.equal(failClosedSnap.authoritative, true);
+    assert.equal(failClosedSnap.is_expired, true);
+    assert.equal(failClosedSnap.towns.every((t) => t.status === "suspended" && !t.is_active), true);
+    assert.deepEqual(failClosedSnap.categories, []);
+    assert.equal(failClosedSnap.free_plan_offer, null);
+
+    // Immediately retries on the very next request (not cached as fresh) and recovers once upstream returns 200
+    const recoveredAfterOutage = await coldFailClosedMgr.resolveConfig({
+      nowMs: t0 + 1000,
+      requireAuthoritative: true,
+      fetchConfig: async () => ({
+        status: 200,
+        etag: '"recovered-v1"',
+        config: {
+          config_version: "cfg_recovered_v1",
+          towns: [{ id: "batu_pahat", status: "active", state_code: "JHR" }],
+          categories: [{ id: "coffee-tea", name: "Coffee & Tea", is_active: true }],
+        },
+      }),
+    });
+    assert.equal(recoveredAfterOutage.source, "niaga_live");
+    assert.equal(recoveredAfterOutage.is_expired, false);
+    assert.equal(recoveredAfterOutage.towns.find((t) => t.id === "batu_pahat")?.status, "active");
   });
 });

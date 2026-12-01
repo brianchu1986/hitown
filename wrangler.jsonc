@@ -26,7 +26,8 @@
     "NIAGA_AI_API_BASE_URL": "https://hitown-edge-gateway.brianchu1986.workers.dev",
     "NEXT_PUBLIC_SUPABASE_URL": "https://fgbjokhxdhbrcdlxeuhw.supabase.co",
     "NEXT_PUBLIC_APP_URL": "https://hitown-pwa.brianchu1986.workers.dev",
-    "HITOWN_WEBHOOKS_ENABLED": "false"
+    "HITOWN_WEBHOOKS_ENABLED": "false",
+    "HITOWN_REQUIRE_AUTHORITATIVE_CONFIG": "false"
   }
   // Configure required secrets via `npx wrangler secret put <NAME>` (NEVER commit secret values):
   // - HITOWN_GATEWAY_AUTH_TOKEN

@@ -1341,5 +1341,50 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
     );
     assert.equal(existingMerchants.rows.length, 1);
     assert.equal(existingMerchants.rows[0].category_id, "coffee-tea");
+
+    // 6. Cold-start simultaneous DB + upstream outage with requireAuthoritative=true fails closed cleanly,
+    //    while valid persisted Postgres config still recovers when only upstream is down
+    const coldOutageMgr = new MarketplaceConfigManager();
+    const failClosedOutage = await coldOutageMgr.resolveConfig({
+      nowMs: tEmpty + 10_000,
+      requireAuthoritative: true,
+      persistence: {
+        async load() {
+          throw new Error("Simulated Postgres connection refused");
+        },
+        async save() {
+          throw new Error("Simulated Postgres connection refused");
+        },
+        async touchValidatedAt() {
+          throw new Error("Simulated Postgres connection refused");
+        },
+      },
+      fetchConfig: async () => ({
+        status: 503,
+        code: "TEMPORARILY_UNAVAILABLE",
+        message: "upstream unavailable",
+      }),
+    });
+    assert.equal(failClosedOutage.source, "authoritative_expired");
+    assert.equal(failClosedOutage.is_expired, true);
+    assert.equal(failClosedOutage.towns.every((t) => t.status === "suspended"), true);
+    assert.deepEqual(failClosedOutage.categories, []);
+
+    // When Postgres is reachable (valid non-expired row) and only upstream is down, cold start recovers from Postgres
+    const coldPgOnlyMgr = new MarketplaceConfigManager();
+    const recoveredFromPg = await coldPgOnlyMgr.resolveConfig({
+      nowMs: tEmpty + 10_000,
+      requireAuthoritative: true,
+      persistence: pgAdapter,
+      fetchConfig: async () => ({
+        status: 503,
+        code: "TEMPORARILY_UNAVAILABLE",
+        message: "upstream unavailable",
+      }),
+    });
+    assert.equal(recoveredFromPg.source, "supabase_cache");
+    assert.equal(recoveredFromPg.is_expired, false);
+    assert.equal(recoveredFromPg.config_version, "cfg_pg_empty_cats");
+    assert.deepEqual(recoveredFromPg.categories, []);
   });
 });

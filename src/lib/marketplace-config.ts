@@ -30,6 +30,19 @@ export const MARKETPLACE_CONFIG_REFRESH_MS = 5 * 60 * 1000; // 5 minutes
 export const MARKETPLACE_CONFIG_MAX_STALE_MS = 15 * 60 * 1000; // 15 minutes
 export const MARKETPLACE_CONFIG_SYNC_KEY = "marketplace_config";
 
+/**
+ * Explicit production switch enforcing authoritative Niaga AI marketplace configuration.
+ *
+ * - `"false"` (default pre-HT-M01): allows starter baseline fallback when authoritative
+ *   config has never been observed yet (e.g. while HT-M01 returns 404).
+ * - `"true"` (production post-HT-M01 activation): cold Worker starts MUST fail closed if
+ *   both Supabase storage and Niaga AI are simultaneously unavailable, ensuring suspended
+ *   towns or disabled categories can NEVER be reactivated through baseline fallback.
+ */
+export function isAuthoritativeConfigRequired(): boolean {
+  return process.env.HITOWN_REQUIRE_AUTHORITATIVE_CONFIG === "true";
+}
+
 export class MarketplaceConfigPersistenceError extends Error {
   readonly code?: string;
   constructor(message: string, code?: string) {
@@ -461,6 +474,37 @@ export function buildExpiredAuthoritativeSnapshot(
   };
 }
 
+/**
+ * Builds a strict fail-closed snapshot when `HITOWN_REQUIRE_AUTHORITATIVE_CONFIG=true`
+ * and a cold Worker start encounters simultaneous Supabase + Niaga AI unavailability.
+ *
+ * Every town is marked `suspended` (`is_active: false`), categories are `[]`, and
+ * `free_plan_offer` is `null` so suspended towns or disabled categories can never be
+ * silently reactivated via starter baseline fallback.
+ */
+export function buildFailClosedUnavailableConfig(nowIso?: string): MarketplaceConfigSnapshot {
+  const ts = nowIso || new Date().toISOString();
+  return {
+    config_version: "authoritative_unavailable",
+    source: "authoritative_expired",
+    authoritative: true,
+    is_expired: true,
+    etag: null,
+    updated_at: ts,
+    last_validated_at: new Date(0).toISOString(),
+    states: MALAYSIA_STATES,
+    towns: BASELINE_MALAYSIA_TOWNS.map((town) => ({
+      ...town,
+      status: "suspended",
+      is_active: false,
+      is_coming_soon: false,
+    })),
+    categories: [],
+    all_categories: [],
+    free_plan_offer: null,
+  };
+}
+
 function parseTimestampMs(iso: string | null | undefined): number {
   if (!iso) return Number.NaN;
   return Date.parse(iso);
@@ -494,6 +538,7 @@ export class MarketplaceConfigManager {
 
   async resolveConfig(options?: {
     forceRefresh?: boolean;
+    requireAuthoritative?: boolean;
     nowMs?: number;
     fetchConfig?: (params?: { ifNoneMatch?: string }) => Promise<GatewayMarketplaceConfigResult>;
     persistence?: MarketplaceConfigPersistenceAdapter;
@@ -652,8 +697,18 @@ export class MarketplaceConfigManager {
       return expired;
     }
 
-    // 5. No authoritative Niaga AI configuration has ever been observed (e.g. before HT-M01 deploys):
-    //    serve starter Malaysia baseline fallback cleanly.
+    // 5. No authoritative snapshot available in memory or Supabase:
+    //    - If HITOWN_REQUIRE_AUTHORITATIVE_CONFIG=true (post-HT-M01 production mode),
+    //      fail closed immediately so simultaneous DB + Niaga AI outages on cold start
+    //      can NEVER fall back to starter baseline and reactivate suspended towns.
+    //    - Otherwise (pre-HT-M01 mode), serve starter Malaysia baseline fallback cleanly.
+    if (options?.requireAuthoritative) {
+      const failClosed = buildFailClosedUnavailableConfig(nowIso);
+      this.snapshot = failClosed;
+      this.lastValidatedAtMs = 0;
+      return failClosed;
+    }
+
     const baseline = buildBaselineMarketplaceConfig(nowIso);
     this.snapshot = baseline;
     this.lastValidatedAtMs = nowMs;
@@ -935,6 +990,7 @@ export async function getMarketplaceConfig(options?: {
   const persistence = createSupabaseMarketplaceConfigAdapter() ?? undefined;
   return marketplaceConfigManager.resolveConfig({
     forceRefresh: options?.forceRefresh,
+    requireAuthoritative: isAuthoritativeConfigRequired(),
     persistence,
   });
 }
