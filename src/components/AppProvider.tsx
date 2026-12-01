@@ -7,6 +7,19 @@ import { DICTIONARIES, pickLocalized, type Dictionary } from "@/lib/i18n";
 import { DEFAULT_MARKETPLACE_CATEGORIES } from "@/lib/marketplace-categories";
 import { resolveKnownTown } from "@/lib/merchant-onboarding";
 import {
+  clearBrowsingHistoryInState,
+  clearPersonalizationStorage,
+  createEmptyPersonalizationState,
+  getAllUniqueVisitedOutletIds,
+  loadPersonalizationState,
+  recordViewedProductInState,
+  recordVisitedOutletInState,
+  savePersonalizationState,
+  toggleFavouriteMerchantInState,
+  toggleFavouriteProductInState,
+  type PersonalizationStateV1,
+} from "@/lib/personalization";
+import {
   computeCartItemLineTotalSen,
   computeExtraChoiceSurchargeSen,
   normalizeTownId,
@@ -23,8 +36,10 @@ import type {
   MalaysiaState,
   MarketplaceFreePlanOffer,
   Merchant,
+  MerchantOutletCard,
   Outlet,
   Product,
+  ProductWithOutlet,
   RequestCart,
   RequestCartItem,
   SelectedOptionSnapshot,
@@ -37,7 +52,6 @@ const STORAGE_KEYS = {
   recentTowns: RECENT_TOWNS_STORAGE_KEY,
   cart: "hitown_cart_v1",
   inquiries: "hitown_guest_inquiries_v1",
-  visitedOutlets: "hitown_visited_outlets_v1",
 };
 
 interface PendingSwitchRequest {
@@ -56,6 +70,14 @@ interface MarketplaceMetaPatch {
   freePlanOffer?: MarketplaceFreePlanOffer | null;
 }
 
+export interface LiveTownCatalogCache {
+  townId: string;
+  merchantCards: MerchantOutletCard[];
+  products: ProductWithOutlet[];
+  fetchedAtMs: number;
+  expired: boolean;
+}
+
 interface AppContextValue {
   hydrated: boolean;
   locale: Locale;
@@ -70,6 +92,13 @@ interface AppContextValue {
   categories: Category[];
   freePlanOffer: MarketplaceFreePlanOffer | null;
   syncMarketplaceMeta: (patch: MarketplaceMetaPatch) => void;
+  liveTownCatalog: LiveTownCatalogCache | null;
+  syncLiveTownCatalog: (patch: {
+    townId: string;
+    merchantCards: MerchantOutletCard[];
+    products: ProductWithOutlet[];
+    expired?: boolean;
+  }) => void;
   townPickerOpen: boolean;
   openTownPicker: () => void;
   closeTownPicker: () => void;
@@ -95,8 +124,37 @@ interface AppContextValue {
   ) => void;
   clearGuestInquiries: () => void;
   getTokenForInquiry: (hitownInquiryId: string) => string | null;
+  // Unified Guest Personalization & Local Explorer state (no duplicate stores)
+  personalization: PersonalizationStateV1;
   visitedOutletIds: string[];
-  markOutletVisited: (outletId: string) => void;
+  markOutletVisited: (
+    outletId: string,
+    meta?: { merchantId?: string; townId?: string; categoryId?: string }
+  ) => void;
+  markProductViewed: (entry: {
+    itemId: string;
+    merchantId: string;
+    outletId: string;
+    townId: string;
+    categoryId?: string;
+  }) => void;
+  isMerchantSaved: (merchantId: string, outletId: string) => boolean;
+  isProductSaved: (itemId: string, outletId: string) => boolean;
+  toggleFavouriteMerchant: (entry: {
+    merchantId: string;
+    outletId: string;
+    townId: string;
+    labelHint?: string;
+  }) => boolean;
+  toggleFavouriteProduct: (entry: {
+    itemId: string;
+    merchantId: string;
+    outletId: string;
+    townId: string;
+    labelHint?: string;
+  }) => boolean;
+  clearBrowsingHistory: () => void;
+  clearPersonalizationData: () => void;
   toastMessage: string | null;
   showToast: (msg: string) => void;
   // Reactive UI deferral state (used by PwaProvider instead of fragile DOM queries)
@@ -130,7 +188,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const [cart, setCart] = useState<RequestCart | null>(null);
   const [guestInquiries, setGuestInquiries] = useState<LocalGuestInquirySummary[]>([]);
-  const [visitedOutletIds, setVisitedOutletIds] = useState<string[]>([]);
+  const [personalization, setPersonalization] = useState<PersonalizationStateV1>(
+    createEmptyPersonalizationState
+  );
+  const [liveTownCatalog, setLiveTownCatalog] = useState<LiveTownCatalogCache | null>(null);
   const [pendingSwitch, setPendingSwitch] = useState<PendingSwitchRequest | null>(null);
   const [pendingTownSwitch, setPendingTownSwitch] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -175,11 +236,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const savedInquiries = localStorage.getItem(STORAGE_KEYS.inquiries);
       if (savedInquiries) setGuestInquiries(JSON.parse(savedInquiries));
 
-      const savedVisited = localStorage.getItem(STORAGE_KEYS.visitedOutlets);
-      if (savedVisited) {
-        const parsed = JSON.parse(savedVisited);
-        if (Array.isArray(parsed) && parsed.length > 0) setVisitedOutletIds(parsed);
-      }
+      setPersonalization(
+        loadPersonalizationState(localStorage, { defaultTownId: initialTown })
+      );
     } catch {
       // Ignore corrupt localStorage entries
     }
@@ -256,10 +315,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     if (!hydrated) return;
-    try {
-      localStorage.setItem(STORAGE_KEYS.visitedOutlets, JSON.stringify(visitedOutletIds));
-    } catch {}
-  }, [visitedOutletIds, hydrated]);
+    savePersonalizationState(localStorage, personalization);
+  }, [personalization, hydrated]);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -314,6 +371,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setFreePlanOffer(patch.freePlanOffer);
     }
   }, []);
+
+  const syncLiveTownCatalog = useCallback(
+    (patch: {
+      townId: string;
+      merchantCards: MerchantOutletCard[];
+      products: ProductWithOutlet[];
+      expired?: boolean;
+    }) => {
+      setLiveTownCatalog({
+        townId: normalizeTownId(patch.townId),
+        merchantCards: patch.merchantCards,
+        products: patch.products,
+        fetchedAtMs: Date.now(),
+        expired: Boolean(patch.expired),
+      });
+    },
+    []
+  );
 
   const openTownPicker = useCallback(() => setTownPickerOpen(true), []);
   const closeTownPicker = useCallback(() => setTownPickerOpen(false), []);
@@ -480,9 +555,161 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [guestInquiries]
   );
 
-  const markOutletVisited = useCallback((outletId: string) => {
-    setVisitedOutletIds((prev) => (prev.includes(outletId) ? prev : [...prev, outletId]));
+  const markOutletVisited = useCallback(
+    (
+      outletId: string,
+      meta?: { merchantId?: string; townId?: string; categoryId?: string }
+    ) => {
+      let unlockedId: string | null = null;
+      setPersonalization((prev) => {
+        const res = recordVisitedOutletInState(prev, {
+          merchant_id: meta?.merchantId || outletId,
+          outlet_id: outletId,
+          town_id: meta?.townId || townId,
+          category_id: meta?.categoryId,
+        });
+        unlockedId = res.newlyUnlocked;
+        return res.next;
+      });
+      if (unlockedId) {
+        const dict = DICTIONARIES[locale].personalization;
+        const milestone = dict.milestones[unlockedId as keyof typeof dict.milestones];
+        if (milestone) showToast(dict.milestoneUnlockedToast(milestone.title));
+      }
+    },
+    [locale, showToast, townId]
+  );
+
+  const markProductViewed = useCallback(
+    (entry: {
+      itemId: string;
+      merchantId: string;
+      outletId: string;
+      townId: string;
+      categoryId?: string;
+    }) => {
+      let unlockedId: string | null = null;
+      setPersonalization((prev) => {
+        const res = recordViewedProductInState(prev, {
+          item_id: entry.itemId,
+          merchant_id: entry.merchantId,
+          outlet_id: entry.outletId,
+          town_id: entry.townId,
+          category_id: entry.categoryId,
+        });
+        unlockedId = res.newlyUnlocked;
+        return res.next;
+      });
+      if (unlockedId) {
+        const dict = DICTIONARIES[locale].personalization;
+        const milestone = dict.milestones[unlockedId as keyof typeof dict.milestones];
+        if (milestone) showToast(dict.milestoneUnlockedToast(milestone.title));
+      }
+    },
+    [locale, showToast]
+  );
+
+  const isMerchantSaved = useCallback(
+    (merchantId: string, outletId: string) =>
+      personalization.favourite_merchants.some(
+        (m) => m.merchant_id === merchantId && m.outlet_id === outletId
+      ),
+    [personalization.favourite_merchants]
+  );
+
+  const isProductSaved = useCallback(
+    (itemId: string, outletId: string) =>
+      personalization.favourite_products.some(
+        (p) => p.item_id === itemId && p.outlet_id === outletId
+      ),
+    [personalization.favourite_products]
+  );
+
+  const toggleFavouriteMerchant = useCallback(
+    (entry: {
+      merchantId: string;
+      outletId: string;
+      townId: string;
+      labelHint?: string;
+    }): boolean => {
+      let savedNow = false;
+      let unlockedId: string | null = null;
+      setPersonalization((prev) => {
+        const res = toggleFavouriteMerchantInState(prev, {
+          merchant_id: entry.merchantId,
+          outlet_id: entry.outletId,
+          town_id: entry.townId,
+          label_hint: entry.labelHint,
+        });
+        savedNow = res.saved;
+        unlockedId = res.newlyUnlocked;
+        return res.next;
+      });
+      const dict = DICTIONARIES[locale].personalization;
+      if (unlockedId) {
+        const milestone = dict.milestones[unlockedId as keyof typeof dict.milestones];
+        showToast(
+          milestone ? dict.milestoneUnlockedToast(milestone.title) : dict.savedToFavourites
+        );
+      } else {
+        showToast(savedNow ? dict.savedToFavourites : dict.removedFromFavourites);
+      }
+      return savedNow;
+    },
+    [locale, showToast]
+  );
+
+  const toggleFavouriteProduct = useCallback(
+    (entry: {
+      itemId: string;
+      merchantId: string;
+      outletId: string;
+      townId: string;
+      labelHint?: string;
+    }): boolean => {
+      let savedNow = false;
+      let unlockedId: string | null = null;
+      setPersonalization((prev) => {
+        const res = toggleFavouriteProductInState(prev, {
+          item_id: entry.itemId,
+          merchant_id: entry.merchantId,
+          outlet_id: entry.outletId,
+          town_id: entry.townId,
+          label_hint: entry.labelHint,
+        });
+        savedNow = res.saved;
+        unlockedId = res.newlyUnlocked;
+        return res.next;
+      });
+      const dict = DICTIONARIES[locale].personalization;
+      if (unlockedId) {
+        const milestone = dict.milestones[unlockedId as keyof typeof dict.milestones];
+        showToast(
+          milestone ? dict.milestoneUnlockedToast(milestone.title) : dict.savedToFavourites
+        );
+      } else {
+        showToast(savedNow ? dict.savedToFavourites : dict.removedFromFavourites);
+      }
+      return savedNow;
+    },
+    [locale, showToast]
+  );
+
+  const clearBrowsingHistory = useCallback(() => {
+    setPersonalization((prev) => clearBrowsingHistoryInState(prev));
   }, []);
+
+  const clearPersonalizationData = useCallback(() => {
+    setPersonalization(createEmptyPersonalizationState());
+    if (typeof window !== "undefined") {
+      clearPersonalizationStorage(window.localStorage);
+    }
+  }, []);
+
+  const visitedOutletIds = useMemo(
+    () => getAllUniqueVisitedOutletIds(personalization),
+    [personalization]
+  );
 
   const cartItemCount = useMemo(
     () => (cart ? cart.items.reduce((sum, i) => sum + i.quantity, 0) : 0),
@@ -525,6 +752,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         categories,
         freePlanOffer,
         syncMarketplaceMeta,
+        liveTownCatalog,
+        syncLiveTownCatalog,
         townPickerOpen,
         openTownPicker,
         closeTownPicker,
@@ -540,8 +769,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         updateGuestInquiryStatus,
         clearGuestInquiries,
         getTokenForInquiry,
+        personalization,
         visitedOutletIds,
         markOutletVisited,
+        markProductViewed,
+        isMerchantSaved,
+        isProductSaved,
+        toggleFavouriteMerchant,
+        toggleFavouriteProduct,
+        clearBrowsingHistory,
+        clearPersonalizationData,
         toastMessage,
         showToast,
         hasOpenModal,
@@ -554,10 +791,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     >
       {children}
 
-      {/* Playful floating toast feedback */}
+      {/* Playful floating toast feedback (prefers-reduced-motion compliant) */}
       {toastMessage && (
         <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 pointer-events-none">
-          <div className="rounded-full bg-[#003D2B] text-white px-4 py-2 text-xs font-bold shadow-lg flex items-center gap-2 animate-bounce">
+          <div className="rounded-full bg-[#003D2B] text-white px-4 py-2 text-xs font-bold shadow-lg flex items-center gap-2 motion-safe:animate-bounce">
             <span className="inline-block h-2 w-2 rounded-full bg-[#FFC400]" />
             {toastMessage}
           </div>

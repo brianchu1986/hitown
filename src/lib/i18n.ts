@@ -1,3 +1,4 @@
+import type { DiscoveryMilestoneId } from "@/lib/personalization";
 import type {
   DeliveryState,
   Locale,
@@ -348,6 +349,62 @@ export interface Dictionary {
     freePlanProductMgmt: string;
     freePlanCashier: string;
     freePlanCommissionLabel: string;
+  };
+  personalization: {
+    save: string;
+    saved: string;
+    removeSaved: string;
+    savedToFavourites: string;
+    removedFromFavourites: string;
+    saveMerchantAria: (name: string) => string;
+    unsaveMerchantAria: (name: string) => string;
+    saveProductAria: (name: string) => string;
+    unsaveProductAria: (name: string) => string;
+    yourFavouritesTitle: string;
+    yourFavouritesSubtitle: string;
+    continueExploringTitle: string;
+    continueExploringSubtitle: string;
+    recentlyViewedTitle: string;
+    recentlyViewedSubtitle: string;
+    recommendedTitle: string;
+    recommendedSubtitle: string;
+    discoverNewTitle: string;
+    discoverNewSubtitle: string;
+    myHiTownTitle: string;
+    myHiTownSubtitle: string;
+    savedMerchantsTitle: string;
+    savedProductsTitle: string;
+    recentlyViewedHubTitle: string;
+    myRequestsHubTitle: string;
+    myRequestsHubSubtitle: string;
+    openRequestsCta: string;
+    privacySettingsTitle: string;
+    localOnlyPrivacyNote: string;
+    clearBrowsingHistoryCta: string;
+    clearBrowsingHistoryDone: string;
+    clearPersonalizationCta: string;
+    clearPersonalizationDone: string;
+    inquiriesPreservedNote: string;
+    noSavedMerchants: string;
+    noSavedProducts: string;
+    noRecentlyViewed: string;
+    unavailableBadge: string;
+    removedListingNote: string;
+    soldOutNote: string;
+    otherTownBadge: (townName: string) => string;
+    switchToViewCta: string;
+    removeCta: string;
+    catalogUnavailableNote: string;
+    localExplorerTitle: string;
+    townPassportTitle: string;
+    townPassportEmpty: string;
+    townPassportStats: (outlets: number, items: number) => string;
+    outletsVisitedLabel: string;
+    itemsExploredLabel: string;
+    savedCountLabel: string;
+    milestonesTitle: string;
+    milestoneUnlockedToast: (title: string) => string;
+    milestones: Record<DiscoveryMilestoneId, { title: string; description: string }>;
   };
   deliveryStates: Record<DeliveryState, { label: string; description: string }>;
   merchantStatuses: Record<MerchantInquiryStatus, { label: string; description: string }>;
@@ -798,6 +855,89 @@ const en: Dictionary = {
     freePlanProductMgmt: "Product & catalog management in Niaga AI",
     freePlanCashier: "Receive customer inquiries in Niaga AI Cashier",
     freePlanCommissionLabel: "0% Hi!Town marketplace transaction commission",
+  },
+  personalization: {
+    save: "Save",
+    saved: "Saved",
+    removeSaved: "Remove",
+    savedToFavourites: "Saved to favourites",
+    removedFromFavourites: "Removed from favourites",
+    saveMerchantAria: (name) => `Save ${name} to favourites`,
+    unsaveMerchantAria: (name) => `Remove ${name} from favourites`,
+    saveProductAria: (name) => `Save ${name} to favourites`,
+    unsaveProductAria: (name) => `Remove ${name} from favourites`,
+    yourFavouritesTitle: "Your Favourites",
+    yourFavouritesSubtitle: "Live local spots and picks you saved on this device",
+    continueExploringTitle: "Continue Exploring",
+    continueExploringSubtitle: "Fresh menu picks from shops you recently visited",
+    recentlyViewedTitle: "Recently Viewed",
+    recentlyViewedSubtitle: "Quickly jump back to items you just checked out",
+    recommendedTitle: "Recommended for You",
+    recommendedSubtitle: "Matched to what you have browsed and saved in town",
+    discoverNewTitle: "Discover Something New",
+    discoverNewSubtitle: "Available local finds you haven't explored yet",
+    myHiTownTitle: "My Hi!Town",
+    myHiTownSubtitle: "Your local discovery summary on this device",
+    savedMerchantsTitle: "Saved Merchants",
+    savedProductsTitle: "Saved Products",
+    recentlyViewedHubTitle: "Recently Viewed",
+    myRequestsHubTitle: "My Requests",
+    myRequestsHubSubtitle: "Track merchant replies and open private inquiry links",
+    openRequestsCta: "Open Requests",
+    privacySettingsTitle: "Privacy Settings",
+    localOnlyPrivacyNote:
+      "Favourites, recently viewed history, Town Passport stamps, and preferences are stored only on this device (localStorage) — no account required.",
+    clearBrowsingHistoryCta: "Clear browsing history",
+    clearBrowsingHistoryDone: "Browsing history cleared.",
+    clearPersonalizationCta: "Clear Personalization Data",
+    clearPersonalizationDone: "Personalization data cleared. Your inquiry history is untouched.",
+    inquiriesPreservedNote:
+      "Clearing personalization resets saved items, history, and explorer stamps while keeping your saved inquiry tracking credentials safe.",
+    noSavedMerchants: "Tap the heart on any shop to keep it handy here.",
+    noSavedProducts: "Tap the heart on any item to save it for later.",
+    noRecentlyViewed: "Shops and products you browse will appear here automatically.",
+    unavailableBadge: "Unavailable",
+    removedListingNote: "No longer listed in the current live catalog.",
+    soldOutNote: "Currently unavailable at this outlet.",
+    otherTownBadge: (townName) => `In ${townName}`,
+    switchToViewCta: "Switch town",
+    removeCta: "Remove",
+    catalogUnavailableNote: "Live catalog is currently unavailable — saved items will refresh when available.",
+    localExplorerTitle: "Local Explorer",
+    townPassportTitle: "Town Passport",
+    townPassportEmpty: "Visit a live shop or view local items to collect your first town stamp.",
+    townPassportStats: (outlets, items) => `${outlets} shop(s) · ${items} item(s)`,
+    outletsVisitedLabel: "Shops Visited",
+    itemsExploredLabel: "Items Explored",
+    savedCountLabel: "Saved",
+    milestonesTitle: "Discovery Milestones",
+    milestoneUnlockedToast: (title) => `Milestone unlocked: ${title}`,
+    milestones: {
+      first_spot: {
+        title: "First Local Spot",
+        description: "Visited your first neighborhood shop on Hi!Town",
+      },
+      curious_taster: {
+        title: "Curious Browser",
+        description: "Explored 3 unique local items",
+      },
+      local_regular: {
+        title: "Local Regular",
+        description: "Visited 3 unique neighborhood shops",
+      },
+      neighborhood_pro: {
+        title: "Neighborhood Pro",
+        description: "Visited 5 unique neighborhood shops",
+      },
+      town_hopper: {
+        title: "Town Hopper",
+        description: "Collected Town Passport stamps in 2 or more towns",
+      },
+      favourite_curator: {
+        title: "Favourite Curator",
+        description: "Saved 3 or more local shops or items",
+      },
+    },
   },
   deliveryStates: {
     pending_delivery: {
@@ -1346,6 +1486,89 @@ const bm: Dictionary = {
     freePlanCashier: "Terima permintaan pelanggan dalam Niaga AI Cashier",
     freePlanCommissionLabel: "0% komisen transaksi pasaran Hi!Town",
   },
+  personalization: {
+    save: "Simpan",
+    saved: "Disimpan",
+    removeSaved: "Buang",
+    savedToFavourites: "Disimpan ke kegemaran",
+    removedFromFavourites: "Dibuang daripada kegemaran",
+    saveMerchantAria: (name) => `Simpan ${name} ke kegemaran`,
+    unsaveMerchantAria: (name) => `Buang ${name} daripada kegemaran`,
+    saveProductAria: (name) => `Simpan ${name} ke kegemaran`,
+    unsaveProductAria: (name) => `Buang ${name} daripada kegemaran`,
+    yourFavouritesTitle: "Kegemaran Anda",
+    yourFavouritesSubtitle: "Kedai dan pilihan lokal langsung yang disimpan pada peranti ini",
+    continueExploringTitle: "Terus Meneroka",
+    continueExploringSubtitle: "Pilihan menu segar daripada kedai yang baru anda lawati",
+    recentlyViewedTitle: "Baru Dilihat",
+    recentlyViewedSubtitle: "Kembali pantas ke item yang baru anda semak",
+    recommendedTitle: "Disyorkan untuk Anda",
+    recommendedSubtitle: "Dipadankan dengan item yang anda lihat dan simpan di bandar ini",
+    discoverNewTitle: "Temui Sesuatu yang Baharu",
+    discoverNewSubtitle: "Pilihan lokal tersedia yang belum pernah anda terokai",
+    myHiTownTitle: "Hi!Town Saya",
+    myHiTownSubtitle: "Ringkasan penerokaan lokal anda pada peranti ini",
+    savedMerchantsTitle: "Kedai Disimpan",
+    savedProductsTitle: "Produk Disimpan",
+    recentlyViewedHubTitle: "Baru Dilihat",
+    myRequestsHubTitle: "Permintaan Saya",
+    myRequestsHubSubtitle: "Jejak balasan peniaga dan buka pautan pertanyaan peribadi",
+    openRequestsCta: "Buka Permintaan",
+    privacySettingsTitle: "Tetapan Privasi",
+    localOnlyPrivacyNote:
+      "Kegemaran, sejarah baru dilihat, cop Pasport Bandar dan pilihan disimpan secara lokal pada peranti ini sahaja (localStorage) — tiada akaun diperlukan.",
+    clearBrowsingHistoryCta: "Kosongkan sejarah carian",
+    clearBrowsingHistoryDone: "Sejarah baru dilihat dikosongkan.",
+    clearPersonalizationCta: "Kosongkan Data Pemperibadian",
+    clearPersonalizationDone: "Data pemperibadian dikosongkan. Sejarah permintaan anda kekal selamat.",
+    inquiriesPreservedNote:
+      "Mengosongkan pemperibadian akan menetapkan semula item disimpan, sejarah dan cop peneroka sambil mengekalkan kelayakan jejak permintaan anda.",
+    noSavedMerchants: "Tekan ikon hati pada mana-mana kedai untuk menyimpannya di sini.",
+    noSavedProducts: "Tekan ikon hati pada mana-mana produk untuk menyimpannya.",
+    noRecentlyViewed: "Kedai dan produk yang anda layari akan dipaparkan di sini secara automatik.",
+    unavailableBadge: "Tidak tersedia",
+    removedListingNote: "Tidak lagi tersenarai dalam katalog langsung semasa.",
+    soldOutNote: "Tidak tersedia buat masa ini di cawangan ini.",
+    otherTownBadge: (townName) => `Di ${townName}`,
+    switchToViewCta: "Tukar bandar",
+    removeCta: "Buang",
+    catalogUnavailableNote: "Katalog langsung tidak tersedia buat masa ini — item disimpan akan disemak semula apabila tersedia.",
+    localExplorerTitle: "Peneroka Lokal",
+    townPassportTitle: "Pasport Bandar",
+    townPassportEmpty: "Lawati kedai langsung atau lihat produk lokal untuk mengumpul cop bandar pertama anda.",
+    townPassportStats: (outlets, items) => `${outlets} kedai · ${items} item`,
+    outletsVisitedLabel: "Kedai Dilawati",
+    itemsExploredLabel: "Item Diterokai",
+    savedCountLabel: "Disimpan",
+    milestonesTitle: "Pencapaian Penerokaan",
+    milestoneUnlockedToast: (title) => `Pencapaian dibuka: ${title}`,
+    milestones: {
+      first_spot: {
+        title: "Kedai Lokal Pertama",
+        description: "Melawati kedai kejiranan pertama anda di Hi!Town",
+      },
+      curious_taster: {
+        title: "Peneroka Ingin Tahu",
+        description: "Menerokai 3 item tempatan yang unik",
+      },
+      local_regular: {
+        title: "Pelanggan Setia Lokal",
+        description: "Melawati 3 kedai kejiranan yang unik",
+      },
+      neighborhood_pro: {
+        title: "Juara Kejiranan",
+        description: "Melawati 5 kedai kejiranan yang unik",
+      },
+      town_hopper: {
+        title: "Pengembara Bandar",
+        description: "Mengumpul cop Pasport Bandar di 2 atau lebih bandar",
+      },
+      favourite_curator: {
+        title: "Pengumpul Kegemaran",
+        description: "Menyimpan 3 atau lebih kedai atau produk lokal",
+      },
+    },
+  },
   deliveryStates: {
     pending_delivery: {
       label: "Menghantar permintaan anda…",
@@ -1860,6 +2083,89 @@ const zh: Dictionary = {
     freePlanProductMgmt: "在 Niaga AI 统一管理商品与菜单",
     freePlanCashier: "在 Niaga AI Cashier 接收顾客咨询单",
     freePlanCommissionLabel: "Hi!Town 平台 0% 交易抽成",
+  },
+  personalization: {
+    save: "收藏",
+    saved: "已收藏",
+    removeSaved: "取消收藏",
+    savedToFavourites: "已加入收藏",
+    removedFromFavourites: "已取消收藏",
+    saveMerchantAria: (name) => `收藏门店 ${name}`,
+    unsaveMerchantAria: (name) => `取消收藏门店 ${name}`,
+    saveProductAria: (name) => `收藏商品 ${name}`,
+    unsaveProductAria: (name) => `取消收藏商品 ${name}`,
+    yourFavouritesTitle: "我的收藏",
+    yourFavouritesSubtitle: "您在本机收藏的本地实时好店与好物",
+    continueExploringTitle: "继续逛逛",
+    continueExploringSubtitle: "来自您最近逛过门店的新鲜推荐",
+    recentlyViewedTitle: "最近浏览",
+    recentlyViewedSubtitle: "快速回到您刚看过的本地好物",
+    recommendedTitle: "猜您喜欢",
+    recommendedSubtitle: "根据您在本镇的浏览与收藏记录智能匹配",
+    discoverNewTitle: "发现新鲜好物",
+    discoverNewSubtitle: "您还未逛过的本镇在售好物与门店",
+    myHiTownTitle: "我的 Hi!Town",
+    myHiTownSubtitle: "您在本机的本地探索概览",
+    savedMerchantsTitle: "收藏门店",
+    savedProductsTitle: "收藏商品",
+    recentlyViewedHubTitle: "最近浏览",
+    myRequestsHubTitle: "我的咨询单",
+    myRequestsHubSubtitle: "查看店家回复并打开私密追踪链接",
+    openRequestsCta: "查看咨询单",
+    privacySettingsTitle: "隐私设置",
+    localOnlyPrivacyNote:
+      "收藏、最近浏览、小镇护照印章与偏好仅保存在本机浏览器（localStorage），无需注册账号。",
+    clearBrowsingHistoryCta: "清除浏览记录",
+    clearBrowsingHistoryDone: "已清除最近浏览记录。",
+    clearPersonalizationCta: "清除个性化数据",
+    clearPersonalizationDone: "已清除个性化数据，您的咨询单记录完好保留。",
+    inquiriesPreservedNote:
+      "清除个性化数据将重置收藏、浏览历史与探索印章，但会完整保留您的咨询单私密追踪凭证。",
+    noSavedMerchants: "点击任意门店上的爱心即可收藏到这里。",
+    noSavedProducts: "点击任意商品上的爱心即可收藏备用。",
+    noRecentlyViewed: "您浏览过的门店和商品会自动显示在这里。",
+    unavailableBadge: "暂不可用",
+    removedListingNote: "当前实时目录中已无此项。",
+    soldOutNote: "该门店目前暂缺此商品。",
+    otherTownBadge: (townName) => `位于 ${townName}`,
+    switchToViewCta: "切换小镇",
+    removeCta: "移除",
+    catalogUnavailableNote: "实时目录暂不可用，恢复后将自动核验收藏状态。",
+    localExplorerTitle: "小镇探索家",
+    townPassportTitle: "小镇护照",
+    townPassportEmpty: "逛逛营业门店或浏览本地商品，即可集齐您的第一枚小镇印章。",
+    townPassportStats: (outlets, items) => `${outlets} 家门店 · ${items} 件商品`,
+    outletsVisitedLabel: "逛过门店",
+    itemsExploredLabel: "看过商品",
+    savedCountLabel: "已收藏",
+    milestonesTitle: "探索成就",
+    milestoneUnlockedToast: (title) => `解锁成就：${title}`,
+    milestones: {
+      first_spot: {
+        title: "初次探店",
+        description: "在 Hi!Town 逛了您的第一家本地门店",
+      },
+      curious_taster: {
+        title: "好奇寻味者",
+        description: "浏览了 3 件不同的本地好物",
+      },
+      local_regular: {
+        title: "街坊常客",
+        description: "逛了 3 家不同的本地门店",
+      },
+      neighborhood_pro: {
+        title: "邻里达人",
+        description: "逛了 5 家不同的本地门店",
+      },
+      town_hopper: {
+        title: "小镇旅行家",
+        description: "在 2 个及以上小镇集齐小镇护照印章",
+      },
+      favourite_curator: {
+        title: "私藏清单家",
+        description: "收藏了 3 个及以上本地门店或商品",
+      },
+    },
   },
   deliveryStates: {
     pending_delivery: {

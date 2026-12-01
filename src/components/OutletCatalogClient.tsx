@@ -16,6 +16,7 @@ import { useApp } from "@/components/AppProvider";
 import { CategoryIcon } from "@/components/CategoryIcon";
 import { CustomizationModal } from "@/components/CustomizationModal";
 import { FloatingRequestBar } from "@/components/FloatingRequestBar";
+import { SaveButton } from "@/components/SaveButton";
 import { formatMYR, pickLocalized } from "@/lib/i18n";
 import type { Category, Merchant, Outlet, Product } from "@/types/hitown";
 
@@ -32,13 +33,29 @@ export function OutletCatalogClient({
   products,
   category,
 }: OutletCatalogClientProps) {
-  const { locale, t, categories, addItemToCart, markOutletVisited } = useApp();
+  const {
+    locale,
+    t,
+    categories,
+    addItemToCart,
+    markOutletVisited,
+    markProductViewed,
+    isMerchantSaved,
+    toggleFavouriteMerchant,
+    isProductSaved,
+    toggleFavouriteProduct,
+  } = useApp();
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
   const businessCategory = category || categories.find((c) => c.id === merchant.category_id);
+  const merchantSaved = isMerchantSaved(merchant.id, outlet.id);
 
   useEffect(() => {
-    markOutletVisited(outlet.id);
-  }, [outlet.id, markOutletVisited]);
+    markOutletVisited(outlet.id, {
+      merchantId: merchant.id,
+      townId: outlet.town_id,
+      categoryId: merchant.category_id,
+    });
+  }, [outlet.id, outlet.town_id, merchant.id, merchant.category_id, markOutletVisited]);
 
   const sections = useMemo(() => {
     const map = new Map<string, Product[]>();
@@ -98,11 +115,31 @@ export function OutletCatalogClient({
           >
             <ArrowLeft className="h-5 w-5" />
           </Link>
-          <img
-            src="/images/logo.png"
-            alt="Hi!Town"
-            className="h-7 w-auto rounded-full bg-[#FFF7E8]/95 px-2.5 py-1 shadow-md object-contain"
-          />
+          <div className="flex items-center gap-2">
+            <img
+              src="/images/logo.png"
+              alt="Hi!Town"
+              className="h-7 w-auto rounded-full bg-[#FFF7E8]/95 px-2.5 py-1 shadow-md object-contain"
+            />
+            <SaveButton
+              size="md"
+              saved={merchantSaved}
+              ariaLabel={
+                merchantSaved
+                  ? t.personalization.unsaveMerchantAria(merchant.merchant_name)
+                  : t.personalization.saveMerchantAria(merchant.merchant_name)
+              }
+              onToggle={() =>
+                toggleFavouriteMerchant({
+                  merchantId: merchant.id,
+                  outletId: outlet.id,
+                  townId: outlet.town_id,
+                  labelHint: `${merchant.merchant_name} — ${outlet.outlet_name}`,
+                })
+              }
+              className="shadow-md"
+            />
+          </div>
         </div>
 
         <div className="absolute bottom-4 left-4 right-4 text-white">
@@ -208,6 +245,8 @@ export function OutletCatalogClient({
                 {sectionProducts.map((product) => {
                   const hasOptions = product.option_groups.some((g) => g.is_available);
                   const canAdd = product.is_available && outlet.accepting_inquiries;
+                  const productSaved = isProductSaved(product.id, outlet.id);
+                  const productLabel = pickLocalized(product.name, locale);
                   return (
                     <div
                       key={product.id}
@@ -219,7 +258,16 @@ export function OutletCatalogClient({
                         <button
                           type="button"
                           disabled={!canAdd}
-                          onClick={() => handleProductTap(product)}
+                          onClick={() => {
+                            markProductViewed({
+                              itemId: product.id,
+                              merchantId: merchant.id,
+                              outletId: outlet.id,
+                              townId: outlet.town_id,
+                              categoryId: product.category_id,
+                            });
+                            handleProductTap(product);
+                          }}
                           className="text-left focus:outline-none disabled:cursor-default"
                         >
                           {product.badge_label && (
@@ -228,7 +276,7 @@ export function OutletCatalogClient({
                             </span>
                           )}
                           <h3 className="text-sm font-extrabold text-[#202520] leading-snug">
-                            {pickLocalized(product.name, locale)}
+                            {productLabel}
                           </h3>
                           <p className="mt-1 line-clamp-2 text-xs text-[#667085] leading-relaxed">
                             {pickLocalized(product.description, locale)}
@@ -248,15 +296,43 @@ export function OutletCatalogClient({
                             )}
                           </div>
 
-                          <button
-                            type="button"
-                            disabled={!canAdd}
-                            onClick={(e) => handleQuickPlus(e, product)}
-                            aria-label={`${t.outlet.addToRequest} ${pickLocalized(product.name, locale)}`}
-                            className="flex h-9 w-9 items-center justify-center rounded-2xl btn-tactile-orange disabled:opacity-40"
-                          >
-                            <Plus className="h-4.5 w-4.5" strokeWidth={3} />
-                          </button>
+                          <div className="flex items-center gap-1.5">
+                            <SaveButton
+                              saved={productSaved}
+                              ariaLabel={
+                                productSaved
+                                  ? t.personalization.unsaveProductAria(productLabel)
+                                  : t.personalization.saveProductAria(productLabel)
+                              }
+                              onToggle={() =>
+                                toggleFavouriteProduct({
+                                  itemId: product.id,
+                                  merchantId: merchant.id,
+                                  outletId: outlet.id,
+                                  townId: outlet.town_id,
+                                  labelHint: `${productLabel} (${merchant.merchant_name})`,
+                                })
+                              }
+                            />
+                            <button
+                              type="button"
+                              disabled={!canAdd}
+                              onClick={(e) => {
+                                markProductViewed({
+                                  itemId: product.id,
+                                  merchantId: merchant.id,
+                                  outletId: outlet.id,
+                                  townId: outlet.town_id,
+                                  categoryId: product.category_id,
+                                });
+                                handleQuickPlus(e, product);
+                              }}
+                              aria-label={`${t.outlet.addToRequest} ${productLabel}`}
+                              className="flex h-9 w-9 items-center justify-center rounded-2xl btn-tactile-orange disabled:opacity-40"
+                            >
+                              <Plus className="h-4.5 w-4.5" strokeWidth={3} />
+                            </button>
+                          </div>
                         </div>
                       </div>
 

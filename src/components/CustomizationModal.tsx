@@ -3,6 +3,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { Minus, Plus, X, Check } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
+import { SaveButton } from "@/components/SaveButton";
 import { CustomizationOptionsSkeleton, Skeleton } from "@/components/Skeletons";
 import { formatMYR, pickLocalized } from "@/lib/i18n";
 import { computeExtraChoiceSurchargeSen } from "@/lib/pricing";
@@ -23,7 +24,15 @@ export function CustomizationModal({
   loading = false,
   onClose,
 }: CustomizationModalProps) {
-  const { locale, t, addItemToCart, registerOpenModal } = useApp();
+  const {
+    locale,
+    t,
+    addItemToCart,
+    registerOpenModal,
+    markProductViewed,
+    isProductSaved,
+    toggleFavouriteProduct,
+  } = useApp();
   const [quantity, setQuantity] = useState(1);
   const [itemNote, setItemNote] = useState("");
   const [selections, setSelections] = useState<Record<string, string[]>>({});
@@ -33,6 +42,17 @@ export function CustomizationModal({
     if (!product && !loading) return;
     return registerOpenModal();
   }, [product, loading, registerOpenModal]);
+
+  useEffect(() => {
+    if (!product) return;
+    markProductViewed({
+      itemId: product.id,
+      merchantId: merchant.id,
+      outletId: outlet.id,
+      townId: outlet.town_id,
+      categoryId: product.category_id,
+    });
+  }, [product, merchant.id, outlet.id, outlet.town_id, markProductViewed]);
 
   useEffect(() => {
     setImageLoaded(false);
@@ -150,14 +170,34 @@ export function CustomizationModal({
             }`}
           />
           <div className="absolute inset-0 bg-gradient-to-t from-black/50 via-transparent to-black/20" />
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close"
-            className="absolute top-3.5 right-3.5 flex h-9 w-9 items-center justify-center rounded-full bg-white/95 text-[#003D2B] shadow-md"
-          >
-            <X className="h-5 w-5" />
-          </button>
+          <div className="absolute top-3.5 right-3.5 flex items-center gap-2">
+            <SaveButton
+              saved={isProductSaved(product.id, outlet.id)}
+              ariaLabel={
+                isProductSaved(product.id, outlet.id)
+                  ? t.personalization.unsaveProductAria(pickLocalized(product.name, locale))
+                  : t.personalization.saveProductAria(pickLocalized(product.name, locale))
+              }
+              onToggle={() =>
+                toggleFavouriteProduct({
+                  itemId: product.id,
+                  merchantId: merchant.id,
+                  outletId: outlet.id,
+                  townId: outlet.town_id,
+                  labelHint: `${pickLocalized(product.name, locale)} (${merchant.merchant_name})`,
+                })
+              }
+              className="h-9 w-9 shadow-md"
+            />
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close"
+              className="flex h-9 w-9 items-center justify-center rounded-full bg-white/95 text-[#003D2B] shadow-md"
+            >
+              <X className="h-5 w-5" />
+            </button>
+          </div>
           <div className="absolute bottom-3 left-4 right-4 text-white">
             <p className="text-xs font-bold opacity-90">{merchant.merchant_name}</p>
             <h3 className="text-lg font-extrabold leading-tight">

@@ -61,6 +61,26 @@ import {
   shouldDeferAppUpdateReload,
   shouldShowInstallPrompt,
 } from "@/lib/pwa";
+import {
+  buildPersonalizedHomeSections,
+  clearBrowsingHistoryInState,
+  clearPersonalizationStorage,
+  computeExplorerSummary,
+  createEmptyPersonalizationState,
+  LEGACY_VISITED_OUTLETS_KEY,
+  loadPersonalizationState,
+  MAX_RECENT_OUTLETS,
+  MAX_RECENT_PRODUCTS,
+  PERSONALIZATION_STORAGE_KEY,
+  recordViewedProductInState,
+  recordVisitedOutletInState,
+  resolveSavedMerchants,
+  resolveSavedProducts,
+  savePersonalizationState,
+  toggleFavouriteMerchantInState,
+  toggleFavouriteProductInState,
+  type StorageLike,
+} from "@/lib/personalization";
 import { recordRecentTown, requiresCartClearOnTownSwitch } from "@/lib/town-switch";
 import {
   applyInquiryStatusUpdate,
@@ -1863,5 +1883,368 @@ describe("HT-M02 Nationwide Malaysia Marketplace & Dynamic Config", () => {
     assert.equal(recoveredAfterOutage.source, "niaga_live");
     assert.equal(recoveredAfterOutage.is_expired, false);
     assert.equal(recoveredAfterOutage.towns.find((t) => t.id === "batu_pahat")?.status, "active");
+  });
+});
+
+describe("HT-M03 Guest Personalization, Catalog Validation & Discovery Achievements", () => {
+  function makeMockStorage(): StorageLike & { store: Map<string, string> } {
+    const store = new Map<string, string>();
+    return {
+      store,
+      getItem: (k) => (store.has(k) ? store.get(k)! : null),
+      setItem: (k, v) => {
+        store.set(k, v);
+      },
+      removeItem: (k) => {
+        store.delete(k);
+      },
+    };
+  }
+
+  function makeLiveFixture() {
+    const card1 = {
+      merchant: {
+        id: "m_bp_1",
+        slug: "m_bp_1",
+        merchant_name: "Kopi Batu Pahat",
+        tagline: { en: "Kopi", bm: "Kopi", zh: "咖啡" },
+        description: { en: "Fresh", bm: "Segar", zh: "新鲜" },
+        category_id: "coffee-tea",
+        logo_url: null,
+        cover_image_url: "/images/demo/roti-bakar-shop.jpg",
+        is_featured: true,
+        is_active: true,
+      },
+      outlet: {
+        id: "out_bp_1",
+        merchant_id: "m_bp_1",
+        town_id: "batu_pahat",
+        outlet_name: "Main Street",
+        address_line: "Jalan Rahmat",
+        area_label: "Batu Pahat",
+        is_open: true,
+        accepting_inquiries: true,
+        next_open_at: null,
+        catalog_version: "cat_v1",
+        fulfillment_modes: ["self_pickup" as const],
+        delivery_fee_type: "merchant_quote" as const,
+        delivery_note: { en: "", bm: "", zh: "" },
+        operating_hours_text: "Daily",
+        prep_time_label: "15 mins",
+        contact_channels: { whatsapp: "60123456789", phone: "+60123456789" },
+        is_active: true,
+      },
+      product_count: 6,
+      highlight_price_sen: 450,
+    };
+
+    const products = Array.from({ length: 6 }, (_, i) => ({
+      id: `itm_bp_${i + 1}`,
+      merchant_id: "m_bp_1",
+      outlet_id: "out_bp_1",
+      town_id: "batu_pahat",
+      category_id: "coffee-tea",
+      catalog_section: i < 3 ? "Coffee" : "Bakery",
+      name: { en: `Item ${i + 1}`, bm: `Item ${i + 1}`, zh: `商品 ${i + 1}` },
+      description: { en: "Desc", bm: "Desc", zh: "描述" },
+      price_sen: 450 + i * 100,
+      image_url: "/images/demo/kopi-cham.jpg",
+      badge_label: null,
+      is_popular: i < 2,
+      is_deal: i === 0,
+      deal_highlight: null,
+      is_available: i !== 5, // itm_bp_6 is sold out!
+      sort_order: i + 1,
+      option_groups: [],
+      merchant_name: "Kopi Batu Pahat",
+      outlet_name: "Main Street",
+      area_label: "Batu Pahat",
+      fulfillment_modes: ["self_pickup" as const],
+      is_open: true,
+      accepting_inquiries: true,
+      catalog_version: "cat_v1",
+    }));
+
+    return { card1, products };
+  }
+
+  it("persists versioned localStorage state, migrates legacy visited outlets, enforces bounds/deduplication, and preserves guestInquiries on reset", () => {
+    const storage = makeMockStorage();
+    // Seed guest inquiries + legacy visited outlets
+    storage.setItem("hitown_guest_inquiries_v1", JSON.stringify([{ hitown_inquiry_id: "ht_keep_1" }]));
+    storage.setItem(LEGACY_VISITED_OUTLETS_KEY, JSON.stringify(["out_legacy_1", "out_legacy_1"]));
+
+    // Migrates legacy visited outlets cleanly
+    let state = loadPersonalizationState(storage, { defaultTownId: "batu_pahat" });
+    assert.deepEqual(state.explorer_by_town.batu_pahat?.visited_outlet_ids, ["out_legacy_1"]);
+
+    // Bounds & most-recent-first deduplication for recent outlets & products
+    for (let i = 1; i <= MAX_RECENT_OUTLETS + 5; i++) {
+      state = recordVisitedOutletInState(state, {
+        merchant_id: `m_${i}`,
+        outlet_id: `out_${i}`,
+        town_id: "batu_pahat",
+      }).next;
+    }
+    assert.equal(state.recent_outlets.length, MAX_RECENT_OUTLETS);
+    assert.equal(state.recent_outlets[0].outlet_id, `out_${MAX_RECENT_OUTLETS + 5}`);
+
+    for (let i = 1; i <= MAX_RECENT_PRODUCTS + 5; i++) {
+      state = recordViewedProductInState(state, {
+        item_id: `itm_${i}`,
+        merchant_id: "m_1",
+        outlet_id: "out_1",
+        town_id: "batu_pahat",
+      }).next;
+    }
+    assert.equal(state.recent_products.length, MAX_RECENT_PRODUCTS);
+    assert.equal(state.recent_products[0].item_id, `itm_${MAX_RECENT_PRODUCTS + 5}`);
+
+    // Re-viewing an older product moves it to front without duplicating
+    state = recordViewedProductInState(state, {
+      item_id: `itm_${MAX_RECENT_PRODUCTS}`,
+      merchant_id: "m_1",
+      outlet_id: "out_1",
+      town_id: "batu_pahat",
+    }).next;
+    assert.equal(state.recent_products.length, MAX_RECENT_PRODUCTS);
+    assert.equal(state.recent_products[0].item_id, `itm_${MAX_RECENT_PRODUCTS}`);
+
+    // Save & toggle favourites
+    state = toggleFavouriteMerchantInState(state, {
+      merchant_id: "m_bp_1",
+      outlet_id: "out_bp_1",
+      town_id: "batu_pahat",
+      label_hint: "Kopi Batu Pahat",
+    }).next;
+    assert.equal(state.favourite_merchants.length, 1);
+    savePersonalizationState(storage, state);
+
+    const reloaded = loadPersonalizationState(storage);
+    assert.equal(reloaded.version, 1);
+    assert.equal(reloaded.favourite_merchants.length, 1);
+
+    // Clearing browsing history preserves favourites
+    const historyCleared = clearBrowsingHistoryInState(reloaded);
+    assert.equal(historyCleared.recent_outlets.length, 0);
+    assert.equal(historyCleared.recent_products.length, 0);
+    assert.equal(historyCleared.favourite_merchants.length, 1);
+
+    // Clearing personalization storage removes personalization keys ONLY and NEVER touches guestInquiries
+    clearPersonalizationStorage(storage);
+    assert.equal(storage.getItem(PERSONALIZATION_STORAGE_KEY), null);
+    assert.equal(storage.getItem(LEGACY_VISITED_OUTLETS_KEY), null);
+    assert.ok(storage.getItem("hitown_guest_inquiries_v1")?.includes("ht_keep_1"));
+  });
+
+  it("validates saved merchants/products against current unexpired live catalog (never fabricating expired/removed/sold-out/other-town items)", () => {
+    const { card1, products } = makeLiveFixture();
+    let state = createEmptyPersonalizationState();
+    state = toggleFavouriteMerchantInState(state, {
+      merchant_id: "m_bp_1",
+      outlet_id: "out_bp_1",
+      town_id: "batu_pahat",
+    }).next;
+    state = toggleFavouriteMerchantInState(state, {
+      merchant_id: "m_removed",
+      outlet_id: "out_removed",
+      town_id: "batu_pahat",
+      label_hint: "Removed Shop",
+    }).next;
+    state = toggleFavouriteMerchantInState(state, {
+      merchant_id: "m_kl",
+      outlet_id: "out_kl",
+      town_id: "kuala_lumpur",
+      label_hint: "KL Shop",
+    }).next;
+
+    state = toggleFavouriteProductInState(state, {
+      item_id: "itm_bp_1",
+      merchant_id: "m_bp_1",
+      outlet_id: "out_bp_1",
+      town_id: "batu_pahat",
+    }).next;
+    state = toggleFavouriteProductInState(state, {
+      item_id: "itm_bp_6", // sold out!
+      merchant_id: "m_bp_1",
+      outlet_id: "out_bp_1",
+      town_id: "batu_pahat",
+    }).next;
+    state = toggleFavouriteProductInState(state, {
+      item_id: "itm_deleted",
+      merchant_id: "m_bp_1",
+      outlet_id: "out_bp_1",
+      town_id: "batu_pahat",
+    }).next;
+
+    const liveCtx = {
+      townId: "batu_pahat",
+      townStatus: "active" as const,
+      catalogExpired: false,
+      activeCategoryIds: new Set(["coffee-tea"]),
+      merchantCards: [card1],
+      products,
+    };
+
+    const resolvedMerchants = resolveSavedMerchants(state.favourite_merchants, liveCtx);
+    assert.equal(resolvedMerchants.find((r) => r.entry.outlet_id === "out_bp_1")?.status, "available");
+    assert.equal(resolvedMerchants.find((r) => r.entry.outlet_id === "out_removed")?.status, "unavailable");
+    assert.equal(resolvedMerchants.find((r) => r.entry.outlet_id === "out_kl")?.status, "other_town");
+
+    const resolvedProducts = resolveSavedProducts(state.favourite_products, liveCtx);
+    assert.equal(resolvedProducts.find((r) => r.entry.item_id === "itm_bp_1")?.status, "available");
+    const soldOut = resolvedProducts.find((r) => r.entry.item_id === "itm_bp_6");
+    assert.equal(soldOut?.status, "unavailable");
+    if (soldOut?.status === "unavailable") assert.equal(soldOut.reason, "sold_out");
+    const removed = resolvedProducts.find((r) => r.entry.item_id === "itm_deleted");
+    assert.equal(removed?.status, "unavailable");
+    if (removed?.status === "unavailable") assert.equal(removed.reason, "removed");
+
+    // Expired catalog NEVER exposes saved items as available
+    const expiredMerchants = resolveSavedMerchants(state.favourite_merchants, {
+      ...liveCtx,
+      catalogExpired: true,
+    });
+    assert.equal(
+      expiredMerchants.find((r) => r.entry.outlet_id === "out_bp_1")?.status,
+      "unavailable"
+    );
+  });
+
+  it("builds non-repetitive personalized homepage sections for single-merchant towns and enforces town isolation", () => {
+    const { card1, products } = makeLiveFixture();
+    let state = createEmptyPersonalizationState();
+    state = toggleFavouriteMerchantInState(state, {
+      merchant_id: "m_bp_1",
+      outlet_id: "out_bp_1",
+      town_id: "batu_pahat",
+    }).next;
+    state = toggleFavouriteProductInState(state, {
+      item_id: "itm_bp_1",
+      merchant_id: "m_bp_1",
+      outlet_id: "out_bp_1",
+      town_id: "batu_pahat",
+    }).next;
+    state = recordVisitedOutletInState(state, {
+      merchant_id: "m_bp_1",
+      outlet_id: "out_bp_1",
+      town_id: "batu_pahat",
+      category_id: "coffee-tea",
+    }).next;
+    state = recordViewedProductInState(state, {
+      item_id: "itm_bp_2",
+      merchant_id: "m_bp_1",
+      outlet_id: "out_bp_1",
+      town_id: "batu_pahat",
+      category_id: "coffee-tea",
+    }).next;
+
+    const sections = buildPersonalizedHomeSections(state, {
+      townId: "batu_pahat",
+      townStatus: "active",
+      catalogExpired: false,
+      activeCategoryIds: new Set(["coffee-tea"]),
+      merchantCards: [card1],
+      products,
+    });
+
+    // Single-merchant town: merchant card appears at most ONCE (in Your Favourites), NEVER repeated in Continue/Recent/Discover!
+    assert.equal(sections.yourFavourites.merchants.length, 1);
+    assert.equal(sections.continueExploring.merchants.length, 0);
+    assert.equal(sections.recentlyViewed.merchants.length, 0);
+    assert.equal(sections.discoverSomethingNew.merchants.length, 0);
+
+    // Products across all personalized shelves are strictly disjoint (no duplicate item_id across shelves)
+    const allShownProductIds = [
+      ...sections.yourFavourites.products,
+      ...sections.continueExploring.products,
+      ...sections.recentlyViewed.products,
+      ...sections.recommendedForYou.products,
+      ...sections.discoverSomethingNew.products,
+    ].map((p) => p.id);
+    assert.equal(new Set(allShownProductIds).size, allShownProductIds.length);
+    // Sold-out product itm_bp_6 is never surfaced on homepage shelves
+    assert.equal(allShownProductIds.includes("itm_bp_6"), false);
+
+    // Coming-soon or suspended towns return completely empty personalized sections
+    const comingSoonSections = buildPersonalizedHomeSections(state, {
+      townId: "george_town",
+      townStatus: "coming_soon",
+      catalogExpired: false,
+      merchantCards: [card1],
+      products,
+    });
+    assert.equal(comingSoonSections.yourFavourites.merchants.length, 0);
+    assert.equal(comingSoonSections.discoverSomethingNew.products.length, 0);
+  });
+
+  it("tracks Local Explorer & Town Passport milestones from real activity and has full EN/BM/ZH parity + reduced-motion CSS", () => {
+    let state = createEmptyPersonalizationState();
+    const firstVisit = recordVisitedOutletInState(state, {
+      merchant_id: "m_1",
+      outlet_id: "out_1",
+      town_id: "batu_pahat",
+    });
+    assert.equal(firstVisit.newlyUnlocked, "first_spot");
+    state = firstVisit.next;
+
+    // Visit a second town -> unlocks town_hopper
+    const secondTown = recordVisitedOutletInState(state, {
+      merchant_id: "m_2",
+      outlet_id: "out_2",
+      town_id: "ipoh",
+    });
+    assert.equal(secondTown.newlyUnlocked, "town_hopper");
+    state = secondTown.next;
+
+    // View 3 unique items -> unlocks curious_taster
+    state = recordViewedProductInState(state, {
+      item_id: "i1",
+      merchant_id: "m_1",
+      outlet_id: "out_1",
+      town_id: "batu_pahat",
+    }).next;
+    state = recordViewedProductInState(state, {
+      item_id: "i2",
+      merchant_id: "m_1",
+      outlet_id: "out_1",
+      town_id: "batu_pahat",
+    }).next;
+    const thirdItem = recordViewedProductInState(state, {
+      item_id: "i3",
+      merchant_id: "m_1",
+      outlet_id: "out_1",
+      town_id: "batu_pahat",
+    });
+    assert.equal(thirdItem.newlyUnlocked, "curious_taster");
+    state = thirdItem.next;
+
+    const summary = computeExplorerSummary(state, "batu_pahat", BASELINE_MALAYSIA_TOWNS);
+    assert.equal(summary.townVisitedOutlets, 1);
+    assert.equal(summary.townViewedItems, 3);
+    assert.equal(summary.passportStamps.length, 2);
+    assert.equal(summary.unlockedMilestones.includes("first_spot"), true);
+    assert.equal(summary.unlockedMilestones.includes("town_hopper"), true);
+    assert.equal(summary.unlockedMilestones.includes("curious_taster"), true);
+
+    // EN/BM/ZH translation parity across all personalization keys & milestones
+    for (const locale of ["en", "bm", "zh"] as const) {
+      const p = DICTIONARIES[locale].personalization;
+      assert.ok(p.yourFavouritesTitle.length > 0);
+      assert.ok(p.continueExploringTitle.length > 0);
+      assert.ok(p.recentlyViewedTitle.length > 0);
+      assert.ok(p.recommendedTitle.length > 0);
+      assert.ok(p.discoverNewTitle.length > 0);
+      assert.ok(p.localOnlyPrivacyNote.length > 0);
+      assert.ok(p.clearPersonalizationCta.length > 0);
+      assert.ok(p.inquiriesPreservedNote.length > 0);
+      assert.ok(p.milestoneUnlockedToast("Test").includes("Test"));
+      assert.equal(Object.keys(p.milestones).length, 6);
+    }
+
+    // Reduced-motion compliance for heart-pop animation
+    const css = fs.readFileSync(path.join(process.cwd(), "src/app/globals.css"), "utf8");
+    assert.ok(css.includes(".heart-pop"));
+    assert.ok(css.includes("prefers-reduced-motion: reduce"));
   });
 });

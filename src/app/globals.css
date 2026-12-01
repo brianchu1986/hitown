@@ -96,6 +96,29 @@ a {
   box-shadow: 0 1px 0 #00241A;
 }
 
+/* Tactile favourite heart micro-interaction (respects prefers-reduced-motion) */
+@keyframes hitown-heart-pop {
+  0% {
+    transform: scale(1);
+  }
+  45% {
+    transform: scale(1.24);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.heart-pop {
+  animation: hitown-heart-pop 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .heart-pop {
+    animation: none;
+  }
+}
+
 /* Hide scrollbars cleanly on horizontal product shelves */
 .no-scrollbar::-webkit-scrollbar {
   display: none;

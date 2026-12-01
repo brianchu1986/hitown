@@ -1,31 +1,43 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
   ArrowRight,
+  Award,
   Bell,
   Check,
   CheckCircle2,
+  ClipboardList,
+  Compass,
   Download,
   Globe,
   Heart,
+  History,
   MapPin,
   RefreshCw,
   ShieldCheck,
   Smartphone,
+  Sparkles,
   Store,
   Trash2,
   Wifi,
   WifiOff,
+  X,
 } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
 import { usePwa } from "@/components/PwaProvider";
 import { TopHeader } from "@/components/TopHeader";
-import { pickLocalized, PRIVACY_NOTICE_VERSION } from "@/lib/i18n";
+import { formatMYR, pickLocalized, PRIVACY_NOTICE_VERSION } from "@/lib/i18n";
 import { buildBecomeMerchantHref, resolveKnownTown } from "@/lib/merchant-onboarding";
+import {
+  computeExplorerSummary,
+  resolveSavedMerchants,
+  resolveSavedProducts,
+  type DiscoveryMilestoneId,
+} from "@/lib/personalization";
 import { normalizeTownId } from "@/lib/pricing";
-import type { Locale, Town } from "@/types/hitown";
+import type { Locale, MerchantOutletCard, ProductWithOutlet, Town } from "@/types/hitown";
 
 const LOCALE_OPTIONS: Array<{ id: Locale; title: string; subtitle: string }> = [
   { id: "en", title: "English", subtitle: "Shop Local. Live Local." },
@@ -33,23 +45,39 @@ const LOCALE_OPTIONS: Array<{ id: Locale; title: string; subtitle: string }> = [
   { id: "zh", title: "简体中文", subtitle: "好东西，就在身边。" },
 ];
 
+const MILESTONE_ORDER: DiscoveryMilestoneId[] = [
+  "first_spot",
+  "curious_taster",
+  "local_regular",
+  "neighborhood_pro",
+  "town_hopper",
+  "favourite_curator",
+];
+
+const CATALOG_CLIENT_FRESH_MS = 5 * 60 * 1000;
+
 export default function MePage() {
   const {
+    hydrated,
     locale,
     setLocale,
     townId,
     requestTownChange,
     recentTownIds,
     towns,
+    categories,
+    liveTownCatalog,
+    syncLiveTownCatalog,
     openTownPicker,
     guestInquiries,
     clearGuestInquiries,
+    personalization,
+    toggleFavouriteMerchant,
+    toggleFavouriteProduct,
+    clearBrowsingHistory,
+    clearPersonalizationData,
     t,
   } = useApp();
-  const activeTown = resolveKnownTown(townId, towns);
-  const recentTowns = recentTownIds
-    .map((id) => towns.find((item) => normalizeTownId(item.id) === normalizeTownId(id)))
-    .filter((item): item is Town => Boolean(item));
   const {
     appVersion,
     swVersion,
@@ -64,13 +92,209 @@ export default function MePage() {
     applyAppUpdate,
   } = usePwa();
 
-  const [cleared, setCleared] = useState(false);
+  const normalizedTownId = normalizeTownId(townId);
+  const activeTown = resolveKnownTown(normalizedTownId, towns);
+  const recentTowns = recentTownIds
+    .map((id) => towns.find((item) => normalizeTownId(item.id) === normalizeTownId(id)))
+    .filter((item): item is Town => Boolean(item));
+
+  const [catalogCards, setCatalogCards] = useState<MerchantOutletCard[]>(
+    liveTownCatalog && liveTownCatalog.townId === normalizedTownId ? liveTownCatalog.merchantCards : []
+  );
+  const [catalogProducts, setCatalogProducts] = useState<ProductWithOutlet[]>(
+    liveTownCatalog && liveTownCatalog.townId === normalizedTownId ? liveTownCatalog.products : []
+  );
+  const [catalogUnavailable, setCatalogUnavailable] = useState(
+    Boolean(liveTownCatalog && liveTownCatalog.townId === normalizedTownId && liveTownCatalog.expired)
+  );
+  const [loadingCatalog, setLoadingCatalog] = useState(false);
+
+  const [clearedInquiries, setClearedInquiries] = useState(false);
+  const [clearedHistory, setClearedHistory] = useState(false);
+  const [clearedPersonalization, setClearedPersonalization] = useState(false);
   const [updateCheckNote, setUpdateCheckNote] = useState<string | null>(null);
 
-  const handleClear = () => {
+  const hasSavedOrRecentInActiveTown = useMemo(() => {
+    return (
+      personalization.favourite_merchants.some((m) => normalizeTownId(m.town_id) === normalizedTownId) ||
+      personalization.favourite_products.some((p) => normalizeTownId(p.town_id) === normalizedTownId) ||
+      personalization.recent_outlets.some((o) => normalizeTownId(o.town_id) === normalizedTownId) ||
+      personalization.recent_products.some((p) => normalizeTownId(p.town_id) === normalizedTownId)
+    );
+  }, [personalization, normalizedTownId]);
+
+  // Reuse AppProvider's fresh catalog snapshot if present; fetch `/api/catalog` ONLY if cold & needed
+  useEffect(() => {
+    if (!hydrated) return;
+    if (activeTown.status !== "active") {
+      setCatalogCards([]);
+      setCatalogProducts([]);
+      setCatalogUnavailable(false);
+      return;
+    }
+
+    const hasFreshShared =
+      liveTownCatalog &&
+      liveTownCatalog.townId === normalizedTownId &&
+      Date.now() - liveTownCatalog.fetchedAtMs < CATALOG_CLIENT_FRESH_MS;
+
+    if (hasFreshShared) {
+      setCatalogCards(liveTownCatalog.merchantCards);
+      setCatalogProducts(liveTownCatalog.products);
+      setCatalogUnavailable(liveTownCatalog.expired);
+      return;
+    }
+
+    if (!hasSavedOrRecentInActiveTown) {
+      return;
+    }
+
+    let active = true;
+    const controller = new AbortController();
+    setLoadingCatalog(true);
+
+    fetch(`/api/catalog?town=${encodeURIComponent(normalizedTownId)}`, {
+      signal: controller.signal,
+    })
+      .then(async (res) => {
+        if (!active) return;
+        if (!res.ok) {
+          setCatalogCards([]);
+          setCatalogProducts([]);
+          setCatalogUnavailable(true);
+          return;
+        }
+        const data = await res.json();
+        if (!active) return;
+        const cards: MerchantOutletCard[] = Array.isArray(data.merchantCards)
+          ? data.merchantCards
+          : [];
+        const prods: ProductWithOutlet[] = Array.isArray(data.products) ? data.products : [];
+        const expired = Boolean(data.liveSyncError);
+        setCatalogCards(cards);
+        setCatalogProducts(prods);
+        setCatalogUnavailable(expired);
+        syncLiveTownCatalog({
+          townId: normalizedTownId,
+          merchantCards: cards,
+          products: prods,
+          expired,
+        });
+      })
+      .catch(() => {
+        if (active) {
+          setCatalogCards([]);
+          setCatalogProducts([]);
+          setCatalogUnavailable(true);
+        }
+      })
+      .finally(() => {
+        if (active) setLoadingCatalog(false);
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [
+    hydrated,
+    activeTown.status,
+    normalizedTownId,
+    liveTownCatalog,
+    hasSavedOrRecentInActiveTown,
+    syncLiveTownCatalog,
+  ]);
+
+  const activeCategoryIdSet = useMemo(
+    () => new Set(categories.map((c) => c.id)),
+    [categories]
+  );
+
+  const validationCtx = useMemo(
+    () => ({
+      townId: normalizedTownId,
+      townStatus: activeTown.status,
+      catalogExpired: catalogUnavailable || !isOnline,
+      activeCategoryIds: activeCategoryIdSet,
+      merchantCards: catalogCards,
+      products: catalogProducts,
+    }),
+    [
+      normalizedTownId,
+      activeTown.status,
+      catalogUnavailable,
+      isOnline,
+      activeCategoryIdSet,
+      catalogCards,
+      catalogProducts,
+    ]
+  );
+
+  const resolvedMerchants = useMemo(
+    () => resolveSavedMerchants(personalization.favourite_merchants, validationCtx),
+    [personalization.favourite_merchants, validationCtx]
+  );
+
+  const resolvedProducts = useMemo(
+    () => resolveSavedProducts(personalization.favourite_products, validationCtx),
+    [personalization.favourite_products, validationCtx]
+  );
+
+  const recentLiveMerchants = useMemo(() => {
+    if (activeTown.status !== "active" || catalogUnavailable || !isOnline) return [];
+    const byOutlet = new Map(catalogCards.map((c) => [c.outlet.id, c]));
+    return personalization.recent_outlets
+      .filter((r) => normalizeTownId(r.town_id) === normalizedTownId)
+      .map((r) => byOutlet.get(r.outlet_id))
+      .filter((c): c is MerchantOutletCard => Boolean(c))
+      .slice(0, 6);
+  }, [
+    activeTown.status,
+    catalogUnavailable,
+    isOnline,
+    catalogCards,
+    personalization.recent_outlets,
+    normalizedTownId,
+  ]);
+
+  const recentLiveProducts = useMemo(() => {
+    if (activeTown.status !== "active" || catalogUnavailable || !isOnline) return [];
+    const byKey = new Map(catalogProducts.map((p) => [`${p.outlet_id}::${p.id}`, p]));
+    return personalization.recent_products
+      .filter((r) => normalizeTownId(r.town_id) === normalizedTownId)
+      .map((r) => byKey.get(`${r.outlet_id}::${r.item_id}`))
+      .filter((p): p is ProductWithOutlet => Boolean(p && p.is_available))
+      .slice(0, 8);
+  }, [
+    activeTown.status,
+    catalogUnavailable,
+    isOnline,
+    catalogProducts,
+    personalization.recent_products,
+    normalizedTownId,
+  ]);
+
+  const explorerSummary = useMemo(
+    () => computeExplorerSummary(personalization, activeTown.id, towns, 5),
+    [personalization, activeTown.id, towns]
+  );
+
+  const handleClearInquiries = () => {
     clearGuestInquiries();
-    setCleared(true);
-    setTimeout(() => setCleared(false), 2500);
+    setClearedInquiries(true);
+    setTimeout(() => setClearedInquiries(false), 2500);
+  };
+
+  const handleClearHistory = () => {
+    clearBrowsingHistory();
+    setClearedHistory(true);
+    setTimeout(() => setClearedHistory(false), 2500);
+  };
+
+  const handleClearPersonalization = () => {
+    clearPersonalizationData();
+    setClearedPersonalization(true);
+    setTimeout(() => setClearedPersonalization(false), 3000);
   };
 
   const handleCheckUpdates = async () => {
@@ -86,6 +310,14 @@ export default function MePage() {
   };
 
   const canTriggerInstallAction = !isStandalone && (canInstallNative || iosInfo.isIos);
+  const p = t.personalization;
+  const hasAnyRecentRaw =
+    personalization.recent_outlets.length > 0 || personalization.recent_products.length > 0;
+  const hasAnyPersonalization =
+    personalization.favourite_merchants.length > 0 ||
+    personalization.favourite_products.length > 0 ||
+    hasAnyRecentRaw ||
+    explorerSummary.passportStamps.length > 0;
 
   return (
     <div className="min-h-dvh bg-[#FFF7E8]">
@@ -97,7 +329,497 @@ export default function MePage() {
           <p className="text-xs text-[#667085]">{t.me.subtitle}</p>
         </div>
 
-        {/* Nationwide Town Preference */}
+        {/* 1. My Hi!Town Summary + Local Explorer & Town Passport */}
+        <section
+          id="town-passport"
+          className="scroll-mt-20 rounded-3xl bg-[#003D2B] p-4 text-white shadow-[0_10px_28px_rgba(0,61,43,0.18)] space-y-4 relative overflow-hidden"
+        >
+          <div className="pointer-events-none absolute -right-8 -top-8 h-28 w-28 rounded-full bg-[#FFC400]/15" />
+
+          <div className="relative flex items-start justify-between gap-2">
+            <div>
+              <span className="inline-flex items-center gap-1 rounded-full bg-[#FFC400] px-2.5 py-0.5 text-[10px] font-extrabold text-[#003D2B]">
+                <Award className="h-3 w-3" />
+                {p.localExplorerTitle}
+              </span>
+              <h2 className="mt-1.5 text-base font-extrabold text-white">{p.myHiTownTitle}</h2>
+              <p className="text-[11px] text-[#E8F3EC]/85">{p.myHiTownSubtitle}</p>
+            </div>
+            <span className="rounded-full bg-white/15 px-2.5 py-1 text-[11px] font-extrabold text-white">
+              {pickLocalized(activeTown.name, locale)}
+            </span>
+          </div>
+
+          {/* 3 Compact Non-Financial Discovery Counters */}
+          <div className="relative grid grid-cols-3 gap-2">
+            <div className="rounded-2xl bg-white/10 p-2.5 text-center border border-white/10">
+              <p className="text-lg font-extrabold text-[#FFC400]">
+                {explorerSummary.totalFavourites}
+              </p>
+              <p className="text-[10px] font-bold text-[#E8F3EC]">{p.savedCountLabel}</p>
+            </div>
+            <div className="rounded-2xl bg-white/10 p-2.5 text-center border border-white/10">
+              <p className="text-lg font-extrabold text-white">
+                {explorerSummary.totalUniqueOutlets}
+              </p>
+              <p className="text-[10px] font-bold text-[#E8F3EC]">{p.outletsVisitedLabel}</p>
+            </div>
+            <div className="rounded-2xl bg-white/10 p-2.5 text-center border border-white/10">
+              <p className="text-lg font-extrabold text-white">
+                {explorerSummary.totalUniqueItems}
+              </p>
+              <p className="text-[10px] font-bold text-[#E8F3EC]">{p.itemsExploredLabel}</p>
+            </div>
+          </div>
+
+          {/* Active Town Explorer Progress */}
+          <div className="relative rounded-2xl bg-white/10 p-3 border border-white/10 space-y-2">
+            <div className="flex items-center justify-between text-xs font-extrabold">
+              <span className="text-[#FFC400]">
+                {pickLocalized(activeTown.name, locale)} · {t.home.explorerBadgeTitle}
+              </span>
+              <span>
+                {Math.min(explorerSummary.townGoalOutlets, explorerSummary.townVisitedOutlets)}/
+                {explorerSummary.townGoalOutlets}
+              </span>
+            </div>
+            <div className="h-2 w-full overflow-hidden rounded-full bg-white/15">
+              <div
+                className="h-full rounded-full bg-[#FFC400] transition-all duration-500"
+                style={{ width: `${Math.max(8, explorerSummary.townProgressPct)}%` }}
+              />
+            </div>
+          </div>
+
+          {/* Town Passport Stamps */}
+          <div className="relative space-y-2">
+            <p className="text-[11px] font-extrabold uppercase tracking-wider text-[#FFC400] flex items-center gap-1.5">
+              <Compass className="h-3.5 w-3.5" />
+              {p.townPassportTitle}
+            </p>
+            {explorerSummary.passportStamps.length === 0 ? (
+              <p className="text-xs text-[#E8F3EC]/85 leading-relaxed">{p.townPassportEmpty}</p>
+            ) : (
+              <div className="flex flex-wrap gap-1.5">
+                {explorerSummary.passportStamps.map((stamp) => {
+                  const townObj = stamp.town || resolveKnownTown(stamp.town_id, towns);
+                  return (
+                    <button
+                      key={stamp.town_id}
+                      type="button"
+                      onClick={() => requestTownChange(stamp.town_id)}
+                      className="inline-flex items-center gap-1.5 rounded-full bg-white/15 border border-white/20 px-3 py-1 text-[11px] font-bold text-white hover:bg-white/20 transition-colors"
+                    >
+                      <MapPin className="h-3 w-3 text-[#FFC400]" />
+                      <span>{pickLocalized(townObj.name, locale)}</span>
+                      <span className="text-[#E8F3EC]/80">
+                        ({p.townPassportStats(stamp.visited_outlets_count, stamp.viewed_items_count)})
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Non-Financial Discovery Milestones */}
+          <div className="relative space-y-2 pt-1 border-t border-white/10">
+            <p className="text-[11px] font-extrabold uppercase tracking-wider text-[#E8F3EC]">
+              {p.milestonesTitle}
+            </p>
+            <div className="grid grid-cols-2 gap-2">
+              {MILESTONE_ORDER.map((id) => {
+                const unlocked = explorerSummary.unlockedMilestones.includes(id);
+                const info = p.milestones[id];
+                return (
+                  <div
+                    key={id}
+                    className={`rounded-2xl p-2.5 border text-left ${
+                      unlocked
+                        ? "bg-[#FFC400]/20 border-[#FFC400]/60 text-white"
+                        : "bg-white/5 border-white/10 text-white/65"
+                    }`}
+                  >
+                    <div className="flex items-center gap-1.5">
+                      <Sparkles
+                        className={`h-3.5 w-3.5 shrink-0 ${
+                          unlocked ? "text-[#FFC400]" : "text-white/40"
+                        }`}
+                      />
+                      <span className="text-[11px] font-extrabold truncate">{info.title}</span>
+                    </div>
+                    <p className="mt-1 text-[10px] leading-snug opacity-85">{info.description}</p>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </section>
+
+        {/* 2. Saved Merchants */}
+        <section
+          id="saved"
+          className="scroll-mt-20 rounded-3xl bg-white p-4 border border-[#003D2B]/10 shadow-xs space-y-3"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-extrabold text-[#003D2B] flex items-center gap-2">
+              <Heart className="h-4 w-4 text-[#FF6500] fill-[#FF6500]" />
+              {p.savedMerchantsTitle}
+            </h2>
+            <span className="rounded-full bg-[#FFF7E8] px-2.5 py-0.5 text-[11px] font-extrabold text-[#003D2B] border border-[#003D2B]/10">
+              {resolvedMerchants.length}
+            </span>
+          </div>
+
+          {catalogUnavailable && resolvedMerchants.length > 0 && (
+            <p className="rounded-xl bg-[#FFF7E8] px-3 py-2 text-[11px] font-semibold text-[#003D2B] border border-[#FF6500]/20">
+              {p.catalogUnavailableNote}
+            </p>
+          )}
+
+          {loadingCatalog && resolvedMerchants.length > 0 ? (
+            <p className="text-xs text-[#667085]">{t.states.initialLoading}</p>
+          ) : resolvedMerchants.length === 0 ? (
+            <p className="text-xs text-[#667085] leading-relaxed">{p.noSavedMerchants}</p>
+          ) : (
+            <div className="space-y-2">
+              {resolvedMerchants.map((item) => {
+                const { entry } = item;
+                if (item.status === "available") {
+                  const { merchant, outlet } = item.card;
+                  return (
+                    <div
+                      key={`${entry.merchant_id}::${entry.outlet_id}`}
+                      className="flex items-center justify-between gap-2.5 rounded-2xl bg-[#FFF7E8]/70 border border-[#003D2B]/10 p-2.5"
+                    >
+                      <Link
+                        href={`/m/${merchant.id}?outlet=${outlet.id}`}
+                        className="flex items-center gap-2.5 min-w-0 flex-1"
+                      >
+                        <img
+                          src={merchant.cover_image_url}
+                          alt={merchant.merchant_name}
+                          className="h-11 w-11 shrink-0 rounded-xl object-cover bg-[#E8F3EC]"
+                        />
+                        <div className="min-w-0">
+                          <p className="text-xs font-extrabold text-[#003D2B] truncate">
+                            {merchant.merchant_name}
+                          </p>
+                          <p className="text-[11px] text-[#667085] truncate">
+                            {outlet.outlet_name} · {outlet.is_open ? t.common.open : t.common.closed}
+                          </p>
+                        </div>
+                      </Link>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          toggleFavouriteMerchant({
+                            merchantId: entry.merchant_id,
+                            outletId: entry.outlet_id,
+                            townId: entry.town_id,
+                          })
+                        }
+                        aria-label={p.unsaveMerchantAria(merchant.merchant_name)}
+                        className="shrink-0 rounded-xl bg-white border border-[#003D2B]/10 p-2 text-[#667085] hover:text-red-600"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  );
+                }
+
+                const otherTownObj = resolveKnownTown(entry.town_id, towns);
+                const label = entry.label_hint || entry.merchant_id;
+
+                return (
+                  <div
+                    key={`${entry.merchant_id}::${entry.outlet_id}`}
+                    className="flex items-center justify-between gap-2 rounded-2xl bg-gray-50 border border-[#003D2B]/10 p-3"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-xs font-extrabold text-[#202520] truncate">{label}</p>
+                      <p className="mt-0.5 text-[11px] text-[#667085]">
+                        {item.status === "other_town"
+                          ? p.otherTownBadge(pickLocalized(otherTownObj.name, locale))
+                          : p.removedListingNote}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {item.status === "other_town" && (
+                        <button
+                          type="button"
+                          onClick={() => requestTownChange(entry.town_id)}
+                          className="rounded-xl bg-[#003D2B] px-2.5 py-1.5 text-[10px] font-extrabold text-white"
+                        >
+                          {p.switchToViewCta}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          toggleFavouriteMerchant({
+                            merchantId: entry.merchant_id,
+                            outletId: entry.outlet_id,
+                            townId: entry.town_id,
+                          })
+                        }
+                        className="rounded-xl bg-white border border-[#003D2B]/12 px-2.5 py-1.5 text-[10px] font-bold text-[#667085]"
+                      >
+                        {p.removeCta}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {/* 3. Saved Products */}
+        <section className="rounded-3xl bg-white p-4 border border-[#003D2B]/10 shadow-xs space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-extrabold text-[#003D2B] flex items-center gap-2">
+              <Sparkles className="h-4 w-4 text-[#FF6500]" />
+              {p.savedProductsTitle}
+            </h2>
+            <span className="rounded-full bg-[#FFF7E8] px-2.5 py-0.5 text-[11px] font-extrabold text-[#003D2B] border border-[#003D2B]/10">
+              {resolvedProducts.length}
+            </span>
+          </div>
+
+          {loadingCatalog && resolvedProducts.length > 0 ? (
+            <p className="text-xs text-[#667085]">{t.states.initialLoading}</p>
+          ) : resolvedProducts.length === 0 ? (
+            <p className="text-xs text-[#667085] leading-relaxed">{p.noSavedProducts}</p>
+          ) : (
+            <div className="space-y-2">
+              {resolvedProducts.map((item) => {
+                const { entry } = item;
+                if (item.status === "available") {
+                  const prod = item.product;
+                  return (
+                    <div
+                      key={`${entry.outlet_id}::${entry.item_id}`}
+                      className="flex items-center justify-between gap-2.5 rounded-2xl bg-[#FFF7E8]/70 border border-[#003D2B]/10 p-2.5"
+                    >
+                      <Link
+                        href={`/m/${prod.merchant_id}?outlet=${prod.outlet_id}`}
+                        className="flex items-center gap-2.5 min-w-0 flex-1"
+                      >
+                        <img
+                          src={prod.image_url}
+                          alt={pickLocalized(prod.name, locale)}
+                          className="h-11 w-11 shrink-0 rounded-xl object-cover bg-[#E8F3EC]"
+                        />
+                        <div className="min-w-0">
+                          <p className="text-xs font-extrabold text-[#003D2B] truncate">
+                            {pickLocalized(prod.name, locale)}
+                          </p>
+                          <p className="text-[11px] font-bold text-[#FF6500]">
+                            {formatMYR(prod.price_sen)} ·{" "}
+                            <span className="font-semibold text-[#667085]">
+                              {prod.merchant_name}
+                            </span>
+                          </p>
+                        </div>
+                      </Link>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          toggleFavouriteProduct({
+                            itemId: entry.item_id,
+                            merchantId: entry.merchant_id,
+                            outletId: entry.outlet_id,
+                            townId: entry.town_id,
+                          })
+                        }
+                        aria-label={p.unsaveProductAria(pickLocalized(prod.name, locale))}
+                        className="shrink-0 rounded-xl bg-white border border-[#003D2B]/10 p-2 text-[#667085] hover:text-red-600"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  );
+                }
+
+                const otherTownObj = resolveKnownTown(entry.town_id, towns);
+                const label =
+                  item.status === "unavailable" && item.product
+                    ? pickLocalized(item.product.name, locale)
+                    : entry.label_hint || entry.item_id;
+
+                return (
+                  <div
+                    key={`${entry.outlet_id}::${entry.item_id}`}
+                    className="flex items-center justify-between gap-2 rounded-2xl bg-gray-50 border border-[#003D2B]/10 p-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <p className="text-xs font-extrabold text-[#202520] truncate">{label}</p>
+                        {item.status === "unavailable" && (
+                          <span className="shrink-0 rounded-full bg-gray-200 px-2 py-0.5 text-[9px] font-extrabold text-[#667085]">
+                            {p.unavailableBadge}
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-[#667085]">
+                        {item.status === "other_town"
+                          ? p.otherTownBadge(pickLocalized(otherTownObj.name, locale))
+                          : item.reason === "sold_out"
+                          ? p.soldOutNote
+                          : p.removedListingNote}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {item.status === "other_town" && (
+                        <button
+                          type="button"
+                          onClick={() => requestTownChange(entry.town_id)}
+                          className="rounded-xl bg-[#003D2B] px-2.5 py-1.5 text-[10px] font-extrabold text-white"
+                        >
+                          {p.switchToViewCta}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          toggleFavouriteProduct({
+                            itemId: entry.item_id,
+                            merchantId: entry.merchant_id,
+                            outletId: entry.outlet_id,
+                            townId: entry.town_id,
+                          })
+                        }
+                        className="rounded-xl bg-white border border-[#003D2B]/12 px-2.5 py-1.5 text-[10px] font-bold text-[#667085]"
+                      >
+                        {p.removeCta}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {/* 4. Recently Viewed History */}
+        <section
+          id="recent"
+          className="scroll-mt-20 rounded-3xl bg-white p-4 border border-[#003D2B]/10 shadow-xs space-y-3"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-extrabold text-[#003D2B] flex items-center gap-2">
+              <History className="h-4 w-4 text-[#003D2B]" />
+              {p.recentlyViewedHubTitle}
+            </h2>
+            {hasAnyRecentRaw && (
+              <button
+                type="button"
+                onClick={handleClearHistory}
+                className="text-[11px] font-extrabold text-[#FF6500] hover:underline"
+              >
+                {p.clearBrowsingHistoryCta}
+              </button>
+            )}
+          </div>
+
+          {clearedHistory && (
+            <p className="text-xs font-bold text-[#003D2B]">{p.clearBrowsingHistoryDone}</p>
+          )}
+
+          {recentLiveMerchants.length === 0 && recentLiveProducts.length === 0 ? (
+            <p className="text-xs text-[#667085] leading-relaxed">{p.noRecentlyViewed}</p>
+          ) : (
+            <div className="space-y-2">
+              {recentLiveMerchants.map((card) => (
+                <Link
+                  key={`r-m-${card.outlet.id}`}
+                  href={`/m/${card.merchant.id}?outlet=${card.outlet.id}`}
+                  className="flex items-center justify-between gap-2.5 rounded-2xl bg-[#FFF7E8]/60 border border-[#003D2B]/10 p-2.5 hover:bg-[#FFF7E8]"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <img
+                      src={card.merchant.cover_image_url}
+                      alt={card.merchant.merchant_name}
+                      className="h-10 w-10 shrink-0 rounded-xl object-cover bg-[#E8F3EC]"
+                    />
+                    <div className="min-w-0">
+                      <p className="text-xs font-extrabold text-[#003D2B] truncate">
+                        {card.merchant.merchant_name}
+                      </p>
+                      <p className="text-[11px] text-[#667085] truncate">
+                        {card.outlet.outlet_name}
+                      </p>
+                    </div>
+                  </div>
+                  <ArrowRight className="h-4 w-4 text-[#FF6500] shrink-0" />
+                </Link>
+              ))}
+              {recentLiveProducts.map((prod) => (
+                <Link
+                  key={`r-p-${prod.outlet_id}-${prod.id}`}
+                  href={`/m/${prod.merchant_id}?outlet=${prod.outlet_id}`}
+                  className="flex items-center justify-between gap-2.5 rounded-2xl bg-[#FFF7E8]/60 border border-[#003D2B]/10 p-2.5 hover:bg-[#FFF7E8]"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <img
+                      src={prod.image_url}
+                      alt={pickLocalized(prod.name, locale)}
+                      className="h-10 w-10 shrink-0 rounded-xl object-cover bg-[#E8F3EC]"
+                    />
+                    <div className="min-w-0">
+                      <p className="text-xs font-extrabold text-[#003D2B] truncate">
+                        {pickLocalized(prod.name, locale)}
+                      </p>
+                      <p className="text-[11px] text-[#667085] truncate">
+                        {formatMYR(prod.price_sen)} · {prod.merchant_name}
+                      </p>
+                    </div>
+                  </div>
+                  <ArrowRight className="h-4 w-4 text-[#FF6500] shrink-0" />
+                </Link>
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* 5. My Requests (Existing Inquiry Tracking Preserved Intact) */}
+        <section className="rounded-3xl bg-white p-4 border border-[#003D2B]/10 shadow-xs space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-extrabold text-[#003D2B] flex items-center gap-2">
+              <ClipboardList className="h-4 w-4 text-[#FF6500]" />
+              {p.myRequestsHubTitle}
+            </h2>
+            <Link
+              href="/requests"
+              className="inline-flex items-center gap-1 text-xs font-extrabold text-[#FF6500] hover:underline"
+            >
+              {p.openRequestsCta}
+              <ArrowRight className="h-3.5 w-3.5" />
+            </Link>
+          </div>
+          <p className="text-xs text-[#667085] leading-relaxed">{t.me.guestSessionDesc}</p>
+          <div className="flex items-center justify-between rounded-2xl bg-[#FFF7E8] px-3.5 py-2.5">
+            <span className="text-xs font-bold text-[#003D2B]">
+              {t.me.savedRequestsCount(guestInquiries.length)}
+            </span>
+          </div>
+          {guestInquiries.length > 0 && (
+            <button
+              type="button"
+              onClick={handleClearInquiries}
+              className="w-full flex items-center justify-center gap-2 rounded-2xl border border-red-200 bg-red-50 py-2.5 text-xs font-extrabold text-red-700"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              {t.me.clearHistoryCta}
+            </button>
+          )}
+          {clearedInquiries && (
+            <p className="text-xs font-bold text-[#003D2B] text-center">{t.me.clearHistoryDone}</p>
+          )}
+        </section>
+
+        {/* 6. Nationwide Town Preference */}
         <section className="rounded-3xl bg-white p-4 border border-[#003D2B]/10 shadow-xs space-y-3">
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-sm font-extrabold text-[#003D2B] flex items-center gap-2">
@@ -145,7 +867,7 @@ export default function MePage() {
               </p>
               <div className="flex flex-wrap gap-1.5">
                 {recentTowns.map((town) => {
-                  const selected = normalizeTownId(town.id) === normalizeTownId(townId);
+                  const selected = normalizeTownId(town.id) === normalizedTownId;
                   return (
                     <button
                       key={town.id}
@@ -166,7 +888,7 @@ export default function MePage() {
           )}
         </section>
 
-        {/* Language Switcher */}
+        {/* 7. Language Preferences */}
         <section className="rounded-3xl bg-white p-4 border border-[#003D2B]/10 shadow-xs space-y-3">
           <h2 className="text-sm font-extrabold text-[#003D2B] flex items-center gap-2">
             <Globe className="h-4 w-4 text-[#003D2B]" />
@@ -201,7 +923,7 @@ export default function MePage() {
           </div>
         </section>
 
-        {/* App Experience Hub (Install Hi!Town, Connection & Version, Notifications Status) */}
+        {/* 8. App Experience Hub (Install Hi!Town, Connection & Version, Notifications Status) */}
         <section className="rounded-3xl bg-white p-4 border border-[#003D2B]/10 shadow-xs space-y-3.5">
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-sm font-extrabold text-[#003D2B] flex items-center gap-2">
@@ -218,7 +940,6 @@ export default function MePage() {
             </span>
           </div>
 
-          {/* 1. Install Hi!Town permanent entry / Installed status */}
           <div className="rounded-2xl bg-[#FFF7E8] border border-[#003D2B]/10 p-3.5 space-y-2.5">
             <div className="flex items-center gap-3">
               <img
@@ -261,7 +982,6 @@ export default function MePage() {
               ))}
           </div>
 
-          {/* 2. Connection, App Version & Safe Update Check */}
           <div className="rounded-2xl bg-[#E8F3EC]/55 border border-[#003D2B]/10 p-3.5 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <div>
@@ -296,7 +1016,6 @@ export default function MePage() {
             )}
           </div>
 
-          {/* 3. Notifications Status Note (Phase 2 roadmap — no fake toggle) */}
           <div className="rounded-2xl bg-white border border-[#003D2B]/10 p-3.5 flex items-start gap-2.5">
             <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#FFF7E8] text-[#003D2B] border border-[#003D2B]/10">
               <Bell className="h-4 w-4 text-[#FF6500]" />
@@ -315,31 +1034,7 @@ export default function MePage() {
           </div>
         </section>
 
-        {/* Local Guest Session History */}
-        <section className="rounded-3xl bg-white p-4 border border-[#003D2B]/10 shadow-xs space-y-3">
-          <h2 className="text-sm font-extrabold text-[#003D2B]">{t.me.guestSessionTitle}</h2>
-          <p className="text-xs text-[#667085] leading-relaxed">{t.me.guestSessionDesc}</p>
-          <div className="flex items-center justify-between rounded-2xl bg-[#FFF7E8] px-3.5 py-2.5">
-            <span className="text-xs font-bold text-[#003D2B]">
-              {t.me.savedRequestsCount(guestInquiries.length)}
-            </span>
-          </div>
-          {guestInquiries.length > 0 && (
-            <button
-              type="button"
-              onClick={handleClear}
-              className="w-full flex items-center justify-center gap-2 rounded-2xl border border-red-200 bg-red-50 py-2.5 text-xs font-extrabold text-red-700"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              {t.me.clearHistoryCta}
-            </button>
-          )}
-          {cleared && (
-            <p className="text-xs font-bold text-[#003D2B] text-center">{t.me.clearHistoryDone}</p>
-          )}
-        </section>
-
-        {/* Become a Merchant */}
+        {/* 9. Become a Merchant */}
         <section className="rounded-3xl bg-white p-4 border border-[#FF6500]/25 shadow-xs space-y-3">
           <div className="flex items-start justify-between gap-2">
             <div className="flex items-center gap-2.5">
@@ -366,18 +1061,40 @@ export default function MePage() {
           </Link>
         </section>
 
-        {/* Privacy Policy & PDPA */}
-        <section className="rounded-3xl bg-white p-4 border border-[#003D2B]/10 shadow-xs space-y-2">
+        {/* 10. Privacy Settings & PDPA (Local Personalization Reset Preserving Guest Inquiries) */}
+        <section className="rounded-3xl bg-white p-4 border border-[#003D2B]/10 shadow-xs space-y-3">
           <div className="flex items-center justify-between">
             <h2 className="text-sm font-extrabold text-[#003D2B] flex items-center gap-2">
               <ShieldCheck className="h-4 w-4 text-[#003D2B]" />
-              {t.me.privacyTitle}
+              {p.privacySettingsTitle}
             </h2>
             <span className="rounded-full bg-[#E8F3EC] px-2 py-0.5 text-[10px] font-bold text-[#003D2B]">
               {PRIVACY_NOTICE_VERSION}
             </span>
           </div>
+
+          <p className="text-xs text-[#667085] leading-relaxed">{p.localOnlyPrivacyNote}</p>
           <p className="text-xs text-[#667085] leading-relaxed">{t.me.privacyBody}</p>
+
+          <div className="rounded-2xl bg-[#E8F3EC]/60 border border-[#003D2B]/10 p-3 space-y-2.5">
+            <p className="text-[11px] font-semibold text-[#003D2B] leading-relaxed">
+              {p.inquiriesPreservedNote}
+            </p>
+            <button
+              type="button"
+              disabled={!hasAnyPersonalization}
+              onClick={handleClearPersonalization}
+              className="w-full flex items-center justify-center gap-2 rounded-2xl border border-[#003D2B]/15 bg-white py-2.5 text-xs font-extrabold text-[#003D2B] hover:border-[#FF6500] disabled:opacity-45 transition-colors"
+            >
+              <Trash2 className="h-3.5 w-3.5 text-[#FF6500]" />
+              {p.clearPersonalizationCta}
+            </button>
+            {clearedPersonalization && (
+              <p className="text-xs font-bold text-[#003D2B] text-center">
+                {p.clearPersonalizationDone}
+              </p>
+            )}
+          </div>
         </section>
 
         {/* About Hi!Town */}

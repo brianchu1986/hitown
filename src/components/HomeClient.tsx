@@ -7,6 +7,9 @@ import {
   AlertCircle,
   ArrowRight,
   Award,
+  Compass,
+  Heart,
+  History,
   LayoutGrid,
   MapPin,
   RefreshCw,
@@ -27,6 +30,10 @@ import { TownStatusCard } from "@/components/TownStatusCard";
 import { pickLocalized } from "@/lib/i18n";
 import { getDynamicCategoryTileStyle } from "@/lib/marketplace-categories";
 import { buildBecomeMerchantHref, resolveKnownTown } from "@/lib/merchant-onboarding";
+import {
+  buildPersonalizedHomeSections,
+  computeExplorerSummary,
+} from "@/lib/personalization";
 import { normalizeTownId } from "@/lib/pricing";
 import type {
   Category,
@@ -64,13 +71,15 @@ export function HomeClient({
 }: HomeClientProps) {
   const router = useRouter();
   const {
+    hydrated,
     locale,
     t,
     townId,
     towns: appTowns,
     syncMarketplaceMeta,
+    syncLiveTownCatalog,
     openTownPicker,
-    visitedOutletIds,
+    personalization,
     addItemToCart,
   } = useApp();
 
@@ -179,6 +188,56 @@ export function HomeClient({
     [merchantCards, normalizedTownId]
   );
 
+  // Share live town catalog snapshot with AppProvider so Me hub avoids redundant `/api/catalog` calls
+  useEffect(() => {
+    if (!isTownActive) return;
+    syncLiveTownCatalog({
+      townId: normalizedTownId,
+      merchantCards: townMerchants,
+      products: townProducts,
+      expired: catalogError !== null,
+    });
+  }, [isTownActive, normalizedTownId, townMerchants, townProducts, catalogError, syncLiveTownCatalog]);
+
+  const activeCategoryIdSet = useMemo(
+    () => new Set(effectiveCategories.map((c) => c.id)),
+    [effectiveCategories]
+  );
+
+  const personalizedSections = useMemo(() => {
+    if (!hydrated) {
+      return {
+        yourFavourites: { merchants: [], products: [] },
+        continueExploring: { merchants: [], products: [] },
+        recentlyViewed: { merchants: [], products: [] },
+        recommendedForYou: { products: [] },
+        discoverSomethingNew: { merchants: [], products: [] },
+      };
+    }
+    return buildPersonalizedHomeSections(personalization, {
+      townId: normalizedTownId,
+      townStatus: activeTown.status,
+      catalogExpired: catalogError !== null,
+      activeCategoryIds: activeCategoryIdSet,
+      merchantCards: townMerchants,
+      products: townProducts,
+    });
+  }, [
+    hydrated,
+    personalization,
+    normalizedTownId,
+    activeTown.status,
+    catalogError,
+    activeCategoryIdSet,
+    townMerchants,
+    townProducts,
+  ]);
+
+  const explorerSummary = useMemo(
+    () => computeExplorerSummary(personalization, activeTown.id, effectiveTowns, 5),
+    [personalization, activeTown.id, effectiveTowns]
+  );
+
   const handleRefreshLive = useCallback(async () => {
     setRefreshingLive(true);
     try {
@@ -211,9 +270,9 @@ export function HomeClient({
     }
   }, [normalizedTownId, syncMarketplaceMeta]);
 
-  const explorerGoal = 5;
-  const explorerCount = Math.min(explorerGoal, visitedOutletIds.length);
-  const explorerPct = Math.round((explorerCount / explorerGoal) * 100);
+  const explorerGoal = explorerSummary.townGoalOutlets;
+  const explorerCount = Math.min(explorerGoal, explorerSummary.townVisitedOutlets);
+  const explorerPct = explorerSummary.townProgressPct;
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -353,8 +412,11 @@ export function HomeClient({
               </div>
             </section>
 
-            {/* Light Gamified Town Explorer Progress Card (Visual-only, no points ledger) */}
-            <section className="rounded-3xl bg-[#003D2B] p-4 text-white shadow-[0_10px_28px_rgba(0,61,43,0.18)] relative overflow-hidden">
+            {/* Non-Financial Local Explorer & Town Passport Card */}
+            <Link
+              href="/me#town-passport"
+              className="block rounded-3xl bg-[#003D2B] p-4 text-white shadow-[0_10px_28px_rgba(0,61,43,0.18)] relative overflow-hidden active:scale-[0.99] transition-transform"
+            >
               <div className="absolute -right-6 -top-6 h-24 w-24 rounded-full bg-[#FFC400]/15" />
               <div className="relative flex items-start gap-3">
                 <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-[#FFC400] text-[#003D2B] shadow-xs">
@@ -362,10 +424,10 @@ export function HomeClient({
                 </div>
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-extrabold uppercase tracking-wider text-[#FFC400]">
-                      {activeTownName} {t.home.explorerBadgeTitle}
+                    <span className="text-xs font-extrabold uppercase tracking-wider text-[#FFC400] truncate">
+                      {activeTownName} · {t.personalization.localExplorerTitle}
                     </span>
-                    <span className="rounded-full bg-white/15 px-2 py-0.5 text-[11px] font-extrabold text-white">
+                    <span className="shrink-0 rounded-full bg-white/15 px-2 py-0.5 text-[11px] font-extrabold text-white">
                       {explorerCount}/{explorerGoal}
                     </span>
                   </div>
@@ -375,19 +437,209 @@ export function HomeClient({
                       : t.home.explorerProgressLabel(explorerCount, explorerGoal)}
                   </p>
                   <p className="mt-0.5 text-[11px] text-[#E8F3EC]/85">
-                    {t.home.explorerSubtitle}
+                    {t.personalization.townPassportTitle}:{" "}
+                    {t.personalization.townPassportStats(
+                      explorerSummary.townVisitedOutlets,
+                      explorerSummary.townViewedItems
+                    )}
+                    {explorerSummary.unlockedMilestones.length > 0
+                      ? ` · ${explorerSummary.unlockedMilestones.length} ${t.personalization.milestonesTitle}`
+                      : ""}
                   </p>
 
                   {/* Sunshine Yellow Progress Bar */}
                   <div className="mt-3 h-2.5 w-full overflow-hidden rounded-full bg-white/15">
                     <div
                       className="h-full rounded-full bg-[#FFC400] transition-all duration-500"
-                      style={{ width: `${Math.max(12, explorerPct)}%` }}
+                      style={{ width: `${Math.max(10, explorerPct)}%` }}
                     />
                   </div>
                 </div>
               </div>
-            </section>
+            </Link>
+
+            {/* Personalized Section 1: Your Favourites (omitted when empty) */}
+            {(personalizedSections.yourFavourites.merchants.length > 0 ||
+              personalizedSections.yourFavourites.products.length > 0) && (
+              <section className="space-y-3">
+                <div className="flex items-end justify-between gap-2">
+                  <div>
+                    <h2 className="text-base font-extrabold text-[#003D2B] flex items-center gap-1.5">
+                      <Heart className="h-4 w-4 text-[#FF6500] fill-[#FF6500]" />
+                      {t.personalization.yourFavouritesTitle}
+                    </h2>
+                    <p className="text-xs text-[#667085]">
+                      {t.personalization.yourFavouritesSubtitle}
+                    </p>
+                  </div>
+                  <Link href="/me#saved" className="shrink-0 text-xs font-extrabold text-[#FF6500]">
+                    {t.common.viewAll}
+                  </Link>
+                </div>
+
+                {personalizedSections.yourFavourites.merchants.length > 0 && (
+                  <div className="space-y-2.5">
+                    {personalizedSections.yourFavourites.merchants.map((card) => (
+                      <ShopCard key={`fav-${card.outlet.id}`} card={card} />
+                    ))}
+                  </div>
+                )}
+
+                {personalizedSections.yourFavourites.products.length > 0 && (
+                  <div className="-mx-4 flex gap-3 overflow-x-auto px-4 pb-2 no-scrollbar">
+                    {personalizedSections.yourFavourites.products.map((product) => (
+                      <ProductCard
+                        key={`fav-p-${product.id}`}
+                        product={product}
+                        onQuickAdd={handleQuickAdd}
+                        compact
+                      />
+                    ))}
+                  </div>
+                )}
+              </section>
+            )}
+
+            {/* Personalized Section 2: Continue Exploring (omitted when empty) */}
+            {(personalizedSections.continueExploring.merchants.length > 0 ||
+              personalizedSections.continueExploring.products.length > 0) && (
+              <section className="space-y-3">
+                <div>
+                  <h2 className="text-base font-extrabold text-[#003D2B] flex items-center gap-1.5">
+                    <Compass className="h-4 w-4 text-[#FF6500]" />
+                    {t.personalization.continueExploringTitle}
+                  </h2>
+                  <p className="text-xs text-[#667085]">
+                    {t.personalization.continueExploringSubtitle}
+                  </p>
+                </div>
+
+                {personalizedSections.continueExploring.merchants.length > 0 && (
+                  <div className="space-y-2.5">
+                    {personalizedSections.continueExploring.merchants.map((card) => (
+                      <ShopCard key={`cont-${card.outlet.id}`} card={card} />
+                    ))}
+                  </div>
+                )}
+
+                {personalizedSections.continueExploring.products.length > 0 && (
+                  <div className="-mx-4 flex gap-3 overflow-x-auto px-4 pb-2 no-scrollbar">
+                    {personalizedSections.continueExploring.products.map((product) => (
+                      <ProductCard
+                        key={`cont-p-${product.id}`}
+                        product={product}
+                        onQuickAdd={handleQuickAdd}
+                        compact
+                      />
+                    ))}
+                  </div>
+                )}
+              </section>
+            )}
+
+            {/* Personalized Section 3: Recently Viewed (omitted when empty) */}
+            {(personalizedSections.recentlyViewed.merchants.length > 0 ||
+              personalizedSections.recentlyViewed.products.length > 0) && (
+              <section className="space-y-3">
+                <div className="flex items-end justify-between gap-2">
+                  <div>
+                    <h2 className="text-base font-extrabold text-[#003D2B] flex items-center gap-1.5">
+                      <History className="h-4 w-4 text-[#003D2B]" />
+                      {t.personalization.recentlyViewedTitle}
+                    </h2>
+                    <p className="text-xs text-[#667085]">
+                      {t.personalization.recentlyViewedSubtitle}
+                    </p>
+                  </div>
+                  <Link href="/me#recent" className="shrink-0 text-xs font-extrabold text-[#FF6500]">
+                    {t.common.viewAll}
+                  </Link>
+                </div>
+
+                {personalizedSections.recentlyViewed.merchants.length > 0 && (
+                  <div className="space-y-2.5">
+                    {personalizedSections.recentlyViewed.merchants.map((card) => (
+                      <ShopCard key={`rec-${card.outlet.id}`} card={card} />
+                    ))}
+                  </div>
+                )}
+
+                {personalizedSections.recentlyViewed.products.length > 0 && (
+                  <div className="-mx-4 flex gap-3 overflow-x-auto px-4 pb-2 no-scrollbar">
+                    {personalizedSections.recentlyViewed.products.map((product) => (
+                      <ProductCard
+                        key={`rec-p-${product.id}`}
+                        product={product}
+                        onQuickAdd={handleQuickAdd}
+                        compact
+                      />
+                    ))}
+                  </div>
+                )}
+              </section>
+            )}
+
+            {/* Personalized Section 4: Recommended for You (omitted when empty) */}
+            {personalizedSections.recommendedForYou.products.length > 0 && (
+              <section className="space-y-2.5">
+                <div>
+                  <h2 className="text-base font-extrabold text-[#003D2B] flex items-center gap-1.5">
+                    <Sparkles className="h-4 w-4 text-[#FF6500]" />
+                    {t.personalization.recommendedTitle}
+                  </h2>
+                  <p className="text-xs text-[#667085]">
+                    {t.personalization.recommendedSubtitle}
+                  </p>
+                </div>
+                <div className="-mx-4 flex gap-3 overflow-x-auto px-4 pb-2 no-scrollbar">
+                  {personalizedSections.recommendedForYou.products.map((product) => (
+                    <ProductCard
+                      key={`rec-u-${product.id}`}
+                      product={product}
+                      onQuickAdd={handleQuickAdd}
+                      compact
+                    />
+                  ))}
+                </div>
+              </section>
+            )}
+
+            {/* Personalized Section 5: Discover Something New (omitted when empty) */}
+            {(personalizedSections.discoverSomethingNew.merchants.length > 0 ||
+              personalizedSections.discoverSomethingNew.products.length > 0) && (
+              <section className="space-y-3">
+                <div>
+                  <h2 className="text-base font-extrabold text-[#003D2B] flex items-center gap-1.5">
+                    <Sparkles className="h-4 w-4 text-[#003D2B]" />
+                    {t.personalization.discoverNewTitle}
+                  </h2>
+                  <p className="text-xs text-[#667085]">
+                    {t.personalization.discoverNewSubtitle}
+                  </p>
+                </div>
+
+                {personalizedSections.discoverSomethingNew.merchants.length > 0 && (
+                  <div className="space-y-2.5">
+                    {personalizedSections.discoverSomethingNew.merchants.map((card) => (
+                      <ShopCard key={`disc-${card.outlet.id}`} card={card} />
+                    ))}
+                  </div>
+                )}
+
+                {personalizedSections.discoverSomethingNew.products.length > 0 && (
+                  <div className="-mx-4 flex gap-3 overflow-x-auto px-4 pb-2 no-scrollbar">
+                    {personalizedSections.discoverSomethingNew.products.map((product) => (
+                      <ProductCard
+                        key={`disc-p-${product.id}`}
+                        product={product}
+                        onQuickAdd={handleQuickAdd}
+                        compact
+                      />
+                    ))}
+                  </div>
+                )}
+              </section>
+            )}
 
             {/* Editorial Neighborhood Story Card (only if present; empty in live mode when no curated stories) */}
             {collections.length > 0 && (

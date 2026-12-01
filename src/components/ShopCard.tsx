@@ -5,6 +5,7 @@ import Link from "next/link";
 import { Bike, Clock, MapPin, ShoppingBag, ChevronRight } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
 import { CategoryIcon } from "@/components/CategoryIcon";
+import { SaveButton } from "@/components/SaveButton";
 import { formatMYR, pickLocalized } from "@/lib/i18n";
 import type { MerchantOutletCard } from "@/types/hitown";
 
@@ -13,8 +14,9 @@ interface ShopCardProps {
 }
 
 export const ShopCard = React.memo(function ShopCard({ card }: ShopCardProps) {
-  const { locale, t, categories } = useApp();
+  const { locale, t, categories, isMerchantSaved, toggleFavouriteMerchant } = useApp();
   const { merchant, outlet } = card;
+  const saved = isMerchantSaved(merchant.id, outlet.id);
   const businessCategory =
     card.category || categories.find((c) => c.id === merchant.category_id);
 
@@ -38,6 +40,24 @@ export const ShopCard = React.memo(function ShopCard({ card }: ShopCardProps) {
           decoding="async"
           className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
         />
+        <div className="absolute top-1.5 right-1.5">
+          <SaveButton
+            saved={saved}
+            ariaLabel={
+              saved
+                ? t.personalization.unsaveMerchantAria(merchant.merchant_name)
+                : t.personalization.saveMerchantAria(merchant.merchant_name)
+            }
+            onToggle={() =>
+              toggleFavouriteMerchant({
+                merchantId: merchant.id,
+                outletId: outlet.id,
+                townId: outlet.town_id,
+                labelHint: `${merchant.merchant_name} — ${outlet.outlet_name}`,
+              })
+            }
+          />
+        </div>
       </div>
 
       <div className="flex flex-1 min-w-0 flex-col justify-between py-0.5">

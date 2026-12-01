@@ -64,6 +64,7 @@ export function ExploreClient({
     townId,
     towns: appTowns,
     syncMarketplaceMeta,
+    syncLiveTownCatalog,
     addItemToCart,
   } = useApp();
 
@@ -181,6 +182,14 @@ export function ExploreClient({
         const nextProducts: ProductWithOutlet[] = Array.isArray(data.products) ? data.products : [];
         setMerchantCards(nextMerchants);
         setProducts(nextProducts);
+        if (selectedCategory === "all" && fulfillment === "all" && !debouncedQuery.trim()) {
+          syncLiveTownCatalog({
+            townId: normalizedTownId,
+            merchantCards: nextMerchants,
+            products: nextProducts,
+            expired: Boolean(data.liveSyncError),
+          });
+        }
         hasLoadedDataRef.current = nextMerchants.length > 0 || nextProducts.length > 0;
         setFetchState(data.liveSyncError ? "unavailable" : "idle");
       } catch (err) {
