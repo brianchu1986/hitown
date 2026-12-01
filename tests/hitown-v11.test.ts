@@ -88,6 +88,21 @@ import {
   evaluateClientCatalogFreshness,
   hasDistinctOutletName,
 } from "@/lib/catalog-freshness";
+import {
+  ANON_AUTH_MAX_ATTEMPTS_PER_WINDOW,
+  canAttemptAnonymousAuth,
+  compactSyncQueue,
+  computeExplorerProgression,
+  enqueueSyncOperation,
+  isLikelyBotUserAgent,
+  loadPendingSyncQueue,
+  MAX_PENDING_SYNC_OPS,
+  mergePersonalizationStates,
+  recordAnonymousAuthAttempt,
+  sanitizeNotificationPreferences,
+  savePendingSyncQueue,
+} from "@/lib/consumer-sync";
+import { checkSlidingWindowRateLimit, resetRateLimitsForTests } from "@/lib/rate-limit";
 import { recordRecentTown, requiresCartClearOnTownSwitch } from "@/lib/town-switch";
 import {
   applyInquiryStatusUpdate,
@@ -2381,5 +2396,183 @@ describe("HT-M04 Mobile UX Polish, Active Catalog Expiry & Personalization Harde
     // Optimized logo asset guardrail (< 40 KB vs 674 KB baseline)
     const logoBytes = fs.statSync(path.join(process.cwd(), "public/images/logo.png")).size;
     assert.ok(logoBytes > 0 && logoBytes < 40_000, `Expected optimized logo.png < 40KB, got ${logoBytes}`);
+  });
+});
+
+describe("HT-M10 Customer Identity, Offline Sync Queue & Gamification", () => {
+  function makeStorage(): StorageLike & { map: Map<string, string> } {
+    const map = new Map<string, string>();
+    return {
+      map,
+      getItem: (k) => (map.has(k) ? map.get(k)! : null),
+      setItem: (k, v) => void map.set(k, v),
+      removeItem: (k) => void map.delete(k),
+    };
+  }
+
+  it("blocks bots/crawlers from lazy anonymous auth and enforces attempt rate-limits and provider-disabled backoff", () => {
+    assert.equal(isLikelyBotUserAgent("Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"), true);
+    assert.equal(isLikelyBotUserAgent("Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome/123.0"), true);
+    assert.equal(isLikelyBotUserAgent("curl/8.5.0"), true);
+    assert.equal(
+      isLikelyBotUserAgent(
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 Version/17.4 Mobile/15E148 Safari/604.1"
+      ),
+      false
+    );
+
+    const storage = makeStorage();
+    const t0 = 1_765_000_000_000;
+    assert.equal(
+      canAttemptAnonymousAuth(storage, { userAgent: "Googlebot/2.1", nowMs: t0 }).reason,
+      "bot"
+    );
+
+    for (let i = 0; i < ANON_AUTH_MAX_ATTEMPTS_PER_WINDOW; i++) {
+      assert.equal(canAttemptAnonymousAuth(storage, { nowMs: t0 + i * 1000 }).allowed, true);
+      recordAnonymousAuthAttempt(storage, { nowMs: t0 + i * 1000 });
+    }
+    const limited = canAttemptAnonymousAuth(storage, { nowMs: t0 + 10_000 });
+    assert.equal(limited.allowed, false);
+    assert.equal(limited.reason, "rate_limited");
+
+    // Provider-disabled error sets extended backoff immediately
+    const storage2 = makeStorage();
+    recordAnonymousAuthAttempt(storage2, { providerDisabled: true, nowMs: t0 });
+    const disabled = canAttemptAnonymousAuth(storage2, { nowMs: t0 + 60_000 });
+    assert.equal(disabled.allowed, false);
+    assert.equal(disabled.reason, "provider_disabled");
+  });
+
+  it("compacts, bounds, persists, and replays offline pending-sync operations safely without data loss", () => {
+    const storage = makeStorage();
+    let queue = enqueueSyncOperation([], {
+      op_type: "profile_update",
+      payload: { preferred_town_id: "batu_pahat" },
+    });
+    queue = enqueueSyncOperation(queue, {
+      op_type: "profile_update",
+      payload: { preferred_locale: "bm" },
+    });
+    queue = enqueueSyncOperation(queue, {
+      op_type: "fav_merchant_add",
+      payload: { merchant_id: "m_1", outlet_id: "out_1", town_id: "batu_pahat" },
+    });
+    queue = enqueueSyncOperation(queue, {
+      op_type: "fav_merchant_remove",
+      payload: { merchant_id: "m_1", outlet_id: "out_1", town_id: "batu_pahat" },
+    });
+    queue = enqueueSyncOperation(queue, {
+      op_type: "cart_upsert",
+      payload: { outlet_id: "out_1" },
+    });
+    queue = enqueueSyncOperation(queue, {
+      op_type: "cart_clear",
+    });
+
+    const compacted = compactSyncQueue(queue);
+    // Two profile updates merged into 1 preserving both fields
+    const profOps = compacted.filter((o) => o.op_type === "profile_update");
+    assert.equal(profOps.length, 1);
+    assert.equal(profOps[0].payload?.preferred_town_id, "batu_pahat");
+    assert.equal(profOps[0].payload?.preferred_locale, "bm");
+    // Opposite merchant fav toggle collapsed to final state (`fav_merchant_remove`)
+    assert.equal(compacted.filter((o) => o.op_type.startsWith("fav_merchant_")).length, 1);
+    assert.equal(compacted.find((o) => o.op_type.startsWith("fav_merchant_"))?.op_type, "fav_merchant_remove");
+    // Cart upsert superseded by cart_clear
+    assert.equal(compacted.filter((o) => o.op_type.startsWith("cart_")).length, 1);
+    assert.equal(compacted.find((o) => o.op_type.startsWith("cart_"))?.op_type, "cart_clear");
+
+    // `clear_personalization` drops prior personalization ops while preserving profile/cart ops
+    const afterClear = enqueueSyncOperation(compacted, { op_type: "clear_personalization" });
+    assert.equal(afterClear.some((o) => o.op_type === "fav_merchant_remove"), false);
+    assert.equal(afterClear.some((o) => o.op_type === "profile_update"), true);
+    assert.equal(afterClear.some((o) => o.op_type === "clear_personalization"), true);
+
+    savePendingSyncQueue(storage, afterClear);
+    const reloaded = loadPendingSyncQueue(storage);
+    assert.equal(reloaded.length, afterClear.length);
+
+    // Bounded to MAX_PENDING_SYNC_OPS
+    let hugeQueue = reloaded;
+    for (let i = 0; i < MAX_PENDING_SYNC_OPS + 25; i++) {
+      hugeQueue = enqueueSyncOperation(hugeQueue, {
+        op_type: "recent_product_add",
+        payload: { outlet_id: "out_1", item_id: `itm_${i}` },
+      });
+    }
+    assert.ok(hugeQueue.length <= MAX_PENDING_SYNC_OPS);
+  });
+
+  it("merges guest and permanent states cleanly, computes non-financial Explorer XP/level, enforces notification & rate-limit guardrails, and checks EN/BM/ZH parity", () => {
+    let guest = createEmptyPersonalizationState();
+    guest = toggleFavouriteMerchantInState(guest, {
+      merchant_id: "m_bp",
+      outlet_id: "out_bp",
+      town_id: "batu_pahat",
+    }).next;
+    guest = recordVisitedOutletInState(guest, {
+      merchant_id: "m_bp",
+      outlet_id: "out_bp",
+      town_id: "batu_pahat",
+    }).next;
+
+    let cloud = createEmptyPersonalizationState();
+    cloud = toggleFavouriteMerchantInState(cloud, {
+      merchant_id: "m_ipoh",
+      outlet_id: "out_ipoh",
+      town_id: "ipoh",
+    }).next;
+    cloud = recordVisitedOutletInState(cloud, {
+      merchant_id: "m_ipoh",
+      outlet_id: "out_ipoh",
+      town_id: "ipoh",
+    }).next;
+
+    const merged = mergePersonalizationStates(guest, cloud);
+    assert.equal(merged.favourite_merchants.length, 2);
+    assert.ok(merged.explorer_by_town.batu_pahat);
+    assert.ok(merged.explorer_by_town.ipoh);
+    // Combining two explored towns unlocks town_hopper deterministically
+    assert.equal(merged.unlocked_milestones.includes("town_hopper"), true);
+
+    const prog = computeExplorerProgression(merged);
+    assert.ok(prog.xp > 0);
+    assert.ok(prog.level >= 2);
+
+    // Notification preferences NEVER allow Web Push activation in Phase 1
+    const prefs = sanitizeNotificationPreferences({
+      inquiry_updates: true,
+      local_deals: true,
+      town_launches: false,
+      push_enabled: true, // attempted override MUST be forced false
+    });
+    assert.equal(prefs.local_deals, true);
+    assert.equal(prefs.push_enabled, false);
+
+    // Sliding window rate limiter
+    resetRateLimitsForTests();
+    const r1 = checkSlidingWindowRateLimit({ key: "k1", limit: 2, windowMs: 60_000, nowMs: 1000 });
+    const r2 = checkSlidingWindowRateLimit({ key: "k1", limit: 2, windowMs: 60_000, nowMs: 2000 });
+    const r3 = checkSlidingWindowRateLimit({ key: "k1", limit: 2, windowMs: 60_000, nowMs: 3000 });
+    assert.equal(r1.allowed, true);
+    assert.equal(r2.allowed, true);
+    assert.equal(r3.allowed, false);
+    assert.ok(r3.retryAfterSeconds >= 1);
+
+    // Full EN/BM/ZH translation parity for all HT-M10 account/sync/gamification keys
+    for (const locale of ["en", "bm", "zh"] as const) {
+      const a = DICTIONARIES[locale].account;
+      assert.ok(a.cardTitle.length > 0);
+      assert.ok(a.guestBadge.length > 0);
+      assert.ok(a.signedInBadge.length > 0);
+      assert.ok(a.signedInSubtitle("user@test.my").includes("user@test.my"));
+      assert.ok(a.syncOffline(2).includes("2"));
+      assert.ok(a.syncPending(3).includes("3"));
+      assert.ok(a.levelLabel(2).includes("2"));
+      assert.ok(a.xpLabel(120).includes("120"));
+      assert.ok(a.deleteAccountConfirmTitle.length > 0);
+      assert.ok(a.notifPushInactiveNote.length > 0);
+    }
   });
 });

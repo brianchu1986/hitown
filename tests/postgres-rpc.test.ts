@@ -36,6 +36,7 @@ const MIGRATION_FILES = [
   "supabase/migrations/202611290001_live_sync_metadata.sql",
   "supabase/migrations/202611300001_durable_inquiry_rpcs.sql",
   "supabase/migrations/202612010001_nationwide_marketplace_config.sql",
+  "supabase/migrations/202612020001_customer_identity_sync_gamification.sql",
 ];
 
 async function createMigratedPostgres(): Promise<PGlite> {
@@ -82,7 +83,7 @@ async function createMigratedPostgres(): Promise<PGlite> {
   }
 
   // Mirror Supabase default table grants (RLS policies still govern row visibility;
-  // operational tables explicitly revoked in 202611280002 remain revoked)
+  // operational tables explicitly revoked in 202611280002 & consumer tables revoked from anon in 202612020001 remain revoked)
   await db.exec(`
     grant select, insert, update, delete on
       public.towns,
@@ -92,11 +93,14 @@ async function createMigratedPostgres(): Promise<PGlite> {
       public.products,
       public.product_option_groups,
       public.product_options,
-      public.consumer_profiles,
       public.inquiries,
       public.inquiry_items,
       public.inquiry_status_history
     to anon, authenticated;
+
+    grant select, insert, update, delete on
+      public.consumer_profiles
+    to authenticated;
 
     grant all on all tables in schema public to service_role;
   `);
@@ -1386,5 +1390,209 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
     assert.equal(recoveredFromPg.is_expired, false);
     assert.equal(recoveredFromPg.config_version, "cfg_pg_empty_cats");
     assert.deepEqual(recoveredFromPg.categories, []);
+  });
+
+  it("enforces HT-M10 74-town FK alignment, strict RLS isolation, atomic guest-to-permanent merge RPC, and account deletion cascade", async () => {
+    // 1. Re-running HT-M10 migration is 100% idempotent
+    const m10Sql = fs.readFileSync(
+      path.join(process.cwd(), "supabase/migrations/202612020001_customer_identity_sync_gamification.sql"),
+      "utf8"
+    );
+    await db.exec(m10Sql);
+
+    // 2. All 74 starter Malaysian towns exist without altering batu_pahat active status
+    const townsCountRes = await db.query<{ cnt: string }>(`select count(*)::text as cnt from public.towns`);
+    assert.ok(Number(townsCountRes.rows[0].cnt) >= 74);
+    const bpRow = await db.query<{ status: string; is_active: boolean }>(
+      `select status, is_active from public.towns where id = 'batu_pahat'`
+    );
+    assert.equal(bpRow.rows[0]?.status, "active");
+    assert.equal(bpRow.rows[0]?.is_active, true);
+    const gtRow = await db.query<{ status: string; is_active: boolean }>(
+      `select status, is_active from public.towns where id = 'george_town'`
+    );
+    assert.equal(gtRow.rows[0]?.status, "coming_soon");
+    assert.equal(gtRow.rows[0]?.is_active, false);
+
+    // 3. Create two synthetic auth.users: User A (anonymous guest) & User B (permanent verified account)
+    const userA = "11111111-1111-4111-8111-111111111111";
+    const userB = "22222222-2222-4222-8222-222222222222";
+    await db.exec(`
+      insert into auth.users (id) values ('${userA}'), ('${userB}')
+      on conflict (id) do nothing;
+    `);
+
+    // 4. Verify `anon` has ZERO read/write access to consumer_profiles and all 9 consumer tables
+    for (const tbl of [
+      "consumer_profiles",
+      "consumer_favourite_merchants",
+      "consumer_favourite_products",
+      "consumer_recent_outlets",
+      "consumer_recent_products",
+      "consumer_carts",
+      "consumer_cart_items",
+      "consumer_town_explorer",
+      "consumer_achievements",
+      "consumer_sync_operations",
+    ]) {
+      await db.exec(`begin; set local role anon;`);
+      await assert.rejects(
+        () => db.query(`select * from public.${tbl}`),
+        /permission denied/i,
+        `anon must be denied SELECT on ${tbl}`
+      );
+      await db.exec(`rollback;`);
+    }
+
+    // 5. As authenticated User A, insert profile, favourites (including george_town FK), cart, passport & achievement
+    await db.exec(`
+      begin;
+      set local role authenticated;
+      select set_config('request.jwt.claim.sub', '${userA}', true);
+    `);
+    await db.exec(`
+      insert into public.consumer_profiles (id, display_name, preferred_town_id, preferred_locale, is_anonymous)
+      values ('${userA}', 'Guest Explorer', 'batu_pahat', 'bm', true);
+
+      insert into public.consumer_favourite_merchants (consumer_id, merchant_id, outlet_id, town_id, label_hint)
+      values ('${userA}', 'm_pg_test_01', 'out_pg_test_01', 'batu_pahat', 'Test Cafe');
+
+      insert into public.consumer_favourite_products (consumer_id, item_id, merchant_id, outlet_id, town_id)
+      values ('${userA}', 'itm_1', 'm_pg_test_01', 'out_pg_test_01', 'george_town');
+
+      insert into public.consumer_town_explorer (consumer_id, town_id, visited_outlet_ids, viewed_item_ids)
+      values ('${userA}', 'batu_pahat', array['out_pg_test_01']::text[], array['itm_1']::text[]);
+
+      insert into public.consumer_achievements (consumer_id, milestone_id, xp_awarded)
+      values ('${userA}', 'first_spot', 25);
+
+      insert into public.consumer_carts (consumer_id, merchant_id, merchant_name, outlet_id, outlet_name, town_id)
+      values ('${userA}', 'm_pg_test_01', 'Synthetic Test Cafe', 'out_pg_test_01', 'Batu Pahat Test Outlet', 'batu_pahat');
+
+      insert into public.consumer_cart_items (consumer_id, cart_line_id, product_id, product_name, unit_price_sen, quantity)
+      values ('${userA}', 'itm_1__', 'itm_1', '{"en":"Kopi"}', 450, 2);
+
+      insert into public.consumer_sync_operations (consumer_id, operation_id, op_type, client_timestamp)
+      values ('${userA}', 'op_test_1', 'fav_merchant_add', now());
+    `);
+
+    // Invalid town_id MUST fail FK constraint against public.towns(id)
+    await db.exec(`savepoint sp_fk;`);
+    await assert.rejects(
+      () =>
+        db.exec(`
+          insert into public.consumer_favourite_merchants (consumer_id, merchant_id, outlet_id, town_id)
+          values ('${userA}', 'm_bad', 'out_bad', 'nonexistent_town_999');
+        `),
+      /foreign key constraint/i
+    );
+    await db.exec(`rollback to savepoint sp_fk; commit;`);
+
+    // 6. As authenticated User B, verify strict cross-user RLS isolation (0 rows visible & write blocked)
+    await db.exec(`
+      begin;
+      set local role authenticated;
+      select set_config('request.jwt.claim.sub', '${userB}', true);
+    `);
+    const bReadAProfile = await db.query(`select * from public.consumer_profiles where id = '${userA}'`);
+    assert.equal(bReadAProfile.rows.length, 0);
+    const bReadAFavs = await db.query(`select * from public.consumer_favourite_merchants`);
+    assert.equal(bReadAFavs.rows.length, 0);
+    const bReadACart = await db.query(`select * from public.consumer_carts`);
+    assert.equal(bReadACart.rows.length, 0);
+
+    // User B cannot insert a row claiming consumer_id = userA
+    await db.exec(`savepoint sp_rls_ins;`);
+    await assert.rejects(
+      () =>
+        db.exec(`
+          insert into public.consumer_favourite_merchants (consumer_id, merchant_id, outlet_id, town_id)
+          values ('${userA}', 'm_spoof', 'out_spoof', 'batu_pahat');
+        `),
+      /row-level security/i
+    );
+    await db.exec(`rollback to savepoint sp_rls_ins;`);
+
+    // Authenticated users MUST be denied direct execution of hitown_merge_consumer_account
+    await db.exec(`savepoint sp_rpc_deny;`);
+    await assert.rejects(
+      () => db.query(`select public.hitown_merge_consumer_account('${userA}', '${userB}')`),
+      /permission denied/i
+    );
+    await db.exec(`rollback to savepoint sp_rpc_deny;`);
+
+    // Create User B's own profile & overlapping town stamp in batu_pahat (different outlet)
+    await db.exec(`
+      insert into public.consumer_profiles (id, display_name, email, preferred_town_id, preferred_locale, is_anonymous)
+      values ('${userB}', 'Verified User', 'verified@example.com', 'ipoh', 'en', false);
+
+      insert into public.consumer_town_explorer (consumer_id, town_id, visited_outlet_ids, viewed_item_ids)
+      values ('${userB}', 'batu_pahat', array['out_existing_b']::text[], array['itm_b']::text[]);
+    `);
+    await db.exec(`commit;`);
+
+    // Attach a synthetic inquiry to User A to verify inquiry ownership transfers on merge and survives deletion
+    await db.exec(`
+      insert into public.inquiries (
+        hitown_inquiry_id, idempotency_key, consumer_id, merchant_id, outlet_id, town_id,
+        customer_name, customer_phone_e164, fulfillment_mode, estimated_subtotal_sen,
+        guest_access_token_hash
+      )
+      values (
+        'ht_merge_test_01', '99999999-9999-4999-8999-999999999999', '${userA}',
+        'm_pg_test_01', 'out_pg_test_01', 'batu_pahat',
+        'Guest Tester', '+60123456789', 'self_pickup', 900,
+        '${"a".repeat(64)}'
+      );
+    `);
+
+    // 7. Execute atomic guest-to-permanent merge RPC as service_role
+    const mergeRes = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_merge_consumer_account($1, $2) as res`,
+      [userA, userB]
+    );
+    assert.equal(mergeRes.rows[0].res.outcome, "merged");
+    assert.equal(mergeRes.rows[0].res.merged_fav_merchants, 1);
+    assert.equal(mergeRes.rows[0].res.merged_fav_products, 1);
+    assert.equal(mergeRes.rows[0].res.merged_inquiries, 1);
+
+    // Verify User A profile was removed, while User B now holds merged favs, unioned Town Passport, cart & inquiry
+    const srcRemaining = await db.query(`select id from public.consumer_profiles where id = '${userA}'`);
+    assert.equal(srcRemaining.rows.length, 0);
+
+    const bFavsAfter = await db.query(`select * from public.consumer_favourite_merchants where consumer_id = '${userB}'`);
+    assert.equal(bFavsAfter.rows.length, 1);
+
+    const bExplorerAfter = await db.query<{ visited_outlet_ids: string[]; viewed_item_ids: string[] }>(
+      `select visited_outlet_ids, viewed_item_ids from public.consumer_town_explorer where consumer_id = '${userB}' and town_id = 'batu_pahat'`
+    );
+    assert.equal(bExplorerAfter.rows[0].visited_outlet_ids.includes("out_pg_test_01"), true);
+    assert.equal(bExplorerAfter.rows[0].visited_outlet_ids.includes("out_existing_b"), true);
+
+    const bCartItemsAfter = await db.query(`select * from public.consumer_cart_items where consumer_id = '${userB}'`);
+    assert.equal(bCartItemsAfter.rows.length, 1);
+
+    const inqOwnerAfter = await db.query<{ consumer_id: string | null }>(
+      `select consumer_id from public.inquiries where hitown_inquiry_id = 'ht_merge_test_01'`
+    );
+    assert.equal(inqOwnerAfter.rows[0].consumer_id, userB);
+
+    // 8. Account deletion cascade: User B deletes own profile -> child consumer rows cascade, inquiry survives with consumer_id = NULL
+    await db.exec(`
+      begin;
+      set local role authenticated;
+      select set_config('request.jwt.claim.sub', '${userB}', true);
+      delete from public.consumer_profiles where id = '${userB}';
+      commit;
+    `);
+    const bFavsDeleted = await db.query(`select * from public.consumer_favourite_merchants where consumer_id = '${userB}'`);
+    assert.equal(bFavsDeleted.rows.length, 0);
+    const bCartDeleted = await db.query(`select * from public.consumer_carts where consumer_id = '${userB}'`);
+    assert.equal(bCartDeleted.rows.length, 0);
+    const inqPreserved = await db.query<{ consumer_id: string | null }>(
+      `select consumer_id from public.inquiries where hitown_inquiry_id = 'ht_merge_test_01'`
+    );
+    assert.equal(inqPreserved.rows.length, 1);
+    assert.equal(inqPreserved.rows[0].consumer_id, null);
   });
 });

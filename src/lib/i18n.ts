@@ -415,6 +415,73 @@ export interface Dictionary {
     milestoneUnlockedToast: (title: string) => string;
     milestones: Record<DiscoveryMilestoneId, { title: string; description: string }>;
   };
+  account: {
+    cardTitle: string;
+    guestBadge: string;
+    guestSyncedBadge: string;
+    signedInBadge: string;
+    guestSubtitle: string;
+    guestSyncedSubtitle: string;
+    signedInSubtitle: (email: string) => string;
+    syncSynced: string;
+    syncSyncing: string;
+    syncOffline: (pending: number) => string;
+    syncPending: (pending: number) => string;
+    syncLocalOnly: string;
+    syncError: string;
+    syncNowCta: string;
+    openAuthCta: string;
+    upgradeGuestCta: string;
+    closeAuthCta: string;
+    tabSignIn: string;
+    tabSignUp: string;
+    tabMagicLink: string;
+    emailLabel: string;
+    emailPlaceholder: string;
+    passwordLabel: string;
+    passwordPlaceholder: string;
+    displayNameLabel: string;
+    displayNamePlaceholder: string;
+    signInCta: string;
+    signUpCta: string;
+    upgradeAccountCta: string;
+    magicLinkCta: string;
+    forgotPasswordCta: string;
+    resetPasswordSent: string;
+    magicLinkSent: string;
+    signUpConfirmSent: string;
+    upgradeConfirmSent: string;
+    signedInToast: string;
+    signedOutToast: string;
+    profileSavedToast: string;
+    authConfirmedNotice: string;
+    recoveryPromptTitle: string;
+    newPasswordLabel: string;
+    updatePasswordCta: string;
+    passwordUpdatedToast: string;
+    profileSectionTitle: string;
+    saveProfileCta: string;
+    signOutCta: string;
+    switchAccountHint: string;
+    notifPrefsTitle: string;
+    notifPrefsSubtitle: string;
+    notifInquiryUpdates: string;
+    notifLocalDeals: string;
+    notifTownLaunches: string;
+    notifPushInactiveNote: string;
+    deleteAccountCta: string;
+    deleteAccountConfirmTitle: string;
+    deleteAccountConfirmBody: string;
+    deleteAccountConfirmCta: string;
+    deleteAccountDoneToast: string;
+    levelLabel: (level: number) => string;
+    xpLabel: (xp: number) => string;
+    levelNames: Record<number, string>;
+    errorInvalidEmail: string;
+    errorShortPassword: string;
+    errorGeneric: string;
+    lastSyncedLabel: (time: string) => string;
+  };
   deliveryStates: Record<DeliveryState, { label: string; description: string }>;
   merchantStatuses: Record<MerchantInquiryStatus, { label: string; description: string }>;
   errors: Record<NiagaErrorCode, string>;
@@ -960,6 +1027,80 @@ const en: Dictionary = {
         description: "Saved 3 or more local shops or items",
       },
     },
+  },
+  account: {
+    cardTitle: "Account & Cloud Sync",
+    guestBadge: "Guest",
+    guestSyncedBadge: "Guest · Synced",
+    signedInBadge: "Signed In",
+    guestSubtitle: "Browsing freely on this device. Sign in anytime to back up favourites, Town Passport & cart.",
+    guestSyncedSubtitle: "Your guest activity is backed up in the cloud. Add an email anytime to keep it across devices.",
+    signedInSubtitle: (email) => `Synced as ${email}`,
+    syncSynced: "Synced",
+    syncSyncing: "Syncing…",
+    syncOffline: (pending) => (pending > 0 ? `Offline · ${pending} pending` : "Offline"),
+    syncPending: (pending) => `Pending sync (${pending})`,
+    syncLocalOnly: "Local only",
+    syncError: "Sync paused",
+    syncNowCta: "Sync now",
+    openAuthCta: "Sign in / Create account",
+    upgradeGuestCta: "Save to email account",
+    closeAuthCta: "Close",
+    tabSignIn: "Sign In",
+    tabSignUp: "Create Account",
+    tabMagicLink: "Magic Link",
+    emailLabel: "Email address",
+    emailPlaceholder: "you@example.com",
+    passwordLabel: "Password",
+    passwordPlaceholder: "At least 8 characters",
+    displayNameLabel: "Display name",
+    displayNamePlaceholder: "e.g. Mei Ling / Amir",
+    signInCta: "Sign in with Email",
+    signUpCta: "Create Free Account",
+    upgradeAccountCta: "Upgrade Guest Account",
+    magicLinkCta: "Send Magic Sign-In Link",
+    forgotPasswordCta: "Forgot password?",
+    resetPasswordSent: "Password reset email sent. Check your inbox to set a new password.",
+    magicLinkSent: "Magic sign-in link sent! Check your email inbox on this device.",
+    signUpConfirmSent: "Verification email sent! Confirm your email link to finish signing in.",
+    upgradeConfirmSent: "Verification email sent! Confirm your email to complete upgrading your guest account.",
+    signedInToast: "Signed in & syncing your Hi!Town data",
+    signedOutToast: "Signed out — you can keep browsing as a guest",
+    profileSavedToast: "Profile & preferences saved",
+    authConfirmedNotice: "Email link confirmed — your session is active.",
+    recoveryPromptTitle: "Set a new password",
+    newPasswordLabel: "New password",
+    updatePasswordCta: "Update Password",
+    passwordUpdatedToast: "Password updated successfully",
+    profileSectionTitle: "Customer Profile",
+    saveProfileCta: "Save profile",
+    signOutCta: "Sign out",
+    switchAccountHint: "To switch accounts, sign out first—your next sign-in loads cleanly without mixing saved items.",
+    notifPrefsTitle: "Notification Preferences",
+    notifPrefsSubtitle: "Choose which updates you want when notifications launch (saved to your profile; Web Push is not active yet).",
+    notifInquiryUpdates: "Inquiry status updates",
+    notifLocalDeals: "Local town deals & highlights",
+    notifTownLaunches: "New Malaysian town launches",
+    notifPushInactiveNote: "Stored preference only — browser push notifications are not enabled yet.",
+    deleteAccountCta: "Delete Account & Cloud Data",
+    deleteAccountConfirmTitle: "Delete your Hi!Town account permanently?",
+    deleteAccountConfirmBody: "This permanently removes your account, saved items, cart, Town Passport, and profile from the cloud. Any existing merchant inquiry records remain unaffected.",
+    deleteAccountConfirmCta: "Yes, delete account",
+    deleteAccountDoneToast: "Account & cloud data deleted.",
+    levelLabel: (level) => `Level ${level}`,
+    xpLabel: (xp) => `${xp} XP`,
+    levelNames: {
+      1: "Neighborhood Newcomer",
+      2: "Local Explorer",
+      3: "Town Insider",
+      4: "Community Guide",
+      5: "Malaysia Trailblazer",
+      6: "Hi!Town Legend",
+    },
+    errorInvalidEmail: "Please enter a valid email address.",
+    errorShortPassword: "Please use a password with at least 8 characters.",
+    errorGeneric: "Could not complete request right now. Please try again.",
+    lastSyncedLabel: (time) => `Last synced ${time}`,
   },
   deliveryStates: {
     pending_delivery: {
@@ -1602,6 +1743,80 @@ const bm: Dictionary = {
       },
     },
   },
+  account: {
+    cardTitle: "Akaun & Segerak Awan",
+    guestBadge: "Tetamu",
+    guestSyncedBadge: "Tetamu · Disegerak",
+    signedInBadge: "Log Masuk",
+    guestSubtitle: "Melayari bebas pada peranti ini. Log masuk bila-bila masa untuk simpan kegemaran, Pasport Bandar & troli.",
+    guestSyncedSubtitle: "Aktiviti tetamu anda disandarkan di awan. Tambah e-mel bila-bila masa untuk akses merentas peranti.",
+    signedInSubtitle: (email) => `Disegerak sebagai ${email}`,
+    syncSynced: "Disegerak",
+    syncSyncing: "Menyegerak…",
+    syncOffline: (pending) => (pending > 0 ? `Luar talian · ${pending} tertunda` : "Luar talian"),
+    syncPending: (pending) => `Segerak tertunda (${pending})`,
+    syncLocalOnly: "Lokal sahaja",
+    syncError: "Segerak dijeda",
+    syncNowCta: "Segerak sekarang",
+    openAuthCta: "Log masuk / Daftar akaun",
+    upgradeGuestCta: "Simpan ke akaun e-mel",
+    closeAuthCta: "Tutup",
+    tabSignIn: "Log Masuk",
+    tabSignUp: "Daftar Akaun",
+    tabMagicLink: "Pautan Ajaib",
+    emailLabel: "Alamat e-mel",
+    emailPlaceholder: "anda@contoh.com",
+    passwordLabel: "Kata laluan",
+    passwordPlaceholder: "Sekurang-kurangnya 8 aksara",
+    displayNameLabel: "Nama paparan",
+    displayNamePlaceholder: "cth. Aisyah / Amir",
+    signInCta: "Log Masuk dengan E-mel",
+    signUpCta: "Cipta Akaun Percuma",
+    upgradeAccountCta: "Naik Taraf Akaun Tetamu",
+    magicLinkCta: "Hantar Pautan Log Masuk",
+    forgotPasswordCta: "Lupa kata laluan?",
+    resetPasswordSent: "E-mel tetapan semula kata laluan dihantar. Semak peti masuk anda.",
+    magicLinkSent: "Pautan log masuk dihantar! Semak e-mel anda pada peranti ini.",
+    signUpConfirmSent: "E-mel pengesahan dihantar! Sahkan pautan e-mel untuk melengkapkan log masuk.",
+    upgradeConfirmSent: "E-mel pengesahan dihantar! Sahkan e-mel untuk melengkapkan naik taraf akaun tetamu anda.",
+    signedInToast: "Berjaya log masuk & menyegerak data Hi!Town anda",
+    signedOutToast: "Telah log keluar — anda boleh terus melayari sebagai tetamu",
+    profileSavedToast: "Profil & pilihan disimpan",
+    authConfirmedNotice: "Pautan e-mel disahkan — sesi anda kini aktif.",
+    recoveryPromptTitle: "Tetapkan kata laluan baharu",
+    newPasswordLabel: "Kata laluan baharu",
+    updatePasswordCta: "Kemas Kini Kata Laluan",
+    passwordUpdatedToast: "Kata laluan berjaya dikemas kini",
+    profileSectionTitle: "Profil Pelanggan",
+    saveProfileCta: "Simpan profil",
+    signOutCta: "Log keluar",
+    switchAccountHint: "Untuk menukar akaun, log keluar dahulu — log masuk seterusnya dimuatkan dengan bersih tanpa mencampur item disimpan.",
+    notifPrefsTitle: "Pilihan Notifikasi",
+    notifPrefsSubtitle: "Pilih kemas kini yang anda inginkan apabila notifikasi dilancarkan (disimpan ke profil; Web Push belum aktif).",
+    notifInquiryUpdates: "Kemas kini status permintaan",
+    notifLocalDeals: "Tawaran & sorotan bandar lokal",
+    notifTownLaunches: "Pelancaran bandar baharu Malaysia",
+    notifPushInactiveNote: "Pilihan disimpan sahaja — notifikasi tolak pelayar belum diaktifkan lagi.",
+    deleteAccountCta: "Padam Akaun & Data Awan",
+    deleteAccountConfirmTitle: "Padam akaun Hi!Town anda secara kekal?",
+    deleteAccountConfirmBody: "Ini memadam akaun, item disimpan, troli, Pasport Bandar dan profil anda daripada awan secara kekal. Rekod pertanyaan peniaga sedia ada kekal tidak terjejas.",
+    deleteAccountConfirmCta: "Ya, padam akaun",
+    deleteAccountDoneToast: "Akaun & data awan telah dipadam.",
+    levelLabel: (level) => `Tahap ${level}`,
+    xpLabel: (xp) => `${xp} XP`,
+    levelNames: {
+      1: "Pendatang Baharu Kejiranan",
+      2: "Peneroka Lokal",
+      3: "Orang Dalam Bandar",
+      4: "Pemandu Komuniti",
+      5: "Perintis Malaysia",
+      6: "Legenda Hi!Town",
+    },
+    errorInvalidEmail: "Sila masukkan alamat e-mel yang sah.",
+    errorShortPassword: "Sila guna kata laluan sekurang-kurangnya 8 aksara.",
+    errorGeneric: "Tidak dapat melengkapkan permintaan sekarang. Sila cuba lagi.",
+    lastSyncedLabel: (time) => `Terakhir disegerak ${time}`,
+  },
   deliveryStates: {
     pending_delivery: {
       label: "Menghantar permintaan anda…",
@@ -2210,6 +2425,80 @@ const zh: Dictionary = {
         description: "收藏了 3 个及以上本地门店或商品",
       },
     },
+  },
+  account: {
+    cardTitle: "账号与云端同步",
+    guestBadge: "访客模式",
+    guestSyncedBadge: "访客 · 已云端同步",
+    signedInBadge: "已登录",
+    guestSubtitle: "无需注册即可自由逛店。随时登录邮箱即可跨设备同步收藏、小镇护照与咨询清单。",
+    guestSyncedSubtitle: "您的访客探索进度已云端备份。随时绑定邮箱即可在其他设备无缝延续。",
+    signedInSubtitle: (email) => `已同步账号：${email}`,
+    syncSynced: "已同步",
+    syncSyncing: "正在同步…",
+    syncOffline: (pending) => (pending > 0 ? `离线 · ${pending} 项待同步` : "离线"),
+    syncPending: (pending) => `待同步 (${pending})`,
+    syncLocalOnly: "仅本机保存",
+    syncError: "同步暂缓",
+    syncNowCta: "立即同步",
+    openAuthCta: "登录 / 创建账号",
+    upgradeGuestCta: "绑定邮箱保存进度",
+    closeAuthCta: "收起",
+    tabSignIn: "邮箱登录",
+    tabSignUp: "创建账号",
+    tabMagicLink: "免密链接",
+    emailLabel: "电子邮箱",
+    emailPlaceholder: "you@example.com",
+    passwordLabel: "密码",
+    passwordPlaceholder: "至少 8 位字符",
+    displayNameLabel: "显示名称",
+    displayNamePlaceholder: "例如：美玲 / 陈先生",
+    signInCta: "使用邮箱登录",
+    signUpCta: "免费创建账号",
+    upgradeAccountCta: "升级访客账号",
+    magicLinkCta: "发送免密登录链接",
+    forgotPasswordCta: "忘记密码？",
+    resetPasswordSent: "密码重置邮件已发送，请查收邮箱并设置新密码。",
+    magicLinkSent: "免密登录链接已发送，请在本设备查收邮件点击登录。",
+    signUpConfirmSent: "验证邮件已发送，请点击邮件中的确认链接完成注册登录。",
+    upgradeConfirmSent: "验证邮件已发送，确认邮箱后即可完成访客账号升级。",
+    signedInToast: "登录成功，正在同步您的 Hi!Town 数据",
+    signedOutToast: "已退出登录 — 您仍可作为访客继续浏览",
+    profileSavedToast: "个人资料与偏好已保存",
+    authConfirmedNotice: "邮箱链接验证成功，登录会话已生效。",
+    recoveryPromptTitle: "设置新密码",
+    newPasswordLabel: "新密码",
+    updatePasswordCta: "更新密码",
+    passwordUpdatedToast: "密码已成功更新",
+    profileSectionTitle: "顾客资料",
+    saveProfileCta: "保存资料",
+    signOutCta: "退出登录",
+    switchAccountHint: "如需切换账号，请先退出登录；下次登录将独立加载对应账号数据，绝不串号。",
+    notifPrefsTitle: "通知偏好设置",
+    notifPrefsSubtitle: "预设您希望接收的通知类型（仅保存至个人资料，浏览器推送通知尚未启用）。",
+    notifInquiryUpdates: "咨询单进度更新",
+    notifLocalDeals: "本地小镇优惠与精选",
+    notifTownLaunches: "马来西亚新小镇上线通知",
+    notifPushInactiveNote: "仅保存偏好记录 — 网页推送通知（Web Push）暂未启用。",
+    deleteAccountCta: "删除账号与云端数据",
+    deleteAccountConfirmTitle: "确定永久删除您的 Hi!Town 账号？",
+    deleteAccountConfirmBody: "此操作将永久清除云端账号、收藏、咨询清单、小镇护照与个人资料；已发送给商家的咨询记录不受影响。",
+    deleteAccountConfirmCta: "确认永久删除",
+    deleteAccountDoneToast: "账号与云端数据已删除。",
+    levelLabel: (level) => `Lv.${level}`,
+    xpLabel: (xp) => `${xp} 经验`,
+    levelNames: {
+      1: "邻里新朋友",
+      2: "本地探索家",
+      3: "小镇百事通",
+      4: "社区向导",
+      5: "大马漫游者",
+      6: "Hi!Town 传奇探索者",
+    },
+    errorInvalidEmail: "请输入有效的电子邮箱地址。",
+    errorShortPassword: "密码长度需至少 8 位字符。",
+    errorGeneric: "暂时无法完成请求，请稍后再试。",
+    lastSyncedLabel: (time) => `上次同步 ${time}`,
   },
   deliveryStates: {
     pending_delivery: {

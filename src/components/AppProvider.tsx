@@ -5,6 +5,29 @@ import { usePathname } from "next/navigation";
 import { BASELINE_MALAYSIA_TOWNS, MALAYSIA_STATES } from "@/data/malaysia-locations";
 import { TownSelectorSheet } from "@/components/TownSelectorSheet";
 import { evaluateClientCatalogFreshness } from "@/lib/catalog-freshness";
+import {
+  canAttemptAnonymousAuth,
+  clearLocalConsumerProfile,
+  clearPendingSyncQueue,
+  computeExplorerProgression,
+  CONSUMER_OWNER_STORAGE_KEY,
+  createDefaultConsumerProfile,
+  enqueueSyncOperation,
+  loadLocalConsumerProfile,
+  loadPendingSyncQueue,
+  mergePersonalizationStates,
+  recordAnonymousAuthAttempt,
+  sanitizeNotificationPreferences,
+  saveLocalConsumerProfile,
+  savePendingSyncQueue,
+  type ConsumerAuthMode,
+  type ConsumerCloudSnapshot,
+  type ConsumerNotificationPreferences,
+  type ConsumerProfileState,
+  type ConsumerSyncStatus,
+  type PendingSyncOperation,
+  type PendingSyncOpType,
+} from "@/lib/consumer-sync";
 import { DICTIONARIES, pickLocalized, type Dictionary } from "@/lib/i18n";
 import { DEFAULT_MARKETPLACE_CATEGORIES } from "@/lib/marketplace-categories";
 import { resolveKnownTown } from "@/lib/merchant-onboarding";
@@ -27,6 +50,16 @@ import {
   computeExtraChoiceSurchargeSen,
   normalizeTownId,
 } from "@/lib/pricing";
+
+async function loadSupabaseBrowserClient() {
+  const mod = await import("@/lib/supabase/client");
+  return mod.getSupabaseBrowserClient();
+}
+
+function hasLikelySupabaseSessionCookie(): boolean {
+  if (typeof document === "undefined") return false;
+  return document.cookie.includes("sb-");
+}
 import {
   RECENT_TOWNS_STORAGE_KEY,
   recordRecentTown,
@@ -177,6 +210,33 @@ interface AppContextValue {
   }) => boolean;
   clearBrowsingHistory: () => void;
   clearPersonalizationData: () => void;
+  // HT-M10 Customer Identity, Backend Sync & Gamification
+  authMode: ConsumerAuthMode;
+  authReady: boolean;
+  authUser: { id: string; email: string | null; isAnonymous: boolean } | null;
+  consumerProfile: ConsumerProfileState;
+  syncStatus: ConsumerSyncStatus;
+  pendingSyncCount: number;
+  isPasswordRecovery: boolean;
+  updateConsumerProfile: (patch: {
+    displayName?: string | null;
+    notificationPreferences?: Partial<ConsumerNotificationPreferences>;
+  }) => void;
+  syncNow: () => Promise<boolean>;
+  signUpWithEmail: (params: {
+    email: string;
+    password: string;
+    displayName?: string;
+  }) => Promise<{ ok: boolean; needsEmailConfirm?: boolean; upgraded?: boolean; error?: string }>;
+  signInWithEmail: (params: {
+    email: string;
+    password: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  sendMagicLink: (email: string) => Promise<{ ok: boolean; error?: string }>;
+  sendPasswordReset: (email: string) => Promise<{ ok: boolean; error?: string }>;
+  updateAccountPassword: (newPassword: string) => Promise<{ ok: boolean; error?: string }>;
+  signOutAccount: () => Promise<void>;
+  deleteAccountAndData: () => Promise<{ ok: boolean; error?: string }>;
   toastMessage: string | null;
   showToast: (msg: string) => void;
   // Reactive UI deferral state (used by PwaProvider instead of fragile DOM queries)
@@ -225,6 +285,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [hasUnsavedFormInput, setHasUnsavedFormInput] = useState(false);
   const [isSubmittingInquiry, setIsSubmittingInquiry] = useState(false);
 
+  // HT-M10 Customer Identity, Cloud Sync & Offline Queue state
+  const [authReady, setAuthReady] = useState(false);
+  const [authUser, setAuthUser] = useState<{
+    id: string;
+    email: string | null;
+    isAnonymous: boolean;
+  } | null>(null);
+  const [consumerProfile, setConsumerProfile] = useState<ConsumerProfileState>(() =>
+    createDefaultConsumerProfile("batu_pahat", "en")
+  );
+  const [pendingSyncOps, setPendingSyncOps] = useState<PendingSyncOperation[]>([]);
+  const [syncStatus, setSyncStatus] = useState<ConsumerSyncStatus>("local_only");
+  const [isPasswordRecovery, setIsPasswordRecovery] = useState(false);
+
   // Refs for deterministic React 18/19 state transitions, deduplication, and zero redundant SSR fetches
   const hasSyncedMarketplaceMetaRef = useRef(false);
   const liveTownCatalogRef = useRef<LiveTownCatalogCache | null>(null);
@@ -232,40 +306,72 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const personalizationRef = useRef<PersonalizationStateV1>(personalization);
   const seenMilestonesRef = useRef<Set<DiscoveryMilestoneId> | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const cartRef = useRef<RequestCart | null>(cart);
+  const localeRef = useRef<Locale>(locale);
+  const townIdRef = useRef<string>(townId);
+  const recentTownIdsRef = useRef<string[]>(recentTownIds);
+  const consumerProfileRef = useRef<ConsumerProfileState>(consumerProfile);
+  const pendingSyncOpsRef = useRef<PendingSyncOperation[]>(pendingSyncOps);
+  const accessTokenRef = useRef<string | null>(null);
+  const authUserRef = useRef<{ id: string; email: string | null; isAnonymous: boolean } | null>(null);
+  const schemaReadyRef = useRef<boolean>(true);
+  const flushingSyncRef = useRef<boolean>(false);
+  const flushTimerRef = useRef<number | null>(null);
+  const anonInitInFlightRef = useRef<Promise<string | null> | null>(null);
+  const syncedUserIdRef = useRef<string | null>(null);
 
   liveTownCatalogRef.current = liveTownCatalog;
   personalizationRef.current = personalization;
+  cartRef.current = cart;
+  localeRef.current = locale;
+  townIdRef.current = townId;
+  recentTownIdsRef.current = recentTownIds;
+  consumerProfileRef.current = consumerProfile;
+  pendingSyncOpsRef.current = pendingSyncOps;
+  authUserRef.current = authUser;
 
   // Hydrate persisted state safely on client
   useEffect(() => {
     try {
       const savedLocale = localStorage.getItem(STORAGE_KEYS.locale) as Locale | null;
+      const initialLocale: Locale =
+        savedLocale === "en" || savedLocale === "bm" || savedLocale === "zh" ? savedLocale : "en";
       if (savedLocale === "en" || savedLocale === "bm" || savedLocale === "zh") {
         setLocaleState(savedLocale);
+        localeRef.current = savedLocale;
       }
       const savedTown = localStorage.getItem(STORAGE_KEYS.townId);
       const initialTown = savedTown ? normalizeTownId(savedTown) : "batu_pahat";
-      if (savedTown) setTownIdState(initialTown);
+      if (savedTown) {
+        setTownIdState(initialTown);
+        townIdRef.current = initialTown;
+      }
 
       const savedRecents = localStorage.getItem(STORAGE_KEYS.recentTowns);
       if (savedRecents) {
         const parsed = JSON.parse(savedRecents);
         if (Array.isArray(parsed) && parsed.length > 0) {
-          setRecentTownIds(
-            recordRecentTown(
-              parsed.filter((v): v is string => typeof v === "string"),
-              initialTown
-            )
+          const nextRecents = recordRecentTown(
+            parsed.filter((v): v is string => typeof v === "string"),
+            initialTown
           );
+          setRecentTownIds(nextRecents);
+          recentTownIdsRef.current = nextRecents;
         } else {
           setRecentTownIds([initialTown]);
+          recentTownIdsRef.current = [initialTown];
         }
       } else {
         setRecentTownIds([initialTown]);
+        recentTownIdsRef.current = [initialTown];
       }
 
       const savedCart = localStorage.getItem(STORAGE_KEYS.cart);
-      if (savedCart) setCart(JSON.parse(savedCart));
+      if (savedCart) {
+        const parsedCart = JSON.parse(savedCart);
+        setCart(parsedCart);
+        cartRef.current = parsedCart;
+      }
 
       const savedInquiries = localStorage.getItem(STORAGE_KEYS.inquiries);
       if (savedInquiries) setGuestInquiries(JSON.parse(savedInquiries));
@@ -276,6 +382,27 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       personalizationRef.current = loadedPersonalization;
       seenMilestonesRef.current = new Set(loadedPersonalization.unlocked_milestones);
       setPersonalization(loadedPersonalization);
+
+      const loadedProfile = loadLocalConsumerProfile(localStorage, initialTown, initialLocale);
+      const prog = computeExplorerProgression(loadedPersonalization);
+      const hydratedProfile: ConsumerProfileState = {
+        ...loadedProfile,
+        preferred_town_id: initialTown,
+        preferred_locale: initialLocale,
+        explorer_xp: prog.xp,
+        explorer_level: prog.level,
+      };
+      consumerProfileRef.current = hydratedProfile;
+      setConsumerProfile(hydratedProfile);
+
+      const loadedQueue = loadPendingSyncQueue(localStorage);
+      pendingSyncOpsRef.current = loadedQueue;
+      setPendingSyncOps(loadedQueue);
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        setSyncStatus("offline");
+      } else if (loadedQueue.length > 0) {
+        setSyncStatus("pending");
+      }
     } catch {
       seenMilestonesRef.current = new Set();
     }
@@ -360,7 +487,487 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!hydrated) return;
     savePersonalizationState(localStorage, personalization);
+    const prog = computeExplorerProgression(personalization);
+    setConsumerProfile((prev) => {
+      if (prev.explorer_xp === prog.xp && prev.explorer_level === prog.level) return prev;
+      const next = { ...prev, explorer_xp: prog.xp, explorer_level: prog.level };
+      consumerProfileRef.current = next;
+      return next;
+    });
   }, [personalization, hydrated]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    saveLocalConsumerProfile(localStorage, consumerProfile);
+  }, [consumerProfile, hydrated]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    savePendingSyncQueue(localStorage, pendingSyncOps);
+  }, [pendingSyncOps, hydrated]);
+
+  const applyCloudSnapshot = useCallback(
+    (snapshot: ConsumerCloudSnapshot, options?: { mergeWithLocal?: boolean }) => {
+      const nextPersonalization = options?.mergeWithLocal
+        ? mergePersonalizationStates(personalizationRef.current, snapshot.personalization)
+        : snapshot.personalization;
+
+      personalizationRef.current = nextPersonalization;
+      seenMilestonesRef.current = new Set([
+        ...(seenMilestonesRef.current ? Array.from(seenMilestonesRef.current) : []),
+        ...nextPersonalization.unlocked_milestones,
+      ]);
+      setPersonalization(nextPersonalization);
+
+      const prog = computeExplorerProgression(nextPersonalization);
+      const nextProfile: ConsumerProfileState = {
+        ...snapshot.profile,
+        email: snapshot.email ?? snapshot.profile.email,
+        is_anonymous: snapshot.is_anonymous,
+        explorer_xp: prog.xp,
+        explorer_level: prog.level,
+        last_synced_at: snapshot.synced_at,
+      };
+      consumerProfileRef.current = nextProfile;
+      setConsumerProfile(nextProfile);
+
+      if (!options?.mergeWithLocal) {
+        const nextTown = normalizeTownId(nextProfile.preferred_town_id || "batu_pahat");
+        townIdRef.current = nextTown;
+        setTownIdState(nextTown);
+        if (nextProfile.recent_town_ids.length > 0) {
+          recentTownIdsRef.current = nextProfile.recent_town_ids;
+          setRecentTownIds(nextProfile.recent_town_ids);
+        }
+        localeRef.current = nextProfile.preferred_locale;
+        setLocaleState(nextProfile.preferred_locale);
+        cartRef.current = snapshot.cart;
+        setCart(snapshot.cart);
+      } else if (!cartRef.current && snapshot.cart) {
+        cartRef.current = snapshot.cart;
+        setCart(snapshot.cart);
+      }
+
+      try {
+        localStorage.setItem(CONSUMER_OWNER_STORAGE_KEY, snapshot.user_id);
+      } catch {}
+    },
+    []
+  );
+
+  const flushSyncQueue = useCallback(
+    async (options?: {
+      tokenOverride?: string;
+      mode?: "upsert" | "merge";
+      forceEvenIfEmpty?: boolean;
+    }): Promise<boolean> => {
+      const token = options?.tokenOverride ?? accessTokenRef.current;
+      if (!token) {
+        setSyncStatus(
+          typeof navigator !== "undefined" && !navigator.onLine
+            ? "offline"
+            : pendingSyncOpsRef.current.length > 0
+            ? "local_only"
+            : "local_only"
+        );
+        return false;
+      }
+
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        setSyncStatus("offline");
+        return false;
+      }
+
+      if (!schemaReadyRef.current) {
+        setSyncStatus("local_only");
+        return false;
+      }
+
+      const opsToFlush = [...pendingSyncOpsRef.current];
+      if (!options?.forceEvenIfEmpty && opsToFlush.length === 0) {
+        setSyncStatus("synced");
+        return true;
+      }
+
+      if (flushingSyncRef.current) {
+        return false;
+      }
+
+      flushingSyncRef.current = true;
+      setSyncStatus("syncing");
+      try {
+        const flushedIds = new Set(opsToFlush.map((o) => o.operation_id));
+        const res = await fetch("/api/consumer/sync", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            mode: options?.mode ?? "upsert",
+            operations: opsToFlush,
+            profile: {
+              display_name: consumerProfileRef.current.display_name,
+              preferred_town_id: townIdRef.current,
+              preferred_locale: localeRef.current,
+              recent_town_ids: recentTownIdsRef.current,
+              notification_preferences: consumerProfileRef.current.notification_preferences,
+            },
+            personalization: {
+              favourite_merchants: personalizationRef.current.favourite_merchants,
+              favourite_products: personalizationRef.current.favourite_products,
+              recent_outlets: personalizationRef.current.recent_outlets,
+              recent_products: personalizationRef.current.recent_products,
+              explorer_by_town: personalizationRef.current.explorer_by_town,
+              unlocked_milestones: personalizationRef.current.unlocked_milestones,
+            },
+            cart: cartRef.current,
+          }),
+        });
+
+        if (!res.ok) {
+          setSyncStatus(typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "error");
+          return false;
+        }
+
+        const data = (await res.json()) as ConsumerCloudSnapshot | { schema_ready: false };
+        if (!data || data.schema_ready === false) {
+          schemaReadyRef.current = false;
+          setSyncStatus("local_only");
+          return false;
+        }
+
+        // Remove ONLY the operations that were flushed, keeping any newly queued mutations
+        const remaining = pendingSyncOpsRef.current.filter(
+          (op) => !flushedIds.has(op.operation_id)
+        );
+        pendingSyncOpsRef.current = remaining;
+        setPendingSyncOps(remaining);
+
+        if (options?.mode === "merge") {
+          applyCloudSnapshot(data, { mergeWithLocal: false });
+        } else {
+          const nextProfile: ConsumerProfileState = {
+            ...consumerProfileRef.current,
+            email: data.email ?? consumerProfileRef.current.email,
+            is_anonymous: data.is_anonymous,
+            explorer_xp: data.profile.explorer_xp,
+            explorer_level: data.profile.explorer_level,
+            last_synced_at: data.synced_at,
+          };
+          consumerProfileRef.current = nextProfile;
+          setConsumerProfile(nextProfile);
+        }
+
+        setSyncStatus(remaining.length > 0 ? "pending" : "synced");
+        return true;
+      } catch {
+        setSyncStatus(typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "error");
+        return false;
+      } finally {
+        flushingSyncRef.current = false;
+      }
+    },
+    [applyCloudSnapshot]
+  );
+
+  // Lazy anonymous Supabase Auth sign-in (ONLY when a real human triggers a syncable action;
+  // NEVER on passive page loads, bots/crawlers, or when Supabase Anonymous Sign-Ins are disabled).
+  const ensureLazyAnonymousSession = useCallback(async (): Promise<string | null> => {
+    if (accessTokenRef.current) return accessTokenRef.current;
+    if (typeof window === "undefined" || (typeof navigator !== "undefined" && !navigator.onLine)) {
+      return null;
+    }
+    if (!schemaReadyRef.current) return null;
+
+    const guard = canAttemptAnonymousAuth(window.localStorage, {
+      userAgent: typeof navigator !== "undefined" ? navigator.userAgent : null,
+    });
+    if (!guard.allowed) {
+      return null;
+    }
+
+    const supabase = await loadSupabaseBrowserClient();
+    if (!supabase) return null;
+
+    if (anonInitInFlightRef.current) {
+      return anonInitInFlightRef.current;
+    }
+
+    const promise = (async () => {
+      try {
+        const { data, error } = await supabase.auth.signInAnonymously();
+        if (error || !data.session?.access_token || !data.user) {
+          const msg = (error?.message || "").toLowerCase();
+          const code = (error as { code?: string } | null)?.code || "";
+          const disabled =
+            code === "anonymous_provider_disabled" ||
+            msg.includes("anonymous sign-ins are disabled") ||
+            msg.includes("anonymous");
+          recordAnonymousAuthAttempt(window.localStorage, { providerDisabled: disabled });
+          return null;
+        }
+        recordAnonymousAuthAttempt(window.localStorage);
+        accessTokenRef.current = data.session.access_token;
+        const nextUser = {
+          id: data.user.id,
+          email: data.user.email ?? null,
+          isAnonymous: Boolean(data.user.is_anonymous),
+        };
+        authUserRef.current = nextUser;
+        setAuthUser(nextUser);
+        syncedUserIdRef.current = nextUser.id;
+        return data.session.access_token;
+      } catch {
+        recordAnonymousAuthAttempt(window.localStorage);
+        return null;
+      } finally {
+        anonInitInFlightRef.current = null;
+      }
+    })();
+
+    anonInitInFlightRef.current = promise;
+    return promise;
+  }, []);
+
+  const scheduleSyncFlush = useCallback(
+    (triggerLazyAnon = true) => {
+      if (typeof window === "undefined") return;
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        setSyncStatus("offline");
+        return;
+      }
+      if (!schemaReadyRef.current) {
+        setSyncStatus("local_only");
+        return;
+      }
+      if (flushTimerRef.current !== null) {
+        window.clearTimeout(flushTimerRef.current);
+      }
+      flushTimerRef.current = window.setTimeout(() => {
+        flushTimerRef.current = null;
+        void (async () => {
+          let token = accessTokenRef.current;
+          if (!token && triggerLazyAnon) {
+            token = await ensureLazyAnonymousSession();
+          }
+          if (token) {
+            await flushSyncQueue({ tokenOverride: token });
+          } else {
+            setSyncStatus("local_only");
+          }
+        })();
+      }, 900);
+    },
+    [ensureLazyAnonymousSession, flushSyncQueue]
+  );
+
+  const queueSyncOp = useCallback(
+    (opType: PendingSyncOpType, payload?: Record<string, unknown>, triggerLazyAnon = true) => {
+      const next = enqueueSyncOperation(pendingSyncOpsRef.current, {
+        op_type: opType,
+        payload,
+      });
+      pendingSyncOpsRef.current = next;
+      setPendingSyncOps(next);
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        setSyncStatus("offline");
+      } else if (accessTokenRef.current) {
+        setSyncStatus("pending");
+      }
+      scheduleSyncFlush(triggerLazyAnon);
+    },
+    [scheduleSyncFlush]
+  );
+
+  // Pull & reconcile cloud snapshot for an authenticated/anonymous session
+  const hydrateCloudSession = useCallback(
+    async (
+      user: { id: string; email: string | null; isAnonymous: boolean },
+      accessToken: string,
+      options?: { forceMergeLocal?: boolean }
+    ) => {
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        setSyncStatus("offline");
+        return;
+      }
+      setSyncStatus("syncing");
+      try {
+        let prevOwner: string | null = null;
+        try {
+          prevOwner = localStorage.getItem(CONSUMER_OWNER_STORAGE_KEY);
+        } catch {}
+
+        const isGuestLocalData =
+          !prevOwner || prevOwner === "guest" || prevOwner === user.id || Boolean(options?.forceMergeLocal);
+        const hasLocalGuestData =
+          isGuestLocalData &&
+          (personalizationRef.current.favourite_merchants.length > 0 ||
+            personalizationRef.current.favourite_products.length > 0 ||
+            personalizationRef.current.recent_outlets.length > 0 ||
+            personalizationRef.current.recent_products.length > 0 ||
+            Object.keys(personalizationRef.current.explorer_by_town).length > 0 ||
+            pendingSyncOpsRef.current.length > 0 ||
+            Boolean(cartRef.current && cartRef.current.items.length > 0));
+
+        // Account switch isolation: if previous local cache belonged to a DIFFERENT permanent user,
+        // never merge Account A's local data into Account B.
+        if (prevOwner && prevOwner !== "guest" && prevOwner !== user.id && !options?.forceMergeLocal) {
+          pendingSyncOpsRef.current = [];
+          setPendingSyncOps([]);
+          clearPendingSyncQueue(window.localStorage);
+        }
+
+        const res = await fetch("/api/consumer/sync", {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        });
+        if (!res.ok) {
+          setSyncStatus("error");
+          return;
+        }
+        const data = (await res.json()) as ConsumerCloudSnapshot | { schema_ready: false };
+        if (!data || data.schema_ready === false) {
+          schemaReadyRef.current = false;
+          setSyncStatus("local_only");
+          return;
+        }
+
+        schemaReadyRef.current = true;
+        if (hasLocalGuestData) {
+          applyCloudSnapshot(data, { mergeWithLocal: true });
+          await flushSyncQueue({
+            tokenOverride: accessToken,
+            mode: "merge",
+            forceEvenIfEmpty: true,
+          });
+        } else {
+          applyCloudSnapshot(data, { mergeWithLocal: false });
+          setSyncStatus("synced");
+        }
+      } catch {
+        setSyncStatus(typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "error");
+      }
+    },
+    [applyCloudSnapshot, flushSyncQueue]
+  );
+
+  // Restore existing Supabase Auth session (dynamically loads Supabase client ONLY when an auth
+  // cookie, callback code, or /me route is active — keeping guest initial JS bundle lean!)
+  useEffect(() => {
+    if (!hydrated || typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const hasCallbackParams = Boolean(params.get("code") || params.get("auth") === "recovery");
+    const shouldBootstrapAuth =
+      hasCallbackParams || hasLikelySupabaseSessionCookie() || pathname === "/me";
+
+    if (!shouldBootstrapAuth) {
+      setAuthReady(true);
+      return;
+    }
+
+    let active = true;
+    let unsubscribe: (() => void) | null = null;
+
+    const initSession = async () => {
+      try {
+        const supabase = await loadSupabaseBrowserClient();
+        if (!active || !supabase) {
+          if (active) setAuthReady(true);
+          return;
+        }
+
+        const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
+          if (!active) return;
+          if (event === "PASSWORD_RECOVERY") {
+            setIsPasswordRecovery(true);
+          }
+          if (session?.user && session.access_token) {
+            accessTokenRef.current = session.access_token;
+            const nextUser = {
+              id: session.user.id,
+              email: session.user.email ?? null,
+              isAnonymous: Boolean(session.user.is_anonymous),
+            };
+            authUserRef.current = nextUser;
+            setAuthUser(nextUser);
+            if (event === "SIGNED_IN" && syncedUserIdRef.current !== nextUser.id) {
+              syncedUserIdRef.current = nextUser.id;
+              void hydrateCloudSession(nextUser, session.access_token);
+            }
+          } else if (event === "SIGNED_OUT") {
+            accessTokenRef.current = null;
+            authUserRef.current = null;
+            syncedUserIdRef.current = null;
+            setAuthUser(null);
+            setSyncStatus(
+              typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "local_only"
+            );
+          }
+        });
+        unsubscribe = () => sub.subscription.unsubscribe();
+
+        const code = params.get("code");
+        const authParam = params.get("auth");
+        if (authParam === "recovery") {
+          setIsPasswordRecovery(true);
+        }
+        if (code) {
+          await supabase.auth.exchangeCodeForSession(code).catch(() => {});
+          const cleanUrl = new URL(window.location.href);
+          cleanUrl.searchParams.delete("code");
+          window.history.replaceState({}, "", cleanUrl.toString());
+        }
+
+        const { data } = await supabase.auth.getSession();
+        if (!active) return;
+        const session = data.session;
+        if (session?.user && session.access_token) {
+          accessTokenRef.current = session.access_token;
+          const nextUser = {
+            id: session.user.id,
+            email: session.user.email ?? null,
+            isAnonymous: Boolean(session.user.is_anonymous),
+          };
+          authUserRef.current = nextUser;
+          setAuthUser(nextUser);
+          if (syncedUserIdRef.current !== nextUser.id) {
+            syncedUserIdRef.current = nextUser.id;
+            void hydrateCloudSession(nextUser, session.access_token);
+          }
+        }
+      } catch {
+        // Stay cleanly in local guest mode
+      } finally {
+        if (active) setAuthReady(true);
+      }
+    };
+
+    void initSession();
+
+    const onOnline = () => {
+      if (accessTokenRef.current && pendingSyncOpsRef.current.length > 0) {
+        void flushSyncQueue({ tokenOverride: accessTokenRef.current });
+      } else if (accessTokenRef.current && schemaReadyRef.current) {
+        setSyncStatus("synced");
+      } else {
+        setSyncStatus("local_only");
+      }
+    };
+
+    const onOffline = () => {
+      setSyncStatus("offline");
+    };
+
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+
+    return () => {
+      active = false;
+      unsubscribe?.();
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, [hydrated, pathname, hydrateCloudSession, flushSyncQueue]);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -396,15 +1003,45 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, [hydrated, personalization.unlocked_milestones, locale, showToast]);
 
-  const setLocale = useCallback((next: Locale) => {
-    setLocaleState(next);
-  }, []);
+  const setLocale = useCallback(
+    (next: Locale) => {
+      localeRef.current = next;
+      setLocaleState(next);
+      setConsumerProfile((prev) => {
+        const updated = { ...prev, preferred_locale: next };
+        consumerProfileRef.current = updated;
+        return updated;
+      });
+      queueSyncOp("profile_update", { preferred_locale: next }, false);
+    },
+    [queueSyncOp]
+  );
 
-  const applyTownChange = useCallback((next: string) => {
-    const normalized = normalizeTownId(next);
-    setTownIdState(normalized);
-    setRecentTownIds((prev) => recordRecentTown(prev, normalized));
-  }, []);
+  const applyTownChange = useCallback(
+    (next: string) => {
+      const normalized = normalizeTownId(next);
+      townIdRef.current = normalized;
+      setTownIdState(normalized);
+      const nextRecents = recordRecentTown(recentTownIdsRef.current, normalized);
+      recentTownIdsRef.current = nextRecents;
+      setRecentTownIds(nextRecents);
+      setConsumerProfile((prev) => {
+        const updated = {
+          ...prev,
+          preferred_town_id: normalized,
+          recent_town_ids: nextRecents,
+        };
+        consumerProfileRef.current = updated;
+        return updated;
+      });
+      queueSyncOp(
+        "profile_update",
+        { preferred_town_id: normalized, recent_town_ids: nextRecents },
+        false
+      );
+    },
+    [queueSyncOp]
+  );
 
   const setTownId = useCallback(
     (next: string) => {
@@ -631,8 +1268,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       };
 
       setCart((prev) => {
+        let nextCart: RequestCart;
         if (!prev || prev.outlet_id !== params.outlet.id) {
-          return {
+          nextCart = {
             merchant_id: params.merchant.id,
             merchant_name: params.merchant.merchant_name,
             outlet_id: params.outlet.id,
@@ -645,21 +1283,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             contact_channels: params.outlet.contact_channels,
             items: [newItem],
           };
+        } else {
+          const existingIndex = prev.items.findIndex((i) => i.cart_line_id === lineId);
+          if (existingIndex >= 0) {
+            const updatedItems = [...prev.items];
+            updatedItems[existingIndex] = {
+              ...updatedItems[existingIndex],
+              quantity: updatedItems[existingIndex].quantity + params.quantity,
+            };
+            nextCart = { ...prev, items: updatedItems };
+          } else {
+            nextCart = { ...prev, items: [...prev.items, newItem] };
+          }
         }
-
-        const existingIndex = prev.items.findIndex((i) => i.cart_line_id === lineId);
-        if (existingIndex >= 0) {
-          const updatedItems = [...prev.items];
-          updatedItems[existingIndex] = {
-            ...updatedItems[existingIndex],
-            quantity: updatedItems[existingIndex].quantity + params.quantity,
-          };
-          return { ...prev, items: updatedItems };
-        }
-        return { ...prev, items: [...prev.items, newItem] };
+        cartRef.current = nextCart;
+        return nextCart;
       });
+      queueSyncOp("cart_upsert", { outlet_id: params.outlet.id }, true);
     },
-    []
+    [queueSyncOp]
   );
 
   const addItemToCart = useCallback(
@@ -699,33 +1341,58 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [cart, commitAddItem, locale, showToast]
   );
 
-  const updateCartItemQuantity = useCallback((cartLineId: string, delta: number) => {
-    setCart((prev) => {
-      if (!prev) return null;
-      const nextItems = prev.items
-        .map((item) =>
-          item.cart_line_id === cartLineId
-            ? { ...item, quantity: item.quantity + delta }
-            : item
-        )
-        .filter((item) => item.quantity > 0);
+  const updateCartItemQuantity = useCallback(
+    (cartLineId: string, delta: number) => {
+      let cleared = false;
+      setCart((prev) => {
+        if (!prev) return null;
+        const nextItems = prev.items
+          .map((item) =>
+            item.cart_line_id === cartLineId
+              ? { ...item, quantity: item.quantity + delta }
+              : item
+          )
+          .filter((item) => item.quantity > 0);
 
-      if (nextItems.length === 0) return null;
-      return { ...prev, items: nextItems };
-    });
-  }, []);
+        if (nextItems.length === 0) {
+          cleared = true;
+          cartRef.current = null;
+          return null;
+        }
+        const nextCart = { ...prev, items: nextItems };
+        cartRef.current = nextCart;
+        return nextCart;
+      });
+      queueSyncOp(cleared ? "cart_clear" : "cart_upsert", { cart_line_id: cartLineId }, false);
+    },
+    [queueSyncOp]
+  );
 
-  const removeCartItem = useCallback((cartLineId: string) => {
-    setCart((prev) => {
-      if (!prev) return null;
-      const nextItems = prev.items.filter((item) => item.cart_line_id !== cartLineId);
-      return nextItems.length === 0 ? null : { ...prev, items: nextItems };
-    });
-  }, []);
+  const removeCartItem = useCallback(
+    (cartLineId: string) => {
+      let cleared = false;
+      setCart((prev) => {
+        if (!prev) return null;
+        const nextItems = prev.items.filter((item) => item.cart_line_id !== cartLineId);
+        if (nextItems.length === 0) {
+          cleared = true;
+          cartRef.current = null;
+          return null;
+        }
+        const nextCart = { ...prev, items: nextItems };
+        cartRef.current = nextCart;
+        return nextCart;
+      });
+      queueSyncOp(cleared ? "cart_clear" : "cart_upsert", { cart_line_id: cartLineId }, false);
+    },
+    [queueSyncOp]
+  );
 
   const clearCart = useCallback(() => {
+    cartRef.current = null;
     setCart(null);
-  }, []);
+    queueSyncOp("cart_clear", undefined, false);
+  }, [queueSyncOp]);
 
   const saveGuestInquiry = useCallback((summary: LocalGuestInquirySummary) => {
     setGuestInquiries((prev) => {
@@ -764,18 +1431,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       outletId: string,
       meta?: { merchantId?: string; townId?: string; categoryId?: string }
     ) => {
+      const targetTown = meta?.townId || townId;
       setPersonalization((prev) => {
         const res = recordVisitedOutletInState(prev, {
           merchant_id: meta?.merchantId || outletId,
           outlet_id: outletId,
-          town_id: meta?.townId || townId,
+          town_id: targetTown,
           category_id: meta?.categoryId,
         });
         personalizationRef.current = res.next;
         return res.next;
       });
+      // Queue for sync without triggering lazy anonymous sign-in on passive page visits
+      queueSyncOp("recent_outlet_add", { outlet_id: outletId, town_id: targetTown }, false);
     },
-    [townId]
+    [townId, queueSyncOp]
   );
 
   const markProductViewed = useCallback(
@@ -797,8 +1467,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         personalizationRef.current = res.next;
         return res.next;
       });
+      queueSyncOp(
+        "recent_product_add",
+        { item_id: entry.itemId, outlet_id: entry.outletId, town_id: entry.townId },
+        false
+      );
     },
-    []
+    [queueSyncOp]
   );
 
   const isMerchantSaved = useCallback(
@@ -835,13 +1510,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       personalizationRef.current = res.next;
       setPersonalization(res.next);
 
+      queueSyncOp(
+        res.saved ? "fav_merchant_add" : "fav_merchant_remove",
+        { merchant_id: entry.merchantId, outlet_id: entry.outletId, town_id: entry.townId },
+        true
+      );
+
       if (!res.newlyUnlocked) {
         const dict = DICTIONARIES[locale].personalization;
         showToast(res.saved ? dict.savedToFavourites : dict.removedFromFavourites);
       }
       return res.saved;
     },
-    [locale, showToast]
+    [locale, showToast, queueSyncOp]
   );
 
   const toggleFavouriteProduct = useCallback(
@@ -862,13 +1543,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       personalizationRef.current = res.next;
       setPersonalization(res.next);
 
+      queueSyncOp(
+        res.saved ? "fav_product_add" : "fav_product_remove",
+        { item_id: entry.itemId, outlet_id: entry.outletId, town_id: entry.townId },
+        true
+      );
+
       if (!res.newlyUnlocked) {
         const dict = DICTIONARIES[locale].personalization;
         showToast(res.saved ? dict.savedToFavourites : dict.removedFromFavourites);
       }
       return res.saved;
     },
-    [locale, showToast]
+    [locale, showToast, queueSyncOp]
   );
 
   const clearBrowsingHistory = useCallback(() => {
@@ -877,7 +1564,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       personalizationRef.current = next;
       return next;
     });
-  }, []);
+    queueSyncOp("clear_history", undefined, false);
+  }, [queueSyncOp]);
 
   const clearPersonalizationData = useCallback(() => {
     const empty = createEmptyPersonalizationState();
@@ -887,7 +1575,346 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (typeof window !== "undefined") {
       clearPersonalizationStorage(window.localStorage);
     }
+    if (accessTokenRef.current) {
+      queueSyncOp("clear_personalization", undefined, false);
+    } else {
+      pendingSyncOpsRef.current = [];
+      setPendingSyncOps([]);
+      if (typeof window !== "undefined") {
+        clearPendingSyncQueue(window.localStorage);
+      }
+    }
+  }, [queueSyncOp]);
+
+  // HT-M10 Account, Profile & Cloud Sync Actions
+  const updateConsumerProfile = useCallback(
+    (patch: {
+      displayName?: string | null;
+      notificationPreferences?: Partial<ConsumerNotificationPreferences>;
+    }) => {
+      setConsumerProfile((prev) => {
+        const next: ConsumerProfileState = {
+          ...prev,
+          ...(patch.displayName !== undefined
+            ? {
+                display_name: patch.displayName?.trim()
+                  ? patch.displayName.trim().slice(0, 80)
+                  : null,
+              }
+            : {}),
+          ...(patch.notificationPreferences
+            ? {
+                notification_preferences: sanitizeNotificationPreferences({
+                  ...prev.notification_preferences,
+                  ...patch.notificationPreferences,
+                }),
+              }
+            : {}),
+        };
+        consumerProfileRef.current = next;
+        return next;
+      });
+      if (patch.notificationPreferences) {
+        queueSyncOp("notification_prefs_update", { ...patch.notificationPreferences }, true);
+      } else {
+        queueSyncOp("profile_update", { display_name: patch.displayName ?? null }, true);
+      }
+      showToast(DICTIONARIES[locale].account.profileSavedToast);
+    },
+    [locale, queueSyncOp, showToast]
+  );
+
+  const syncNow = useCallback(async (): Promise<boolean> => {
+    let token = accessTokenRef.current;
+    if (!token) {
+      token = await ensureLazyAnonymousSession();
+    }
+    if (!token) {
+      setSyncStatus(
+        typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "local_only"
+      );
+      return false;
+    }
+    return flushSyncQueue({ tokenOverride: token, forceEvenIfEmpty: true });
+  }, [ensureLazyAnonymousSession, flushSyncQueue]);
+
+  const signUpWithEmail = useCallback(
+    async (params: {
+      email: string;
+      password: string;
+      displayName?: string;
+    }): Promise<{ ok: boolean; needsEmailConfirm?: boolean; upgraded?: boolean; error?: string }> => {
+      const supabase = await loadSupabaseBrowserClient();
+      if (!supabase) {
+        return { ok: false, error: DICTIONARIES[locale].account.errorGeneric };
+      }
+      const cleanEmail = params.email.trim().toLowerCase();
+      const cleanName = params.displayName?.trim().slice(0, 80) || undefined;
+      const emailRedirectTo =
+        typeof window !== "undefined" ? `${window.location.origin}/auth/callback` : undefined;
+
+      // Guest-to-permanent upgrade: if currently in an anonymous Supabase session, upgrade in-place
+      // preserving exact auth.uid() and all synced favourites, Town Passport stamps & cart!
+      if (authUserRef.current?.isAnonymous && accessTokenRef.current) {
+        const { data, error } = await supabase.auth.updateUser(
+          {
+            email: cleanEmail,
+            password: params.password,
+            ...(cleanName ? { data: { display_name: cleanName } } : {}),
+          },
+          emailRedirectTo ? { emailRedirectTo } : undefined
+        );
+        if (error) {
+          return { ok: false, error: error.message };
+        }
+        if (cleanName) {
+          setConsumerProfile((prev) => {
+            const next = { ...prev, display_name: cleanName, email: cleanEmail };
+            consumerProfileRef.current = next;
+            return next;
+          });
+        }
+        const confirmedNow = Boolean(data.user && !data.user.is_anonymous && data.user.email_confirmed_at);
+        if (confirmedNow && data.user) {
+          const nextUser = { id: data.user.id, email: cleanEmail, isAnonymous: false };
+          authUserRef.current = nextUser;
+          setAuthUser(nextUser);
+          await flushSyncQueue({ forceEvenIfEmpty: true });
+          showToast(DICTIONARIES[locale].account.signedInToast);
+          return { ok: true, upgraded: true, needsEmailConfirm: false };
+        }
+        return { ok: true, upgraded: true, needsEmailConfirm: true };
+      }
+
+      const { data, error } = await supabase.auth.signUp({
+        email: cleanEmail,
+        password: params.password,
+        options: {
+          emailRedirectTo,
+          ...(cleanName ? { data: { display_name: cleanName } } : {}),
+        },
+      });
+      if (error) {
+        return { ok: false, error: error.message };
+      }
+      if (cleanName) {
+        setConsumerProfile((prev) => {
+          const next = { ...prev, display_name: cleanName };
+          consumerProfileRef.current = next;
+          return next;
+        });
+      }
+      if (data.session?.access_token && data.user) {
+        accessTokenRef.current = data.session.access_token;
+        const nextUser = {
+          id: data.user.id,
+          email: data.user.email ?? cleanEmail,
+          isAnonymous: false,
+        };
+        authUserRef.current = nextUser;
+        setAuthUser(nextUser);
+        syncedUserIdRef.current = nextUser.id;
+        await hydrateCloudSession(nextUser, data.session.access_token, { forceMergeLocal: true });
+        showToast(DICTIONARIES[locale].account.signedInToast);
+        return { ok: true, needsEmailConfirm: false };
+      }
+      return { ok: true, needsEmailConfirm: true };
+    },
+    [flushSyncQueue, hydrateCloudSession, locale, showToast]
+  );
+
+  const signInWithEmail = useCallback(
+    async (params: {
+      email: string;
+      password: string;
+    }): Promise<{ ok: boolean; error?: string }> => {
+      const supabase = await loadSupabaseBrowserClient();
+      if (!supabase) {
+        return { ok: false, error: DICTIONARIES[locale].account.errorGeneric };
+      }
+      const prevAnonToken =
+        authUserRef.current?.isAnonymous && accessTokenRef.current
+          ? accessTokenRef.current
+          : null;
+
+      const { data, error } = await supabase.auth.signInWithPassword({
+        email: params.email.trim().toLowerCase(),
+        password: params.password,
+      });
+      if (error || !data.session?.access_token || !data.user) {
+        return { ok: false, error: error?.message || DICTIONARIES[locale].account.errorGeneric };
+      }
+
+      accessTokenRef.current = data.session.access_token;
+      const nextUser = {
+        id: data.user.id,
+        email: data.user.email ?? params.email.trim().toLowerCase(),
+        isAnonymous: false,
+      };
+      authUserRef.current = nextUser;
+      setAuthUser(nextUser);
+
+      // If upgrading/signing in from an active anonymous session, merge server-side atomically
+      if (prevAnonToken) {
+        await fetch("/api/consumer/merge", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${data.session.access_token}`,
+          },
+          body: JSON.stringify({ source_access_token: prevAnonToken }),
+        }).catch(() => {});
+      }
+
+      syncedUserIdRef.current = nextUser.id;
+      await hydrateCloudSession(nextUser, data.session.access_token, {
+        forceMergeLocal: Boolean(prevAnonToken),
+      });
+      showToast(DICTIONARIES[locale].account.signedInToast);
+      return { ok: true };
+    },
+    [hydrateCloudSession, locale, showToast]
+  );
+
+  const sendMagicLink = useCallback(
+    async (email: string): Promise<{ ok: boolean; error?: string }> => {
+      const supabase = await loadSupabaseBrowserClient();
+      if (!supabase) {
+        return { ok: false, error: DICTIONARIES[locale].account.errorGeneric };
+      }
+      const emailRedirectTo =
+        typeof window !== "undefined" ? `${window.location.origin}/auth/callback` : undefined;
+      const { error } = await supabase.auth.signInWithOtp({
+        email: email.trim().toLowerCase(),
+        options: { emailRedirectTo },
+      });
+      if (error) return { ok: false, error: error.message };
+      return { ok: true };
+    },
+    [locale]
+  );
+
+  const sendPasswordReset = useCallback(
+    async (email: string): Promise<{ ok: boolean; error?: string }> => {
+      const supabase = await loadSupabaseBrowserClient();
+      if (!supabase) {
+        return { ok: false, error: DICTIONARIES[locale].account.errorGeneric };
+      }
+      const redirectTo =
+        typeof window !== "undefined"
+          ? `${window.location.origin}/auth/callback?type=recovery`
+          : undefined;
+      const { error } = await supabase.auth.resetPasswordForEmail(
+        email.trim().toLowerCase(),
+        redirectTo ? { redirectTo } : undefined
+      );
+      if (error) return { ok: false, error: error.message };
+      return { ok: true };
+    },
+    [locale]
+  );
+
+  const updateAccountPassword = useCallback(
+    async (newPassword: string): Promise<{ ok: boolean; error?: string }> => {
+      const supabase = await loadSupabaseBrowserClient();
+      if (!supabase) {
+        return { ok: false, error: DICTIONARIES[locale].account.errorGeneric };
+      }
+      const { error } = await supabase.auth.updateUser({ password: newPassword });
+      if (error) return { ok: false, error: error.message };
+      setIsPasswordRecovery(false);
+      showToast(DICTIONARIES[locale].account.passwordUpdatedToast);
+      return { ok: true };
+    },
+    [locale, showToast]
+  );
+
+  const resetLocalConsumerStateForGuest = useCallback(() => {
+    const emptyPers = createEmptyPersonalizationState();
+    personalizationRef.current = emptyPers;
+    seenMilestonesRef.current = new Set();
+    setPersonalization(emptyPers);
+
+    cartRef.current = null;
+    setCart(null);
+
+    const freshProfile = createDefaultConsumerProfile(townIdRef.current, localeRef.current);
+    consumerProfileRef.current = freshProfile;
+    setConsumerProfile(freshProfile);
+
+    pendingSyncOpsRef.current = [];
+    setPendingSyncOps([]);
+
+    if (typeof window !== "undefined") {
+      clearPersonalizationStorage(window.localStorage);
+      clearLocalConsumerProfile(window.localStorage);
+      clearPendingSyncQueue(window.localStorage);
+      try {
+        window.localStorage.removeItem(STORAGE_KEYS.cart);
+        window.localStorage.setItem(CONSUMER_OWNER_STORAGE_KEY, "guest");
+      } catch {}
+    }
   }, []);
+
+  const signOutAccount = useCallback(async () => {
+    const supabase = await loadSupabaseBrowserClient();
+    if (supabase) {
+      await supabase.auth.signOut().catch(() => {});
+    }
+    accessTokenRef.current = null;
+    authUserRef.current = null;
+    syncedUserIdRef.current = null;
+    setAuthUser(null);
+    setIsPasswordRecovery(false);
+    resetLocalConsumerStateForGuest();
+    setSyncStatus(typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "local_only");
+    showToast(DICTIONARIES[locale].account.signedOutToast);
+  }, [locale, resetLocalConsumerStateForGuest, showToast]);
+
+  const deleteAccountAndData = useCallback(async (): Promise<{ ok: boolean; error?: string }> => {
+    const token = accessTokenRef.current;
+    if (!token) {
+      return { ok: false, error: DICTIONARIES[locale].account.errorGeneric };
+    }
+    try {
+      const res = await fetch("/api/consumer/account", {
+        method: "DELETE",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ confirm_delete: true }),
+      });
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        return { ok: false, error: errData.error || DICTIONARIES[locale].account.errorGeneric };
+      }
+      const supabase = await loadSupabaseBrowserClient();
+      if (supabase) {
+        await supabase.auth.signOut().catch(() => {});
+      }
+      accessTokenRef.current = null;
+      authUserRef.current = null;
+      syncedUserIdRef.current = null;
+      setAuthUser(null);
+      setIsPasswordRecovery(false);
+      resetLocalConsumerStateForGuest();
+      setSyncStatus(
+        typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "local_only"
+      );
+      showToast(DICTIONARIES[locale].account.deleteAccountDoneToast);
+      return { ok: true };
+    } catch {
+      return { ok: false, error: DICTIONARIES[locale].account.errorGeneric };
+    }
+  }, [locale, resetLocalConsumerStateForGuest, showToast]);
+
+  const authMode: ConsumerAuthMode = authUser
+    ? authUser.isAnonymous
+      ? "guest_anonymous"
+      : "authenticated"
+    : "guest_local";
+  const pendingSyncCount = pendingSyncOps.length;
 
   const visitedOutletIds = useMemo(
     () => getAllUniqueVisitedOutletIds(personalization),
@@ -963,6 +1990,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       toggleFavouriteProduct,
       clearBrowsingHistory,
       clearPersonalizationData,
+      authMode,
+      authReady,
+      authUser,
+      consumerProfile,
+      syncStatus,
+      pendingSyncCount,
+      isPasswordRecovery,
+      updateConsumerProfile,
+      syncNow,
+      signUpWithEmail,
+      signInWithEmail,
+      sendMagicLink,
+      sendPasswordReset,
+      updateAccountPassword,
+      signOutAccount,
+      deleteAccountAndData,
       toastMessage,
       showToast,
       hasOpenModal,
@@ -1015,6 +2058,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       toggleFavouriteProduct,
       clearBrowsingHistory,
       clearPersonalizationData,
+      authMode,
+      authReady,
+      authUser,
+      consumerProfile,
+      syncStatus,
+      pendingSyncCount,
+      isPasswordRecovery,
+      updateConsumerProfile,
+      syncNow,
+      signUpWithEmail,
+      signInWithEmail,
+      sendMagicLink,
+      sendPasswordReset,
+      updateAccountPassword,
+      signOutAccount,
+      deleteAccountAndData,
       toastMessage,
       showToast,
       hasOpenModal,

@@ -26,6 +26,7 @@ import {
   WifiOff,
   X,
 } from "lucide-react";
+import { AccountSyncSection } from "@/components/AccountSyncSection";
 import { useApp } from "@/components/AppProvider";
 import { usePwa } from "@/components/PwaProvider";
 import { TopHeader } from "@/components/TopHeader";
@@ -34,6 +35,7 @@ import {
   evaluateClientCatalogFreshness,
   hasDistinctOutletName,
 } from "@/lib/catalog-freshness";
+import { computeExplorerProgression } from "@/lib/consumer-sync";
 import { formatMYR, pickLocalized, PRIVACY_NOTICE_VERSION } from "@/lib/i18n";
 import { buildBecomeMerchantHref, resolveKnownTown } from "@/lib/merchant-onboarding";
 import {
@@ -81,6 +83,8 @@ export default function MePage() {
     toggleFavouriteProduct,
     clearBrowsingHistory,
     clearPersonalizationData,
+    consumerProfile,
+    updateConsumerProfile,
     t,
   } = useApp();
   const {
@@ -310,6 +314,11 @@ export default function MePage() {
     [personalization, activeTown.id, towns]
   );
 
+  const explorerProgression = useMemo(
+    () => computeExplorerProgression(personalization),
+    [personalization]
+  );
+
   const handleClearInquiries = () => {
     clearGuestInquiries();
     setClearedInquiries(true);
@@ -361,7 +370,10 @@ export default function MePage() {
           <p className="text-xs text-[#667085]">{t.me.subtitle}</p>
         </div>
 
-        {/* 1. My Hi!Town Summary + Local Explorer & Town Passport */}
+        {/* 0. Customer Identity, Profile & Cloud Sync Status */}
+        <AccountSyncSection />
+
+        {/* 1. My Hi!Town Summary + Local Explorer, Level/XP & Town Passport */}
         <section
           id="town-passport"
           className="scroll-mt-20 rounded-3xl bg-[#003D2B] p-4 text-white shadow-[0_10px_28px_rgba(0,61,43,0.18)] space-y-4 relative overflow-hidden"
@@ -370,14 +382,23 @@ export default function MePage() {
 
           <div className="relative flex items-start justify-between gap-2">
             <div>
-              <span className="inline-flex items-center gap-1 rounded-full bg-[#FFC400] px-2.5 py-0.5 text-[10px] font-extrabold text-[#003D2B]">
-                <Award className="h-3 w-3" />
-                {p.localExplorerTitle}
-              </span>
-              <h2 className="mt-1.5 text-base font-extrabold text-white">{p.myHiTownTitle}</h2>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="inline-flex items-center gap-1 rounded-full bg-[#FFC400] px-2.5 py-0.5 text-[10px] font-extrabold text-[#003D2B]">
+                  <Award className="h-3 w-3" />
+                  {t.account.levelLabel(explorerProgression.level)} · {t.account.xpLabel(explorerProgression.xp)}
+                </span>
+                <span className="rounded-full bg-white/15 px-2 py-0.5 text-[10px] font-bold text-[#E8F3EC]">
+                  {t.account.levelNames[explorerProgression.level] || p.localExplorerTitle}
+                </span>
+              </div>
+              <h2 className="mt-1.5 text-base font-extrabold text-white">
+                {consumerProfile.display_name
+                  ? `${consumerProfile.display_name} · ${p.myHiTownTitle}`
+                  : p.myHiTownTitle}
+              </h2>
               <p className="text-[11px] text-[#E8F3EC]/85">{p.myHiTownSubtitle}</p>
             </div>
-            <span className="rounded-full bg-white/15 px-2.5 py-1 text-[11px] font-extrabold text-white">
+            <span className="shrink-0 rounded-full bg-white/15 px-2.5 py-1 text-[11px] font-extrabold text-white">
               {pickLocalized(activeTown.name, locale)}
             </span>
           </div>
@@ -1095,19 +1116,59 @@ export default function MePage() {
             )}
           </div>
 
-          <div className="rounded-2xl bg-white border border-[#003D2B]/10 p-3.5 flex items-start gap-2.5">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#FFF7E8] text-[#003D2B] border border-[#003D2B]/10">
-              <Bell className="h-4 w-4 text-[#FF6500]" />
-            </div>
-            <div className="flex-1 min-w-0">
-              <div className="flex items-center justify-between gap-2">
-                <p className="text-xs font-extrabold text-[#003D2B]">{t.pwa.notificationsTitle}</p>
-                <span className="rounded-full bg-[#E8F3EC] px-2 py-0.5 text-[10px] font-extrabold text-[#003D2B]">
-                  {t.common.comingSoon}
-                </span>
+          <div className="rounded-2xl bg-white border border-[#003D2B]/10 p-3.5 space-y-3">
+            <div className="flex items-start gap-2.5">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#FFF7E8] text-[#003D2B] border border-[#003D2B]/10">
+                <Bell className="h-4 w-4 text-[#FF6500]" />
               </div>
-              <p className="mt-1 text-[11px] text-[#667085] leading-relaxed">
-                {t.pwa.notificationsComingSoonDesc}
+              <div className="flex-1 min-w-0">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs font-extrabold text-[#003D2B]">
+                    {t.account.notifPrefsTitle}
+                  </p>
+                  <span className="rounded-full bg-[#E8F3EC] px-2 py-0.5 text-[10px] font-extrabold text-[#003D2B]">
+                    {t.common.comingSoon}
+                  </span>
+                </div>
+                <p className="mt-1 text-[11px] text-[#667085] leading-relaxed">
+                  {t.account.notifPrefsSubtitle}
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-1.5 pt-1 border-t border-[#003D2B]/8">
+              {(
+                [
+                  { key: "inquiry_updates", label: t.account.notifInquiryUpdates },
+                  { key: "local_deals", label: t.account.notifLocalDeals },
+                  { key: "town_launches", label: t.account.notifTownLaunches },
+                ] as const
+              ).map((item) => {
+                const checked = consumerProfile.notification_preferences[item.key];
+                return (
+                  <label
+                    key={item.key}
+                    htmlFor={`notif-pref-${item.key}`}
+                    className="flex min-h-[38px] items-center justify-between gap-2 rounded-xl px-2 py-1 hover:bg-[#FFF7E8]/60 cursor-pointer"
+                  >
+                    <span className="text-xs font-bold text-[#202520]">{item.label}</span>
+                    <input
+                      id={`notif-pref-${item.key}`}
+                      name={`notif_${item.key}`}
+                      type="checkbox"
+                      checked={checked}
+                      onChange={(e) =>
+                        updateConsumerProfile({
+                          notificationPreferences: { [item.key]: e.target.checked },
+                        })
+                      }
+                      className="h-4 w-4 accent-[#FF6500] rounded"
+                    />
+                  </label>
+                );
+              })}
+              <p className="pt-1 text-[10px] font-semibold text-[#667085]">
+                {t.account.notifPushInactiveNote}
               </p>
             </div>
           </div>
