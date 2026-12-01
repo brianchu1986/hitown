@@ -1,14 +1,53 @@
 import type { Locale, LocalizedText, MalaysiaState, Town, TownStatus } from "@/types/hitown";
 
 /**
- * Authoritative baseline Malaysian States (13) & Federal Territories (3)
- * plus verified Malaysian town/postcode/coordinate registry.
+ * Starter Malaysian States (13) & Federal Territories (3) plus Starter 74-Town Registry.
  *
- * In live mode, Niaga AI's `GET /v1/hitown/marketplace-config` overrides town statuses,
- * active/coming_soon/suspended flags, and adds any newly provisioned towns dynamically.
- * This baseline ensures nationwide discovery, search, postcode lookup, and graceful
- * fallback work seamlessly from day one.
+ * PROVENANCE & LICENSING:
+ * - Original hand-authored starter dataset created specifically for Hi!Town using only
+ *   public factual administrative names (13 Malaysian states + 3 Federal Territories),
+ *   standard 3-letter/ISO 3166-2:MY state codes, Pos Malaysia 5-digit postcode prefixes,
+ *   and approximate city/town center coordinates.
+ * - No third-party copyrighted or copyleft geospatial databases (such as GeoNames or
+ *   OpenStreetMap dumps) were imported. Licensed as part of this repository.
+ *
+ * SCOPE & AUTHORITATIVE OVERRIDE:
+ * - Treat this 74-town dataset strictly as a NON-EXHAUSTIVE STARTER REGISTRY used only
+ *   before Niaga AI's authoritative `GET /v1/hitown/marketplace-config` (HT-M01) is live,
+ *   or as baseline town metadata enriched by HT-M01.
+ * - Once authoritative Niaga AI marketplace configuration is live, HT-M01 controls town
+ *   activation/suspension statuses, additional Malaysian towns/postcodes, and dynamic
+ *   marketplace categories without requiring a frontend redeploy.
  */
+
+export const STARTER_TOWN_DATASET_META = {
+  kind: "starter_registry_non_exhaustive",
+  stateCount: 13,
+  federalTerritoryCount: 3,
+  townCount: 74,
+  source: "Original hand-authored Hi!Town starter registry (factual administrative names, postal prefixes, approximate centers)",
+  license: "Project-owned original data (no third-party GeoNames/OSM imports)",
+} as const;
+
+/** ISO 3166-2:MY numeric state codes mapped to Hi!Town 3-letter Malaysian state codes */
+export const ISO_3166_2_MY_TO_STATE_CODE: Record<string, string> = {
+  "MY-01": "JHR",
+  "MY-02": "KDH",
+  "MY-03": "KTN",
+  "MY-04": "MLK",
+  "MY-05": "NSN",
+  "MY-06": "PHG",
+  "MY-07": "PNG",
+  "MY-08": "PRK",
+  "MY-09": "PLS",
+  "MY-10": "SGR",
+  "MY-11": "TRG",
+  "MY-12": "SBH",
+  "MY-13": "SWK",
+  "MY-14": "KUL",
+  "MY-15": "LBN",
+  "MY-16": "PJY",
+};
 
 export const MALAYSIA_STATES: MalaysiaState[] = [
   {
@@ -903,16 +942,18 @@ export function findStateByCodeOrSlug(
   if (!codeOrSlug) return undefined;
   const cleaned = codeOrSlug.trim();
   const upper = cleaned.toUpperCase();
-  const slug = cleaned.toLowerCase().replace(/[\s-]+/g, "_");
+  const isoMapped = ISO_3166_2_MY_TO_STATE_CODE[upper];
+  const resolvedCode = isoMapped || upper;
+  const slug = cleaned.toLowerCase().replace(/^w\.p\.\s*/i, "").replace(/[\s-]+/g, "_");
   return (
     states.find(
       (s) =>
-        s.code.toUpperCase() === upper ||
+        s.code.toUpperCase() === resolvedCode ||
         s.slug.toLowerCase() === slug ||
         s.name.en.toLowerCase() === cleaned.toLowerCase() ||
         s.name.bm.toLowerCase() === cleaned.toLowerCase()
     ) ||
-    STATE_BY_CODE.get(upper) ||
+    STATE_BY_CODE.get(resolvedCode) ||
     STATE_BY_SLUG.get(slug)
   );
 }

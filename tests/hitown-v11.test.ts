@@ -30,18 +30,22 @@ import {
 import {
   BASELINE_MALAYSIA_TOWNS,
   findNearestMalaysiaTown,
+  findStateByCodeOrSlug,
   groupTownsByState,
   MALAYSIA_STATES,
   searchMalaysiaTowns,
+  STARTER_TOWN_DATASET_META,
 } from "@/data/malaysia-locations";
 import {
   DEFAULT_MARKETPLACE_CATEGORIES,
   resolveMarketplaceCategoryId,
 } from "@/lib/marketplace-categories";
 import {
+  MARKETPLACE_CONFIG_MAX_STALE_MS,
   MARKETPLACE_CONFIG_REFRESH_MS,
   MarketplaceConfigManager,
   normalizeMarketplaceConfig,
+  parseVerifiedFreePlanOffer,
 } from "@/lib/marketplace-config";
 import {
   consumeDeferredInstallPrompt,
@@ -1683,5 +1687,129 @@ describe("HT-M02 Nationwide Malaysia Marketplace & Dynamic Config", () => {
       assert.ok(nw.postcodeMatchedLabel("83000").includes("83000"));
       assert.ok(nw.freePlanOutletsLabel(1).includes("1"));
     }
+  });
+
+  it("hardens Free plan offer verification, empty/deactivated authoritative categories, ISO 3166-2:MY state codes, and expired config fail-closed behavior", async () => {
+    // 1. Starter town dataset provenance metadata + ISO 3166-2:MY state code compatibility
+    assert.equal(STARTER_TOWN_DATASET_META.kind, "starter_registry_non_exhaustive");
+    assert.equal(STARTER_TOWN_DATASET_META.townCount, BASELINE_MALAYSIA_TOWNS.length);
+    assert.equal(findStateByCodeOrSlug("MY-01")?.code, "JHR");
+    assert.equal(findStateByCodeOrSlug("MY-14")?.code, "KUL");
+    assert.equal(findStateByCodeOrSlug("MY-16")?.code, "PJY");
+
+    // 2. Strict Free plan offer verification: rejects unverified or malformed offers
+    const validBase = {
+      verified: true,
+      plan_name: "Niaga AI Free",
+      monthly_fee_sen: 0,
+      max_active_outlets: 1,
+      includes_product_management: true,
+      includes_cashier: true,
+      commission_rate_pct: 0,
+    };
+    assert.ok(parseVerifiedFreePlanOffer({ free_plan_offer: validBase }));
+    // Missing verified flag -> rejected
+    assert.equal(
+      parseVerifiedFreePlanOffer({ free_plan_offer: { ...validBase, verified: undefined } }),
+      null
+    );
+    // verified: false or non-boolean string -> rejected
+    assert.equal(
+      parseVerifiedFreePlanOffer({ free_plan_offer: { ...validBase, verified: false } }),
+      null
+    );
+    assert.equal(
+      parseVerifiedFreePlanOffer({ free_plan_offer: { ...validBase, verified: "true" } }),
+      null
+    );
+    // Non-zero monthly fee or commission -> rejected
+    assert.equal(
+      parseVerifiedFreePlanOffer({ free_plan_offer: { ...validBase, monthly_fee_sen: 100 } }),
+      null
+    );
+    assert.equal(
+      parseVerifiedFreePlanOffer({ free_plan_offer: { ...validBase, commission_rate_pct: 2 } }),
+      null
+    );
+    // Invalid outlet count, blank plan name, or missing boolean entitlements -> rejected
+    assert.equal(
+      parseVerifiedFreePlanOffer({ free_plan_offer: { ...validBase, max_active_outlets: 0 } }),
+      null
+    );
+    assert.equal(
+      parseVerifiedFreePlanOffer({ free_plan_offer: { ...validBase, plan_name: "   " } }),
+      null
+    );
+    assert.equal(
+      parseVerifiedFreePlanOffer({ free_plan_offer: { ...validBase, includes_cashier: undefined } }),
+      null
+    );
+
+    // 3. Authoritative empty (`[]`) or fully deactivated category registries NEVER restore defaults
+    const emptyCats = normalizeMarketplaceConfig(
+      { config_version: "cfg_empty", categories: [] },
+      { source: "niaga_live" }
+    );
+    assert.deepEqual(emptyCats.categories, []);
+    assert.deepEqual(emptyCats.all_categories, []);
+
+    const allDisabled = normalizeMarketplaceConfig(
+      {
+        config_version: "cfg_all_off",
+        categories: [
+          { id: "coffee-tea", name: "Coffee", is_active: false },
+          { id: "bakery", name: "Bakery", status: "inactive" },
+        ],
+      },
+      { source: "niaga_live" }
+    );
+    assert.deepEqual(allDisabled.categories, []);
+    assert.equal(allDisabled.all_categories?.length, 2);
+
+    // 4. Once authoritative config was loaded, expiry NEVER falls back to baseline defaults
+    const mgr = new MarketplaceConfigManager();
+    const t0 = 1_760_000_000_000;
+    let touchedIso: string | null = null;
+
+    await mgr.resolveConfig({
+      nowMs: t0,
+      fetchConfig: async () => ({
+        status: 200,
+        etag: '"auth-v1"',
+        config: {
+          config_version: "cfg_auth_v1",
+          towns: [{ id: "batu_pahat", status: "suspended", state_code: "JHR" }],
+          categories: [],
+        },
+      }),
+    });
+
+    // 304 updates last_validated_at and invokes touchValidatedAt
+    const t5m = t0 + MARKETPLACE_CONFIG_REFRESH_MS + 1000;
+    const after304 = await mgr.resolveConfig({
+      nowMs: t5m,
+      fetchConfig: async () => ({ status: 304, etag: '"auth-v1"' }),
+      touchValidatedAt: async (iso) => {
+        touchedIso = iso;
+      },
+    });
+    assert.equal(touchedIso, new Date(t5m).toISOString());
+    assert.equal(after304.last_validated_at, new Date(t5m).toISOString());
+
+    // After max stale window with upstream down: stays authoritative_expired, batu_pahat stays suspended, categories stay []
+    const tExp = t5m + MARKETPLACE_CONFIG_MAX_STALE_MS + 5000;
+    const expired = await mgr.resolveConfig({
+      nowMs: tExp,
+      fetchConfig: async () => ({
+        status: 503,
+        code: "TEMPORARILY_UNAVAILABLE",
+        message: "down",
+      }),
+    });
+    assert.equal(expired.source, "authoritative_expired");
+    assert.equal(expired.is_expired, true);
+    assert.equal(expired.last_validated_at, new Date(t5m).toISOString());
+    assert.equal(expired.towns.find((t) => t.id === "batu_pahat")?.status, "suspended");
+    assert.deepEqual(expired.categories, []);
   });
 });

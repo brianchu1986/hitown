@@ -190,6 +190,12 @@ export function resolveMarketplaceCategoryId(
     byId.set(cat.id.toLowerCase().replace(/-/g, "_"), cat.id);
   }
 
+  if (usable.length === 0) {
+    return rawCategoryId && rawCategoryId.trim()
+      ? normalizeCategorySlug(rawCategoryId) || "other-businesses"
+      : "other-businesses";
+  }
+
   if (rawCategoryId && rawCategoryId.trim()) {
     const cleaned = normalizeCategorySlug(rawCategoryId);
     const direct = byId.get(cleaned) || byId.get(cleaned.replace(/_/g, "-"));

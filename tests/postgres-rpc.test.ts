@@ -6,6 +6,14 @@ import { PGlite } from "@electric-sql/pglite";
 import { SEED_MERCHANTS, SEED_OUTLETS, SEED_PRODUCTS } from "@/data/batu-pahat-seed";
 import { executeInquirySubmission } from "@/lib/inquiry-service";
 import {
+  MARKETPLACE_CONFIG_MAX_STALE_MS,
+  MARKETPLACE_CONFIG_REFRESH_MS,
+  MARKETPLACE_CONFIG_SYNC_KEY,
+  MarketplaceConfigManager,
+  parsePersistedSyncStateRow,
+  type MarketplaceConfigPersistenceAdapter,
+} from "@/lib/marketplace-config";
+import {
   applyInquiryStatusUpdate,
   computeCanonicalInquiryHash,
   DurablePersistenceError,
@@ -986,5 +994,352 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
       ),
       /towns_status_check|check constraint/i
     );
+
+    // Verify sync_state has metadata + last_validated_at and preserves last_status constraint
+    await assert.rejects(
+      db.query(
+        `insert into public.sync_state (sync_key, last_status) values ('bad_sync', 'ok')`
+      ),
+      /check constraint|sync_state_last_status_check/i
+    );
+  });
+
+  it("persists authoritative marketplace config to PostgreSQL sync_state, updates last_validated_at on 304, fails closed on expired cold-start, and respects empty/deactivated categories without breaking FKs", async () => {
+    // Insert a merchant referencing `coffee-tea` to explicitly prove FK preservation when categories deactivate
+    await db.query(
+      `insert into public.merchants (id, slug, merchant_name, category_id, is_active)
+       values ('m_fk_cat_check', 'm_fk_cat_check', 'FK Check Kopitiam', 'coffee-tea', true)
+       on conflict (id) do nothing`
+    );
+
+    // Real PostgreSQL adapter mirroring createSupabaseMarketplaceConfigAdapter SQL semantics
+    const pgAdapter: MarketplaceConfigPersistenceAdapter = {
+      async load() {
+        const res = await db.query<{
+          last_synced_at: Date | string | null;
+          last_validated_at: Date | string | null;
+          updated_at: Date | string | null;
+          metadata: unknown;
+        }>(
+          `select last_synced_at, last_validated_at, updated_at, metadata
+             from public.sync_state
+            where sync_key = $1`,
+          [MARKETPLACE_CONFIG_SYNC_KEY]
+        );
+        if (res.rows.length === 0) return null;
+        const row = res.rows[0];
+        const toIso = (v: Date | string | null) =>
+          v instanceof Date ? v.toISOString() : typeof v === "string" ? v : null;
+        return parsePersistedSyncStateRow({
+          last_synced_at: toIso(row.last_synced_at),
+          last_validated_at: toIso(row.last_validated_at),
+          updated_at: toIso(row.updated_at),
+          metadata: row.metadata,
+        });
+      },
+      async save(snapshot) {
+        const validatedAt = snapshot.last_validated_at || snapshot.updated_at;
+        await db.query(
+          `insert into public.sync_state (
+             sync_key, cursor, last_synced_at, last_validated_at, last_status, error_message, metadata
+           ) values ($1, $2, $3::timestamptz, $4::timestamptz, 'succeeded', null, $5::jsonb)
+           on conflict (sync_key) do update set
+             cursor = excluded.cursor,
+             last_synced_at = excluded.last_synced_at,
+             last_validated_at = excluded.last_validated_at,
+             last_status = excluded.last_status,
+             error_message = null,
+             metadata = excluded.metadata`,
+          [
+            MARKETPLACE_CONFIG_SYNC_KEY,
+            snapshot.config_version,
+            snapshot.updated_at,
+            validatedAt,
+            JSON.stringify({
+              config_version: snapshot.config_version,
+              etag: snapshot.etag,
+              updated_at: snapshot.updated_at,
+              last_validated_at: validatedAt,
+              authoritative: snapshot.authoritative,
+              states: snapshot.states,
+              towns: snapshot.towns,
+              categories: snapshot.categories,
+              all_categories: snapshot.all_categories ?? snapshot.categories,
+              free_plan_offer: snapshot.free_plan_offer ?? null,
+            }),
+          ]
+        );
+
+        const allCats = snapshot.all_categories ?? snapshot.categories;
+        const activeIds = snapshot.categories.map((c) => c.id);
+        const activeIdSet = new Set(activeIds);
+
+        for (const cat of allCats) {
+          await db.query(
+            `insert into public.categories (
+               id, name_en, name_bm, name_zh, icon_key, accent_color, sort_order, is_active, config_version
+             ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             on conflict (id) do update set
+               name_en = excluded.name_en,
+               name_bm = excluded.name_bm,
+               name_zh = excluded.name_zh,
+               icon_key = excluded.icon_key,
+               accent_color = excluded.accent_color,
+               sort_order = excluded.sort_order,
+               is_active = excluded.is_active,
+               config_version = excluded.config_version`,
+            [
+              cat.id,
+              cat.name.en,
+              cat.name.bm,
+              cat.name.zh,
+              cat.icon_key,
+              cat.accent_color,
+              cat.sort_order,
+              cat.is_active !== false && activeIdSet.has(cat.id),
+              snapshot.config_version,
+            ]
+          );
+        }
+
+        // Deactivate any existing categories not in the authoritative active set WITHOUT deleting rows (preserves FKs)
+        if (activeIds.length === 0) {
+          await db.query(
+            `update public.categories set is_active = false, config_version = $1 where is_active = true`,
+            [snapshot.config_version]
+          );
+        } else {
+          await db.query(
+            `update public.categories set is_active = false, config_version = $1
+              where is_active = true and not (id = any($2::text[]))`,
+            [snapshot.config_version, activeIds]
+          );
+        }
+
+        for (const t of snapshot.towns) {
+          await db.query(
+            `insert into public.towns (
+               id, name_en, name_bm, name_zh, state, state_code, state_slug, status,
+               is_active, is_coming_soon, postcodes, center_lat, center_lng, sort_order, config_version
+             ) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::text[],$12,$13,$14,$15)
+             on conflict (id) do update set
+               name_en = excluded.name_en,
+               name_bm = excluded.name_bm,
+               name_zh = excluded.name_zh,
+               state = excluded.state,
+               state_code = excluded.state_code,
+               state_slug = excluded.state_slug,
+               status = excluded.status,
+               is_active = excluded.is_active,
+               is_coming_soon = excluded.is_coming_soon,
+               postcodes = excluded.postcodes,
+               center_lat = excluded.center_lat,
+               center_lng = excluded.center_lng,
+               sort_order = excluded.sort_order,
+               config_version = excluded.config_version`,
+            [
+              t.id,
+              t.name.en,
+              t.name.bm,
+              t.name.zh,
+              t.state,
+              t.state_code,
+              t.state_slug,
+              t.status,
+              t.status === "active",
+              t.status === "coming_soon",
+              t.postcodes ?? [],
+              t.center_lat ?? null,
+              t.center_lng ?? null,
+              t.sort_order,
+              snapshot.config_version,
+            ]
+          );
+        }
+      },
+      async touchValidatedAt(validatedAtIso, configVersion) {
+        await db.query(
+          `update public.sync_state
+              set cursor = $2,
+                  last_validated_at = $3::timestamptz,
+                  last_status = 'succeeded',
+                  error_message = null,
+                  metadata = jsonb_set(coalesce(metadata, '{}'::jsonb), '{last_validated_at}', to_jsonb($3::text), true)
+            where sync_key = $1`,
+          [MARKETPLACE_CONFIG_SYNC_KEY, configVersion, validatedAtIso]
+        );
+      },
+    };
+
+    const t0 = Date.UTC(2026, 11, 1, 10, 0, 0);
+    const mgr1 = new MarketplaceConfigManager();
+
+    // 1. Live authoritative 200 suspends batu_pahat, activates ipoh, disables electronics, adds pet-care
+    const liveSnap = await mgr1.resolveConfig({
+      nowMs: t0,
+      persistence: pgAdapter,
+      fetchConfig: async () => ({
+        status: 200,
+        etag: '"etag-pg-1"',
+        config: {
+          config_version: "cfg_pg_v1",
+          towns: [
+            { id: "batu_pahat", status: "suspended", state_code: "MY-01" },
+            { id: "ipoh", status: "active", state_code: "MY-08" },
+          ],
+          categories: [
+            {
+              id: "pet-care",
+              labels: { en: "Pet Care", bm: "Haiwan", zh: "宠物" },
+              icon_key: "pet",
+              accent_color: "#0EA5E9",
+              sort_order: 1,
+              is_active: true,
+            },
+            {
+              id: "coffee-tea",
+              labels: { en: "Coffee & Tea", bm: "Kopi & Teh", zh: "咖啡茶饮" },
+              icon_key: "coffee",
+              accent_color: "#FF6500",
+              sort_order: 2,
+              is_active: false,
+            },
+          ],
+          free_plan_offer: {
+            verified: true,
+            plan_name: "Niaga AI Free",
+            monthly_fee_sen: 0,
+            max_active_outlets: 1,
+            includes_product_management: true,
+            includes_cashier: true,
+            commission_rate_pct: 0,
+          },
+        },
+      }),
+    });
+
+    assert.equal(liveSnap.source, "niaga_live");
+    assert.equal(liveSnap.authoritative, true);
+    assert.equal(liveSnap.towns.find((t) => t.id === "batu_pahat")?.status, "suspended");
+    assert.equal(liveSnap.towns.find((t) => t.id === "ipoh")?.status, "active");
+    assert.deepEqual(
+      liveSnap.categories.map((c) => c.id),
+      ["pet-care"]
+    );
+
+    // Verify PostgreSQL `sync_state` row used `last_status = 'succeeded'` + `last_validated_at` + `metadata`
+    const syncRow = await db.query<{
+      last_status: string;
+      cursor: string;
+      last_validated_at: Date;
+    }>(
+      `select last_status, cursor, last_validated_at from public.sync_state where sync_key = $1`,
+      [MARKETPLACE_CONFIG_SYNC_KEY]
+    );
+    assert.equal(syncRow.rows.length, 1);
+    assert.equal(syncRow.rows[0].last_status, "succeeded");
+    assert.equal(syncRow.rows[0].cursor, "cfg_pg_v1");
+    assert.equal(syncRow.rows[0].last_validated_at.toISOString(), new Date(t0).toISOString());
+
+    // Verify `coffee-tea` in PostgreSQL was deactivated (NOT deleted, so existing merchants FK stayed intact!)
+    const catState = await db.query<{ id: string; is_active: boolean }>(
+      `select id, is_active from public.categories where id in ('coffee-tea', 'pet-care') order by id`
+    );
+    assert.deepEqual(catState.rows, [
+      { id: "coffee-tea", is_active: false },
+      { id: "pet-care", is_active: true },
+    ]);
+
+    // 2. Cold-start recovery within stale window (t0 + 6 min) while upstream is down:
+    //    MUST preserve original last_validated_at (t0) and MUST NOT reset freshness to t0 + 6 min!
+    const t6m = t0 + MARKETPLACE_CONFIG_REFRESH_MS + 60_000;
+    const coldValidMgr = new MarketplaceConfigManager();
+    const recovered = await coldValidMgr.resolveConfig({
+      nowMs: t6m,
+      persistence: pgAdapter,
+      fetchConfig: async () => ({
+        status: 503,
+        code: "TEMPORARILY_UNAVAILABLE",
+        message: "upstream down",
+      }),
+    });
+    assert.equal(recovered.source, "supabase_cache");
+    assert.equal(recovered.is_expired, false);
+    assert.equal(recovered.last_validated_at, new Date(t0).toISOString());
+    assert.equal(recovered.towns.find((t) => t.id === "batu_pahat")?.status, "suspended");
+
+    // 3. Successful HTTP 304 revalidation at t0 + 8 min persists new last_validated_at in PostgreSQL!
+    const t8m = t0 + 8 * 60_000;
+    const revalidated = await coldValidMgr.resolveConfig({
+      nowMs: t8m,
+      persistence: pgAdapter,
+      fetchConfig: async (p) => {
+        assert.equal(p?.ifNoneMatch, '"etag-pg-1"');
+        return { status: 304, etag: '"etag-pg-1"' };
+      },
+    });
+    assert.equal(revalidated.last_validated_at, new Date(t8m).toISOString());
+    const syncRowAfter304 = await db.query<{ last_validated_at: Date }>(
+      `select last_validated_at from public.sync_state where sync_key = $1`,
+      [MARKETPLACE_CONFIG_SYNC_KEY]
+    );
+    assert.equal(
+      syncRowAfter304.rows[0].last_validated_at.toISOString(),
+      new Date(t8m).toISOString()
+    );
+
+    // 4. Cold-start AFTER expiry (t8m + MAX_STALE + 60s) while upstream is unavailable:
+    //    MUST NOT fall back to baseline, MUST NOT reactivate suspended batu_pahat or disabled coffee-tea!
+    const tExpired = t8m + MARKETPLACE_CONFIG_MAX_STALE_MS + 60_000;
+    const coldExpiredMgr = new MarketplaceConfigManager();
+    const expiredSnap = await coldExpiredMgr.resolveConfig({
+      nowMs: tExpired,
+      persistence: pgAdapter,
+      fetchConfig: async () => ({
+        status: 503,
+        code: "TEMPORARILY_UNAVAILABLE",
+        message: "upstream outage",
+      }),
+    });
+    assert.equal(expiredSnap.source, "authoritative_expired");
+    assert.equal(expiredSnap.is_expired, true);
+    assert.equal(expiredSnap.authoritative, true);
+    assert.equal(expiredSnap.last_validated_at, new Date(t8m).toISOString()); // NOT reset to tExpired!
+    assert.equal(expiredSnap.towns.find((t) => t.id === "batu_pahat")?.status, "suspended");
+    assert.equal(expiredSnap.towns.find((t) => t.id === "ipoh")?.status, "suspended"); // fail-closed!
+    assert.deepEqual(
+      expiredSnap.categories.map((c) => c.id),
+      ["pet-care"] // coffee-tea NEVER reactivated!
+    );
+    assert.equal(expiredSnap.free_plan_offer, null);
+
+    // 5. Empty authoritative category registry (`categories: []`) in real PostgreSQL:
+    //    MUST keep categories === [] (never restore defaults!) and deactivate all DB rows without breaking FKs
+    const tEmpty = tExpired + 60_000;
+    const emptyCatSnap = await coldExpiredMgr.resolveConfig({
+      nowMs: tEmpty,
+      forceRefresh: true,
+      persistence: pgAdapter,
+      fetchConfig: async () => ({
+        status: 200,
+        etag: '"etag-pg-empty-cats"',
+        config: {
+          config_version: "cfg_pg_empty_cats",
+          towns: [{ id: "batu_pahat", status: "active", state_code: "JHR" }],
+          categories: [],
+        },
+      }),
+    });
+    assert.equal(emptyCatSnap.categories.length, 0);
+    const activeCatsInDb = await db.query<{ id: string }>(
+      `select id from public.categories where is_active = true`
+    );
+    assert.equal(activeCatsInDb.rows.length, 0);
+    // Existing merchant FK row in public.merchants still intact!
+    const existingMerchants = await db.query<{ id: string; category_id: string }>(
+      `select id, category_id from public.merchants where id = 'm_fk_cat_check'`
+    );
+    assert.equal(existingMerchants.rows.length, 1);
+    assert.equal(existingMerchants.rows[0].category_id, "coffee-tea");
   });
 });

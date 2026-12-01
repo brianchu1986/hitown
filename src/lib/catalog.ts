@@ -803,10 +803,12 @@ async function loadLiveCatalogSnapshot(
 
   const config = await getMarketplaceConfig({ forceRefresh });
   const townRecord = config.towns.find((t) => normalizeTownId(t.id) === normalizedTown);
-  const townStatus: TownStatus = townRecord?.status ?? "coming_soon";
+  const townStatus: TownStatus = config.is_expired
+    ? "suspended"
+    : townRecord?.status ?? "coming_soon";
 
-  // Never expose stale cached merchants for coming_soon or suspended towns
-  if (townStatus !== "active") {
+  // Never expose stale cached merchants for coming_soon, suspended, or expired authoritative config
+  if (config.is_expired || townStatus !== "active") {
     discoveryCache.clear(normalizedTown);
     return {
       states: config.states,
@@ -821,6 +823,7 @@ async function loadLiveCatalogSnapshot(
       products: [],
       collections: [],
       source: "live",
+      liveSyncError: config.is_expired ? "TEMPORARILY_UNAVAILABLE" : undefined,
     };
   }
 
@@ -1256,6 +1259,9 @@ export async function getCatalogData(filters?: {
 export async function getOutletCatalog(merchantId: string, outletId?: string) {
   if (isLiveMode()) {
     const config = await getMarketplaceConfig();
+    if (config.is_expired) {
+      return null;
+    }
     const activeTownIds = config.towns
       .filter((t) => t.status === "active")
       .map((t) => normalizeTownId(t.id));

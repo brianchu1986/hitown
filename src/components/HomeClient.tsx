@@ -68,7 +68,6 @@ export function HomeClient({
     t,
     townId,
     towns: appTowns,
-    categories: appCategories,
     syncMarketplaceMeta,
     openTownPicker,
     visitedOutletIds,
@@ -103,7 +102,7 @@ export function HomeClient({
   }, [initialStates, initialTowns, initialCategories, initialFreePlanOffer, syncMarketplaceMeta]);
 
   const effectiveTowns = towns.length > 0 ? towns : appTowns;
-  const effectiveCategories = categories.length > 0 ? categories : appCategories;
+  const effectiveCategories = categories;
 
   const normalizedTownId = normalizeTownId(townId);
   const activeTown = resolveKnownTown(normalizedTownId, effectiveTowns);
@@ -144,7 +143,7 @@ export function HomeClient({
         const data = await res.json();
         if (!active) return;
         if (Array.isArray(data.towns) && data.towns.length > 0) setTowns(data.towns);
-        if (Array.isArray(data.categories) && data.categories.length > 0) {
+        if (Array.isArray(data.categories)) {
           setCategories(data.categories);
         }
         setMerchantCards(Array.isArray(data.merchantCards) ? data.merchantCards : []);

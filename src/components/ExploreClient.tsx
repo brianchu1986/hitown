@@ -63,7 +63,6 @@ export function ExploreClient({
     t,
     townId,
     towns: appTowns,
-    categories: appCategories,
     syncMarketplaceMeta,
     addItemToCart,
   } = useApp();
@@ -80,7 +79,7 @@ export function ExploreClient({
   }, [initialStates, initialTowns, initialCategories, syncMarketplaceMeta]);
 
   const effectiveTowns = towns.length > 0 ? towns : appTowns;
-  const effectiveCategories = categories.length > 0 ? categories : appCategories;
+  const effectiveCategories = categories;
 
   const [viewMode, setViewMode] = useState<"products" | "shops">(
     searchParams.get("view") === "shops" ? "shops" : "products"
@@ -172,7 +171,7 @@ export function ExploreClient({
         if (!active) return;
 
         if (Array.isArray(data.towns) && data.towns.length > 0) setTowns(data.towns);
-        if (Array.isArray(data.categories) && data.categories.length > 0) {
+        if (Array.isArray(data.categories)) {
           setCategories(data.categories);
         }
 

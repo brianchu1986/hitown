@@ -115,24 +115,29 @@ export interface Category {
 }
 
 export interface MarketplaceFreePlanOffer {
-  verified: boolean;
-  plan_name?: string;
-  monthly_fee_sen?: number;
-  max_active_outlets?: number;
-  includes_product_management?: boolean;
-  includes_cashier?: boolean;
-  commission_rate_pct?: number;
+  verified: true;
+  plan_name: string;
+  monthly_fee_sen: 0;
+  max_active_outlets: number;
+  includes_product_management: boolean;
+  includes_cashier: boolean;
+  commission_rate_pct: 0;
   summary?: LocalizedText;
 }
 
 export interface MarketplaceConfigSnapshot {
   config_version: string;
-  source: "niaga_live" | "supabase_cache" | "baseline_fallback";
+  source: "niaga_live" | "supabase_cache" | "authoritative_expired" | "baseline_fallback";
+  authoritative: boolean;
+  is_expired?: boolean;
   etag: string | null;
   updated_at: string;
+  last_validated_at: string;
   states: MalaysiaState[];
   towns: Town[];
   categories: Category[];
+  /** Full authoritative category registry including deactivated categories (for FK-safe sync) */
+  all_categories?: Category[];
   free_plan_offer?: MarketplaceFreePlanOffer | null;
 }
 

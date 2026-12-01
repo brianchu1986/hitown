@@ -199,7 +199,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (Array.isArray(data.towns) && data.towns.length > 0) {
           setTowns(data.towns);
         }
-        if (Array.isArray(data.categories) && data.categories.length > 0) {
+        if (Array.isArray(data.categories)) {
           setCategories(data.categories);
         }
         if ("free_plan_offer" in data) {
@@ -307,7 +307,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (patch.towns && patch.towns.length > 0) {
       setTowns(patch.towns);
     }
-    if (patch.categories && patch.categories.length > 0) {
+    if (patch.categories !== undefined) {
       setCategories(patch.categories);
     }
     if (patch.freePlanOffer !== undefined) {

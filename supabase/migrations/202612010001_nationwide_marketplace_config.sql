@@ -1,7 +1,11 @@
 -- ============================================================================
 -- Hi!Town Consumer PWA — Nationwide Malaysia Marketplace Config Migration
--- Non-destructive upgrade for HT-M02 (13 States + 3 Federal Territories,
--- active/coming_soon/suspended town lifecycle, and dynamic 10-category registry)
+-- Non-destructive upgrade for HT-M02:
+--   1. Extends public.towns (state_code, state_slug, status, postcodes, config_version)
+--   2. Extends public.categories (config_version + starter 10-category taxonomy)
+--   3. Extends public.sync_state (metadata jsonb, last_validated_at timestamptz)
+--      while preserving existing last_status ('idle'|'running'|'succeeded'|'failed')
+--      and service-role-only RLS.
 -- ============================================================================
 
 -- 1. Extend public.towns non-destructively without touching existing town IDs or FKs
@@ -68,7 +72,7 @@ set
 create index if not exists idx_towns_state_status
   on public.towns (state_code, status, sort_order);
 
--- 2. Extend public.categories non-destructively and seed the full 10-category nationwide taxonomy
+-- 2. Extend public.categories non-destructively and seed the starter 10-category taxonomy
 alter table public.categories
   add column if not exists config_version text;
 
@@ -88,3 +92,15 @@ on conflict (id) do nothing;
 
 create index if not exists idx_categories_active_sort
   on public.categories (is_active, sort_order);
+
+-- 3. Extend public.sync_state non-destructively for structured marketplace config snapshots
+--    and explicit validation timestamps (including HTTP 304 revalidation).
+--    Preserves existing columns (sync_key, cursor, last_synced_at, last_status, error_message, updated_at)
+--    and service-role-only RLS policy.
+alter table public.sync_state
+  add column if not exists metadata jsonb not null default '{}'::jsonb,
+  add column if not exists last_validated_at timestamptz;
+
+update public.sync_state
+set last_validated_at = coalesce(last_validated_at, last_synced_at, updated_at)
+where last_validated_at is null;

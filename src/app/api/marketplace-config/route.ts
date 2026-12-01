@@ -36,7 +36,21 @@ export async function GET(request: NextRequest) {
     });
   }
 
-  return NextResponse.json(config, {
+  const publicConfig = {
+    config_version: config.config_version,
+    source: config.source,
+    authoritative: config.authoritative,
+    is_expired: Boolean(config.is_expired),
+    etag: config.etag,
+    updated_at: config.updated_at,
+    last_validated_at: config.last_validated_at,
+    states: config.states,
+    towns: config.towns,
+    categories: config.categories,
+    free_plan_offer: config.free_plan_offer ?? null,
+  };
+
+  return NextResponse.json(publicConfig, {
     headers: {
       ETag: etag,
       "Cache-Control": "private, max-age=0, must-revalidate",
