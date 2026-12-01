@@ -1,24 +1,19 @@
 import { NextRequest, NextResponse } from "next/server";
+import { resolveSafeAuthRedirect } from "@/lib/consumer-server";
 
 /**
  * Auth redirect handler for verified email sign-up, magic links, and password recovery.
- * Safely forwards PKCE `code` or recovery parameters back to `/me` (origin-relative only,
- * preventing open-redirect vulnerabilities) where the browser Supabase client exchanges
- * the session cleanly.
+ * Enforces exact same-origin + explicit internal route allowlist via `resolveSafeAuthRedirect`
+ * to prevent open-redirect vulnerabilities (including raw/encoded backslash, protocol-relative,
+ * external origin, and `@` userinfo tricks).
  */
 export async function GET(request: NextRequest) {
   const url = new URL(request.url);
   const code = url.searchParams.get("code");
   const type = url.searchParams.get("type");
-  const rawNext = url.searchParams.get("next") || "/me";
+  const rawNext = url.searchParams.get("next");
 
-  // Strictly restrict redirect target to internal origin-relative paths
-  const safePath =
-    rawNext.startsWith("/") && !rawNext.startsWith("//") && !rawNext.includes("://")
-      ? rawNext
-      : "/me";
-
-  const target = new URL(safePath, url.origin);
+  const target = resolveSafeAuthRedirect(rawNext, url.origin);
   if (code) {
     target.searchParams.set("code", code);
   }
@@ -28,5 +23,8 @@ export async function GET(request: NextRequest) {
     target.searchParams.set("auth", "confirmed");
   }
 
-  return NextResponse.redirect(target, { status: 302 });
+  return NextResponse.redirect(target, {
+    status: 302,
+    headers: { "Cache-Control": "no-store" },
+  });
 }

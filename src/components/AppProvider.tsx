@@ -6,9 +6,11 @@ import { BASELINE_MALAYSIA_TOWNS, MALAYSIA_STATES } from "@/data/malaysia-locati
 import { TownSelectorSheet } from "@/components/TownSelectorSheet";
 import { evaluateClientCatalogFreshness } from "@/lib/catalog-freshness";
 import {
+  buildGuestUpgradeSyncOperations,
   canAttemptAnonymousAuth,
   clearLocalConsumerProfile,
   clearPendingSyncQueue,
+  compactSyncQueue,
   computeExplorerProgression,
   CONSUMER_OWNER_STORAGE_KEY,
   createDefaultConsumerProfile,
@@ -24,6 +26,7 @@ import {
   type ConsumerCloudSnapshot,
   type ConsumerNotificationPreferences,
   type ConsumerProfileState,
+  type ConsumerSyncBatchResponse,
   type ConsumerSyncStatus,
   type PendingSyncOperation,
   type PendingSyncOpType,
@@ -319,6 +322,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const flushTimerRef = useRef<number | null>(null);
   const anonInitInFlightRef = useRef<Promise<string | null> | null>(null);
   const syncedUserIdRef = useRef<string | null>(null);
+  const sessionEpochRef = useRef<number>(0);
+  const queueOwnerRef = useRef<string>("guest");
+
+  const bumpSessionEpoch = useCallback(() => {
+    sessionEpochRef.current += 1;
+    if (flushTimerRef.current !== null && typeof window !== "undefined") {
+      window.clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
+    return sessionEpochRef.current;
+  }, []);
 
   liveTownCatalogRef.current = liveTownCatalog;
   personalizationRef.current = personalization;
@@ -395,7 +409,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       consumerProfileRef.current = hydratedProfile;
       setConsumerProfile(hydratedProfile);
 
-      const loadedQueue = loadPendingSyncQueue(localStorage);
+      const storedOwner = localStorage.getItem(CONSUMER_OWNER_STORAGE_KEY) || "guest";
+      queueOwnerRef.current = storedOwner;
+      const loadedQueue = loadPendingSyncQueue(localStorage, storedOwner);
       pendingSyncOpsRef.current = loadedQueue;
       setPendingSyncOps(loadedQueue);
       if (typeof navigator !== "undefined" && !navigator.onLine) {
@@ -449,21 +465,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     try {
       localStorage.setItem(STORAGE_KEYS.locale, locale);
       document.documentElement.lang = locale === "zh" ? "zh-Hans" : locale === "bm" ? "ms-MY" : "en";
-    } catch {}
+    } catch { }
   }, [locale, hydrated]);
 
   useEffect(() => {
     if (!hydrated) return;
     try {
       localStorage.setItem(STORAGE_KEYS.townId, townId);
-    } catch {}
+    } catch { }
   }, [townId, hydrated]);
 
   useEffect(() => {
     if (!hydrated) return;
     try {
       localStorage.setItem(STORAGE_KEYS.recentTowns, JSON.stringify(recentTownIds));
-    } catch {}
+    } catch { }
   }, [recentTownIds, hydrated]);
 
   useEffect(() => {
@@ -474,26 +490,30 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       } else {
         localStorage.removeItem(STORAGE_KEYS.cart);
       }
-    } catch {}
+    } catch { }
   }, [cart, hydrated]);
 
   useEffect(() => {
     if (!hydrated) return;
     try {
       localStorage.setItem(STORAGE_KEYS.inquiries, JSON.stringify(guestInquiries));
-    } catch {}
+    } catch { }
   }, [guestInquiries, hydrated]);
 
   useEffect(() => {
     if (!hydrated) return;
     savePersonalizationState(localStorage, personalization);
-    const prog = computeExplorerProgression(personalization);
-    setConsumerProfile((prev) => {
-      if (prev.explorer_xp === prog.xp && prev.explorer_level === prog.level) return prev;
-      const next = { ...prev, explorer_xp: prog.xp, explorer_level: prog.level };
-      consumerProfileRef.current = next;
-      return next;
-    });
+    // Only derive local preview XP/level for purely local guests; signed-in accounts strictly
+    // display server-authoritative progression returned by `/api/consumer/sync`.
+    if (!authUserRef.current) {
+      const prog = computeExplorerProgression(personalization);
+      setConsumerProfile((prev) => {
+        if (prev.explorer_xp === prog.xp && prev.explorer_level === prog.level) return prev;
+        const next = { ...prev, explorer_xp: prog.xp, explorer_level: prog.level };
+        consumerProfileRef.current = next;
+        return next;
+      });
+    }
   }, [personalization, hydrated]);
 
   useEffect(() => {
@@ -503,7 +523,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     if (!hydrated) return;
-    savePendingSyncQueue(localStorage, pendingSyncOps);
+    savePendingSyncQueue(localStorage, pendingSyncOps, queueOwnerRef.current);
   }, [pendingSyncOps, hydrated]);
 
   const applyCloudSnapshot = useCallback(
@@ -519,13 +539,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       ]);
       setPersonalization(nextPersonalization);
 
-      const prog = computeExplorerProgression(nextPersonalization);
+      // Strictly preserve server-authoritative progression & cart_revision from cloud snapshot
       const nextProfile: ConsumerProfileState = {
         ...snapshot.profile,
         email: snapshot.email ?? snapshot.profile.email,
         is_anonymous: snapshot.is_anonymous,
-        explorer_xp: prog.xp,
-        explorer_level: prog.level,
+        explorer_xp: snapshot.profile.explorer_xp,
+        explorer_level: snapshot.profile.explorer_level,
+        cart_revision: snapshot.profile.cart_revision,
         last_synced_at: snapshot.synced_at,
       };
       consumerProfileRef.current = nextProfile;
@@ -548,9 +569,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setCart(snapshot.cart);
       }
 
+      queueOwnerRef.current = snapshot.user_id;
       try {
         localStorage.setItem(CONSUMER_OWNER_STORAGE_KEY, snapshot.user_id);
-      } catch {}
+      } catch { }
     },
     []
   );
@@ -558,17 +580,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const flushSyncQueue = useCallback(
     async (options?: {
       tokenOverride?: string;
-      mode?: "upsert" | "merge";
+      expectedUserId?: string;
+      expectedEpoch?: number;
       forceEvenIfEmpty?: boolean;
     }): Promise<boolean> => {
+      const epoch = options?.expectedEpoch ?? sessionEpochRef.current;
+      const expectedUserId = options?.expectedUserId ?? authUserRef.current?.id ?? null;
       const token = options?.tokenOverride ?? accessTokenRef.current;
       if (!token) {
         setSyncStatus(
-          typeof navigator !== "undefined" && !navigator.onLine
-            ? "offline"
-            : pendingSyncOpsRef.current.length > 0
-            ? "local_only"
-            : "local_only"
+          typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "local_only"
         );
         return false;
       }
@@ -596,7 +617,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       flushingSyncRef.current = true;
       setSyncStatus("syncing");
       try {
-        const flushedIds = new Set(opsToFlush.map((o) => o.operation_id));
         const res = await fetch("/api/consumer/sync", {
           method: "POST",
           headers: {
@@ -604,71 +624,131 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             Authorization: `Bearer ${token}`,
           },
           body: JSON.stringify({
-            mode: options?.mode ?? "upsert",
             operations: opsToFlush,
-            profile: {
-              display_name: consumerProfileRef.current.display_name,
-              preferred_town_id: townIdRef.current,
-              preferred_locale: localeRef.current,
-              recent_town_ids: recentTownIdsRef.current,
-              notification_preferences: consumerProfileRef.current.notification_preferences,
-            },
-            personalization: {
-              favourite_merchants: personalizationRef.current.favourite_merchants,
-              favourite_products: personalizationRef.current.favourite_products,
-              recent_outlets: personalizationRef.current.recent_outlets,
-              recent_products: personalizationRef.current.recent_products,
-              explorer_by_town: personalizationRef.current.explorer_by_town,
-              unlocked_milestones: personalizationRef.current.unlocked_milestones,
-            },
-            cart: cartRef.current,
           }),
         });
+
+        // Stale session guard: discard response completely if user signed out or switched accounts mid-flight
+        if (
+          sessionEpochRef.current !== epoch ||
+          (expectedUserId && authUserRef.current?.id !== expectedUserId)
+        ) {
+          return false;
+        }
+
+        if (res.status === 409) {
+          const conflictBody = (await res.json().catch(() => ({}))) as {
+            code?: string;
+            current_cart_revision?: number;
+          };
+          if (conflictBody.code === "CART_REVISION_CONFLICT") {
+            // Reconcile cart from authoritative cloud state and drop only the stale cart op
+            const withoutStaleCart = pendingSyncOpsRef.current.filter(
+              (op) => op.op_type !== "cart_upsert" && op.op_type !== "cart_clear"
+            );
+            pendingSyncOpsRef.current = withoutStaleCart;
+            setPendingSyncOps(withoutStaleCart);
+            const refreshRes = await fetch("/api/consumer/sync", {
+              headers: { Authorization: `Bearer ${token}` },
+            });
+            if (
+              refreshRes.ok &&
+              sessionEpochRef.current === epoch &&
+              (!expectedUserId || authUserRef.current?.id === expectedUserId)
+            ) {
+              const latest = (await refreshRes.json()) as ConsumerCloudSnapshot;
+              if (latest && latest.schema_ready !== false) {
+                applyCloudSnapshot(latest, { mergeWithLocal: false });
+              }
+            }
+            setSyncStatus(withoutStaleCart.length > 0 ? "pending" : "synced");
+            return false;
+          }
+          if (conflictBody.code === "CONSUMER_ACCOUNT_MERGED") {
+            // Stale merged anonymous session: clear local auth state so it cannot replay
+            bumpSessionEpoch();
+            const supabase = await loadSupabaseBrowserClient().catch(() => null);
+            await supabase?.auth.signOut().catch(() => {});
+            accessTokenRef.current = null;
+            authUserRef.current = null;
+            syncedUserIdRef.current = null;
+            setAuthUser(null);
+            setSyncStatus("local_only");
+            return false;
+          }
+          if (conflictBody.code === "OPERATION_ID_CONFLICT") {
+            // Re-mint fresh operation IDs for any still-pending ops on the next retry
+            setSyncStatus("error");
+            return false;
+          }
+        }
 
         if (!res.ok) {
           setSyncStatus(typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "error");
           return false;
         }
 
-        const data = (await res.json()) as ConsumerCloudSnapshot | { schema_ready: false };
+        const data = (await res.json()) as ConsumerSyncBatchResponse | { schema_ready: false };
+        if (
+          sessionEpochRef.current !== epoch ||
+          (expectedUserId && authUserRef.current?.id !== expectedUserId)
+        ) {
+          return false;
+        }
+
         if (!data || data.schema_ready === false) {
           schemaReadyRef.current = false;
           setSyncStatus("local_only");
           return false;
         }
 
-        // Remove ONLY the operations that were flushed, keeping any newly queued mutations
+        // Remove ONLY operations explicitly confirmed by the server (`applied`, `duplicate`, or `stale`)
+        const confirmedIds = new Set<string>([
+          ...(Array.isArray(data.applied_op_ids) ? data.applied_op_ids : []),
+          ...(Array.isArray(data.duplicate_op_ids) ? data.duplicate_op_ids : []),
+          ...(Array.isArray(data.stale_op_ids) ? data.stale_op_ids : []),
+        ]);
         const remaining = pendingSyncOpsRef.current.filter(
-          (op) => !flushedIds.has(op.operation_id)
+          (op) => !confirmedIds.has(op.operation_id)
         );
         pendingSyncOpsRef.current = remaining;
         setPendingSyncOps(remaining);
 
-        if (options?.mode === "merge") {
-          applyCloudSnapshot(data, { mergeWithLocal: false });
-        } else {
-          const nextProfile: ConsumerProfileState = {
-            ...consumerProfileRef.current,
-            email: data.email ?? consumerProfileRef.current.email,
-            is_anonymous: data.is_anonymous,
-            explorer_xp: data.profile.explorer_xp,
-            explorer_level: data.profile.explorer_level,
-            last_synced_at: data.synced_at,
-          };
-          consumerProfileRef.current = nextProfile;
-          setConsumerProfile(nextProfile);
-        }
+        // Apply server-authoritative progression, milestones, and cart revision
+        const mergedPersonalization: PersonalizationStateV1 = {
+          ...personalizationRef.current,
+          explorer_by_town: data.personalization.explorer_by_town,
+          unlocked_milestones: data.personalization.unlocked_milestones,
+        };
+        personalizationRef.current = mergedPersonalization;
+        setPersonalization(mergedPersonalization);
+
+        const nextProfile: ConsumerProfileState = {
+          ...consumerProfileRef.current,
+          email: data.email ?? consumerProfileRef.current.email,
+          is_anonymous: data.is_anonymous,
+          explorer_xp: data.profile.explorer_xp,
+          explorer_level: data.profile.explorer_level,
+          cart_revision: data.profile.cart_revision,
+          last_synced_at: data.synced_at,
+        };
+        consumerProfileRef.current = nextProfile;
+        setConsumerProfile(nextProfile);
 
         setSyncStatus(remaining.length > 0 ? "pending" : "synced");
         return true;
       } catch {
-        setSyncStatus(typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "error");
+        if (sessionEpochRef.current === epoch) {
+          setSyncStatus(
+            typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "error"
+          );
+        }
         return false;
       } finally {
         flushingSyncRef.current = false;
       }
     },
-    [applyCloudSnapshot]
+    [applyCloudSnapshot, bumpSessionEpoch]
   );
 
   // Lazy anonymous Supabase Auth sign-in (ONLY when a real human triggers a syncable action;
@@ -694,9 +774,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       return anonInitInFlightRef.current;
     }
 
+    const epoch = sessionEpochRef.current;
     const promise = (async () => {
       try {
         const { data, error } = await supabase.auth.signInAnonymously();
+        if (sessionEpochRef.current !== epoch) {
+          return null;
+        }
         if (error || !data.session?.access_token || !data.user) {
           const msg = (error?.message || "").toLowerCase();
           const code = (error as { code?: string } | null)?.code || "";
@@ -717,6 +801,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         authUserRef.current = nextUser;
         setAuthUser(nextUser);
         syncedUserIdRef.current = nextUser.id;
+        // Transfer current guest queue cleanly to this new anonymous user's scoped key
+        const guestOps = [...pendingSyncOpsRef.current];
+        clearPendingSyncQueue(window.localStorage, "guest");
+        queueOwnerRef.current = nextUser.id;
+        savePendingSyncQueue(window.localStorage, guestOps, nextUser.id);
+        try {
+          window.localStorage.setItem(CONSUMER_OWNER_STORAGE_KEY, nextUser.id);
+        } catch {}
         return data.session.access_token;
       } catch {
         recordAnonymousAuthAttempt(window.localStorage);
@@ -741,18 +833,28 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setSyncStatus("local_only");
         return;
       }
+      const epoch = sessionEpochRef.current;
+      const scheduledUserId = authUserRef.current?.id ?? null;
       if (flushTimerRef.current !== null) {
         window.clearTimeout(flushTimerRef.current);
       }
       flushTimerRef.current = window.setTimeout(() => {
         flushTimerRef.current = null;
+        if (sessionEpochRef.current !== epoch) return;
         void (async () => {
           let token = accessTokenRef.current;
+          let targetUserId = scheduledUserId;
           if (!token && triggerLazyAnon) {
             token = await ensureLazyAnonymousSession();
+            targetUserId = authUserRef.current?.id ?? null;
           }
+          if (sessionEpochRef.current !== epoch) return;
           if (token) {
-            await flushSyncQueue({ tokenOverride: token });
+            await flushSyncQueue({
+              tokenOverride: token,
+              expectedUserId: targetUserId ?? undefined,
+              expectedEpoch: epoch,
+            });
           } else {
             setSyncStatus("local_only");
           }
@@ -791,41 +893,75 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setSyncStatus("offline");
         return;
       }
+      const epoch = sessionEpochRef.current;
       setSyncStatus("syncing");
       try {
         let prevOwner: string | null = null;
         try {
           prevOwner = localStorage.getItem(CONSUMER_OWNER_STORAGE_KEY);
-        } catch {}
+        } catch { }
 
-        const isGuestLocalData =
-          !prevOwner || prevOwner === "guest" || prevOwner === user.id || Boolean(options?.forceMergeLocal);
-        const hasLocalGuestData =
-          isGuestLocalData &&
-          (personalizationRef.current.favourite_merchants.length > 0 ||
-            personalizationRef.current.favourite_products.length > 0 ||
-            personalizationRef.current.recent_outlets.length > 0 ||
-            personalizationRef.current.recent_products.length > 0 ||
-            Object.keys(personalizationRef.current.explorer_by_town).length > 0 ||
-            pendingSyncOpsRef.current.length > 0 ||
-            Boolean(cartRef.current && cartRef.current.items.length > 0));
+        // Strict per-identity queue isolation:
+        // - Load THIS user's own previously unsynchronized offline queue (if any).
+        // - Only import guest-local items when the previous active cache belonged to `"guest"`
+        //   (or `forceMergeLocal` on guest-to-account upgrade) — NEVER import Account A's
+        //   pending operations into Account B!
+        const ownSavedQueue = loadPendingSyncQueue(window.localStorage, user.id);
+        const isPureGuestUpgrade =
+          (!prevOwner || prevOwner === "guest" || Boolean(options?.forceMergeLocal)) &&
+          prevOwner !== user.id;
 
-        // Account switch isolation: if previous local cache belonged to a DIFFERENT permanent user,
-        // never merge Account A's local data into Account B.
-        if (prevOwner && prevOwner !== "guest" && prevOwner !== user.id && !options?.forceMergeLocal) {
-          pendingSyncOpsRef.current = [];
-          setPendingSyncOps([]);
-          clearPendingSyncQueue(window.localStorage);
-        }
+        const guestQueue = isPureGuestUpgrade
+          ? loadPendingSyncQueue(window.localStorage, "guest")
+          : [];
+        const guestUpgradeOps = isPureGuestUpgrade
+          ? buildGuestUpgradeSyncOperations({
+              personalization: personalizationRef.current,
+              profile: consumerProfileRef.current,
+              cart: cartRef.current,
+            })
+          : [];
+
+        const combinedOps = compactSyncQueue([
+          ...ownSavedQueue,
+          ...guestUpgradeOps,
+          ...guestQueue,
+        ]);
+
+        // Switch active queue owner to `user.id` BEFORE saving so User A's separate key is untouched
+        queueOwnerRef.current = user.id;
+        pendingSyncOpsRef.current = combinedOps;
+        setPendingSyncOps(combinedOps);
+        savePendingSyncQueue(window.localStorage, combinedOps, user.id);
 
         const res = await fetch("/api/consumer/sync", {
           headers: { Authorization: `Bearer ${accessToken}` },
         });
+        if (sessionEpochRef.current !== epoch || authUserRef.current?.id !== user.id) {
+          return;
+        }
+        if (res.status === 409) {
+          const body = (await res.json().catch(() => ({}))) as { code?: string };
+          if (body.code === "CONSUMER_ACCOUNT_MERGED") {
+            bumpSessionEpoch();
+            const supabase = await loadSupabaseBrowserClient().catch(() => null);
+            await supabase?.auth.signOut().catch(() => {});
+            accessTokenRef.current = null;
+            authUserRef.current = null;
+            syncedUserIdRef.current = null;
+            setAuthUser(null);
+            setSyncStatus("local_only");
+            return;
+          }
+        }
         if (!res.ok) {
           setSyncStatus("error");
           return;
         }
         const data = (await res.json()) as ConsumerCloudSnapshot | { schema_ready: false };
+        if (sessionEpochRef.current !== epoch || authUserRef.current?.id !== user.id) {
+          return;
+        }
         if (!data || data.schema_ready === false) {
           schemaReadyRef.current = false;
           setSyncStatus("local_only");
@@ -833,22 +969,45 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
 
         schemaReadyRef.current = true;
-        if (hasLocalGuestData) {
-          applyCloudSnapshot(data, { mergeWithLocal: true });
-          await flushSyncQueue({
+        applyCloudSnapshot(data, { mergeWithLocal: combinedOps.length > 0 });
+
+        if (combinedOps.length > 0) {
+          const ok = await flushSyncQueue({
             tokenOverride: accessToken,
-            mode: "merge",
-            forceEvenIfEmpty: true,
+            expectedUserId: user.id,
+            expectedEpoch: epoch,
           });
+          if (ok && isPureGuestUpgrade) {
+            clearPendingSyncQueue(window.localStorage, "guest");
+          }
+          // Reload final authoritative cloud snapshot after flushing guest upgrade ops
+          if (ok && sessionEpochRef.current === epoch && authUserRef.current?.id === user.id) {
+            const postRes = await fetch("/api/consumer/sync", {
+              headers: { Authorization: `Bearer ${accessToken}` },
+            });
+            if (
+              postRes.ok &&
+              sessionEpochRef.current === epoch &&
+              authUserRef.current?.id === user.id
+            ) {
+              const postData = (await postRes.json()) as ConsumerCloudSnapshot;
+              if (postData && postData.schema_ready !== false) {
+                applyCloudSnapshot(postData, { mergeWithLocal: false });
+              }
+            }
+          }
         } else {
-          applyCloudSnapshot(data, { mergeWithLocal: false });
           setSyncStatus("synced");
         }
       } catch {
-        setSyncStatus(typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "error");
+        if (sessionEpochRef.current === epoch) {
+          setSyncStatus(
+            typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "error"
+          );
+        }
       }
     },
-    [applyCloudSnapshot, flushSyncQueue]
+    [applyCloudSnapshot, bumpSessionEpoch, flushSyncQueue]
   );
 
   // Restore existing Supabase Auth session (dynamically loads Supabase client ONLY when an auth
@@ -882,12 +1041,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             setIsPasswordRecovery(true);
           }
           if (session?.user && session.access_token) {
-            accessTokenRef.current = session.access_token;
             const nextUser = {
               id: session.user.id,
               email: session.user.email ?? null,
               isAnonymous: Boolean(session.user.is_anonymous),
             };
+            const userChanged = authUserRef.current?.id !== nextUser.id;
+            if (userChanged) {
+              bumpSessionEpoch();
+            }
+            accessTokenRef.current = session.access_token;
             authUserRef.current = nextUser;
             setAuthUser(nextUser);
             if (event === "SIGNED_IN" && syncedUserIdRef.current !== nextUser.id) {
@@ -895,6 +1058,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               void hydrateCloudSession(nextUser, session.access_token);
             }
           } else if (event === "SIGNED_OUT") {
+            bumpSessionEpoch();
             accessTokenRef.current = null;
             authUserRef.current = null;
             syncedUserIdRef.current = null;
@@ -912,7 +1076,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           setIsPasswordRecovery(true);
         }
         if (code) {
-          await supabase.auth.exchangeCodeForSession(code).catch(() => {});
+          await supabase.auth.exchangeCodeForSession(code).catch(() => { });
           const cleanUrl = new URL(window.location.href);
           cleanUrl.searchParams.delete("code");
           window.history.replaceState({}, "", cleanUrl.toString());
@@ -967,7 +1131,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       window.removeEventListener("online", onOnline);
       window.removeEventListener("offline", onOffline);
     };
-  }, [hydrated, pathname, hydrateCloudSession, flushSyncQueue]);
+  }, [hydrated, pathname, bumpSessionEpoch, hydrateCloudSession, flushSyncQueue]);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -1267,39 +1431,45 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         item_note: params.itemNote?.trim() || undefined,
       };
 
-      setCart((prev) => {
-        let nextCart: RequestCart;
-        if (!prev || prev.outlet_id !== params.outlet.id) {
-          nextCart = {
-            merchant_id: params.merchant.id,
-            merchant_name: params.merchant.merchant_name,
-            outlet_id: params.outlet.id,
-            outlet_name: params.outlet.outlet_name,
-            town_id: normalizeTownId(params.outlet.town_id),
-            catalog_version: params.outlet.catalog_version,
-            fulfillment_modes: params.outlet.fulfillment_modes,
-            delivery_fee_type: params.outlet.delivery_fee_type,
-            delivery_note: params.outlet.delivery_note,
-            contact_channels: params.outlet.contact_channels,
-            items: [newItem],
+      const prev = cartRef.current;
+      let nextCart: RequestCart;
+      if (!prev || prev.outlet_id !== params.outlet.id) {
+        nextCart = {
+          merchant_id: params.merchant.id,
+          merchant_name: params.merchant.merchant_name,
+          outlet_id: params.outlet.id,
+          outlet_name: params.outlet.outlet_name,
+          town_id: normalizeTownId(params.outlet.town_id),
+          catalog_version: params.outlet.catalog_version,
+          fulfillment_modes: params.outlet.fulfillment_modes,
+          delivery_fee_type: params.outlet.delivery_fee_type,
+          delivery_note: params.outlet.delivery_note,
+          contact_channels: params.outlet.contact_channels,
+          items: [newItem],
+        };
+      } else {
+        const existingIndex = prev.items.findIndex((i) => i.cart_line_id === lineId);
+        if (existingIndex >= 0) {
+          const updatedItems = [...prev.items];
+          updatedItems[existingIndex] = {
+            ...updatedItems[existingIndex],
+            quantity: updatedItems[existingIndex].quantity + params.quantity,
           };
+          nextCart = { ...prev, items: updatedItems };
         } else {
-          const existingIndex = prev.items.findIndex((i) => i.cart_line_id === lineId);
-          if (existingIndex >= 0) {
-            const updatedItems = [...prev.items];
-            updatedItems[existingIndex] = {
-              ...updatedItems[existingIndex],
-              quantity: updatedItems[existingIndex].quantity + params.quantity,
-            };
-            nextCart = { ...prev, items: updatedItems };
-          } else {
-            nextCart = { ...prev, items: [...prev.items, newItem] };
-          }
+          nextCart = { ...prev, items: [...prev.items, newItem] };
         }
-        cartRef.current = nextCart;
-        return nextCart;
-      });
-      queueSyncOp("cart_upsert", { outlet_id: params.outlet.id }, true);
+      }
+      cartRef.current = nextCart;
+      setCart(nextCart);
+      queueSyncOp(
+        "cart_upsert",
+        {
+          cart: nextCart,
+          expected_revision: consumerProfileRef.current.cart_revision,
+        },
+        true
+      );
     },
     [queueSyncOp]
   );
@@ -1343,47 +1513,67 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const updateCartItemQuantity = useCallback(
     (cartLineId: string, delta: number) => {
-      let cleared = false;
-      setCart((prev) => {
-        if (!prev) return null;
-        const nextItems = prev.items
-          .map((item) =>
-            item.cart_line_id === cartLineId
-              ? { ...item, quantity: item.quantity + delta }
-              : item
-          )
-          .filter((item) => item.quantity > 0);
+      const prev = cartRef.current;
+      if (!prev) return;
+      const nextItems = prev.items
+        .map((item) =>
+          item.cart_line_id === cartLineId
+            ? { ...item, quantity: item.quantity + delta }
+            : item
+        )
+        .filter((item) => item.quantity > 0);
 
-        if (nextItems.length === 0) {
-          cleared = true;
-          cartRef.current = null;
-          return null;
-        }
-        const nextCart = { ...prev, items: nextItems };
-        cartRef.current = nextCart;
-        return nextCart;
-      });
-      queueSyncOp(cleared ? "cart_clear" : "cart_upsert", { cart_line_id: cartLineId }, false);
+      if (nextItems.length === 0) {
+        cartRef.current = null;
+        setCart(null);
+        queueSyncOp(
+          "cart_clear",
+          { expected_revision: consumerProfileRef.current.cart_revision },
+          false
+        );
+        return;
+      }
+      const nextCart = { ...prev, items: nextItems };
+      cartRef.current = nextCart;
+      setCart(nextCart);
+      queueSyncOp(
+        "cart_upsert",
+        {
+          cart: nextCart,
+          expected_revision: consumerProfileRef.current.cart_revision,
+        },
+        false
+      );
     },
     [queueSyncOp]
   );
 
   const removeCartItem = useCallback(
     (cartLineId: string) => {
-      let cleared = false;
-      setCart((prev) => {
-        if (!prev) return null;
-        const nextItems = prev.items.filter((item) => item.cart_line_id !== cartLineId);
-        if (nextItems.length === 0) {
-          cleared = true;
-          cartRef.current = null;
-          return null;
-        }
-        const nextCart = { ...prev, items: nextItems };
-        cartRef.current = nextCart;
-        return nextCart;
-      });
-      queueSyncOp(cleared ? "cart_clear" : "cart_upsert", { cart_line_id: cartLineId }, false);
+      const prev = cartRef.current;
+      if (!prev) return;
+      const nextItems = prev.items.filter((item) => item.cart_line_id !== cartLineId);
+      if (nextItems.length === 0) {
+        cartRef.current = null;
+        setCart(null);
+        queueSyncOp(
+          "cart_clear",
+          { expected_revision: consumerProfileRef.current.cart_revision },
+          false
+        );
+        return;
+      }
+      const nextCart = { ...prev, items: nextItems };
+      cartRef.current = nextCart;
+      setCart(nextCart);
+      queueSyncOp(
+        "cart_upsert",
+        {
+          cart: nextCart,
+          expected_revision: consumerProfileRef.current.cart_revision,
+        },
+        false
+      );
     },
     [queueSyncOp]
   );
@@ -1391,7 +1581,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const clearCart = useCallback(() => {
     cartRef.current = null;
     setCart(null);
-    queueSyncOp("cart_clear", undefined, false);
+    queueSyncOp(
+      "cart_clear",
+      { expected_revision: consumerProfileRef.current.cart_revision },
+      false
+    );
   }, [queueSyncOp]);
 
   const saveGuestInquiry = useCallback((summary: LocalGuestInquirySummary) => {
@@ -1443,7 +1637,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         return res.next;
       });
       // Queue for sync without triggering lazy anonymous sign-in on passive page visits
-      queueSyncOp("recent_outlet_add", { outlet_id: outletId, town_id: targetTown }, false);
+      queueSyncOp(
+        "recent_outlet_add",
+        {
+          merchant_id: meta?.merchantId || outletId,
+          outlet_id: outletId,
+          town_id: targetTown,
+          ...(meta?.categoryId ? { category_id: meta.categoryId } : {}),
+        },
+        false
+      );
     },
     [townId, queueSyncOp]
   );
@@ -1469,7 +1672,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       });
       queueSyncOp(
         "recent_product_add",
-        { item_id: entry.itemId, outlet_id: entry.outletId, town_id: entry.townId },
+        {
+          item_id: entry.itemId,
+          merchant_id: entry.merchantId,
+          outlet_id: entry.outletId,
+          town_id: entry.townId,
+          ...(entry.categoryId ? { category_id: entry.categoryId } : {}),
+        },
         false
       );
     },
@@ -1512,7 +1721,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
       queueSyncOp(
         res.saved ? "fav_merchant_add" : "fav_merchant_remove",
-        { merchant_id: entry.merchantId, outlet_id: entry.outletId, town_id: entry.townId },
+        {
+          merchant_id: entry.merchantId,
+          outlet_id: entry.outletId,
+          town_id: entry.townId,
+          ...(entry.labelHint ? { label_hint: entry.labelHint } : {}),
+        },
         true
       );
 
@@ -1545,7 +1759,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
       queueSyncOp(
         res.saved ? "fav_product_add" : "fav_product_remove",
-        { item_id: entry.itemId, outlet_id: entry.outletId, town_id: entry.townId },
+        {
+          item_id: entry.itemId,
+          merchant_id: entry.merchantId,
+          outlet_id: entry.outletId,
+          town_id: entry.townId,
+          ...(entry.labelHint ? { label_hint: entry.labelHint } : {}),
+        },
         true
       );
 
@@ -1581,7 +1801,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       pendingSyncOpsRef.current = [];
       setPendingSyncOps([]);
       if (typeof window !== "undefined") {
-        clearPendingSyncQueue(window.localStorage);
+        clearPendingSyncQueue(window.localStorage, queueOwnerRef.current);
       }
     }
   }, [queueSyncOp]);
@@ -1592,32 +1812,31 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       displayName?: string | null;
       notificationPreferences?: Partial<ConsumerNotificationPreferences>;
     }) => {
-      setConsumerProfile((prev) => {
-        const next: ConsumerProfileState = {
-          ...prev,
-          ...(patch.displayName !== undefined
-            ? {
-                display_name: patch.displayName?.trim()
-                  ? patch.displayName.trim().slice(0, 80)
-                  : null,
-              }
-            : {}),
-          ...(patch.notificationPreferences
-            ? {
-                notification_preferences: sanitizeNotificationPreferences({
-                  ...prev.notification_preferences,
-                  ...patch.notificationPreferences,
-                }),
-              }
-            : {}),
-        };
-        consumerProfileRef.current = next;
-        return next;
-      });
+      const prev = consumerProfileRef.current;
+      const nextNotif = patch.notificationPreferences
+        ? sanitizeNotificationPreferences({
+            ...prev.notification_preferences,
+            ...patch.notificationPreferences,
+          })
+        : prev.notification_preferences;
+      const nextProfile: ConsumerProfileState = {
+        ...prev,
+        ...(patch.displayName !== undefined
+          ? {
+              display_name: patch.displayName?.trim()
+                ? patch.displayName.trim().slice(0, 80)
+                : null,
+            }
+          : {}),
+        ...(patch.notificationPreferences ? { notification_preferences: nextNotif } : {}),
+      };
+      consumerProfileRef.current = nextProfile;
+      setConsumerProfile(nextProfile);
+
       if (patch.notificationPreferences) {
-        queueSyncOp("notification_prefs_update", { ...patch.notificationPreferences }, true);
+        queueSyncOp("notification_prefs_update", { ...nextNotif }, true);
       } else {
-        queueSyncOp("profile_update", { display_name: patch.displayName ?? null }, true);
+        queueSyncOp("profile_update", { display_name: nextProfile.display_name }, true);
       }
       showToast(DICTIONARIES[locale].account.profileSavedToast);
     },
@@ -1705,6 +1924,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         });
       }
       if (data.session?.access_token && data.user) {
+        bumpSessionEpoch();
         accessTokenRef.current = data.session.access_token;
         const nextUser = {
           id: data.user.id,
@@ -1720,7 +1940,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
       return { ok: true, needsEmailConfirm: true };
     },
-    [flushSyncQueue, hydrateCloudSession, locale, showToast]
+    [bumpSessionEpoch, flushSyncQueue, hydrateCloudSession, locale, showToast]
   );
 
   const signInWithEmail = useCallback(
@@ -1736,6 +1956,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         authUserRef.current?.isAnonymous && accessTokenRef.current
           ? accessTokenRef.current
           : null;
+      const prevAnonUserId =
+        authUserRef.current?.isAnonymous ? authUserRef.current.id : null;
 
       const { data, error } = await supabase.auth.signInWithPassword({
         email: params.email.trim().toLowerCase(),
@@ -1745,6 +1967,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         return { ok: false, error: error?.message || DICTIONARIES[locale].account.errorGeneric };
       }
 
+      bumpSessionEpoch();
       accessTokenRef.current = data.session.access_token;
       const nextUser = {
         id: data.user.id,
@@ -1754,26 +1977,37 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       authUserRef.current = nextUser;
       setAuthUser(nextUser);
 
-      // If upgrading/signing in from an active anonymous session, merge server-side atomically
+      // If upgrading/signing in from an active anonymous session, merge server-side atomically.
+      // Check outcome explicitly: if the server merge fails or source token expired, fall back
+      // to merging unsent local guest operations without falsely claiming merge succeeded.
+      let mergeSucceeded = false;
       if (prevAnonToken) {
-        await fetch("/api/consumer/merge", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${data.session.access_token}`,
-          },
-          body: JSON.stringify({ source_access_token: prevAnonToken }),
-        }).catch(() => {});
+        try {
+          const mergeRes = await fetch("/api/consumer/merge", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${data.session.access_token}`,
+            },
+            body: JSON.stringify({ source_access_token: prevAnonToken }),
+          });
+          mergeSucceeded = mergeRes.ok;
+          if (mergeSucceeded && prevAnonUserId && typeof window !== "undefined") {
+            clearPendingSyncQueue(window.localStorage, prevAnonUserId);
+          }
+        } catch {
+          mergeSucceeded = false;
+        }
       }
 
       syncedUserIdRef.current = nextUser.id;
       await hydrateCloudSession(nextUser, data.session.access_token, {
-        forceMergeLocal: Boolean(prevAnonToken),
+        forceMergeLocal: Boolean(prevAnonToken && !mergeSucceeded),
       });
       showToast(DICTIONARIES[locale].account.signedInToast);
       return { ok: true };
     },
-    [hydrateCloudSession, locale, showToast]
+    [bumpSessionEpoch, hydrateCloudSession, locale, showToast]
   );
 
   const sendMagicLink = useCallback(
@@ -1829,50 +2063,77 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [locale, showToast]
   );
 
-  const resetLocalConsumerStateForGuest = useCallback(() => {
-    const emptyPers = createEmptyPersonalizationState();
-    personalizationRef.current = emptyPers;
-    seenMilestonesRef.current = new Set();
-    setPersonalization(emptyPers);
+  const resetLocalConsumerStateForGuest = useCallback(
+    (options?: { preserveUserIdQueue?: string | null; clearDeletedUserIdQueue?: string | null }) => {
+      const emptyPers = createEmptyPersonalizationState();
+      personalizationRef.current = emptyPers;
+      seenMilestonesRef.current = new Set();
+      setPersonalization(emptyPers);
 
-    cartRef.current = null;
-    setCart(null);
+      cartRef.current = null;
+      setCart(null);
 
-    const freshProfile = createDefaultConsumerProfile(townIdRef.current, localeRef.current);
-    consumerProfileRef.current = freshProfile;
-    setConsumerProfile(freshProfile);
+      const freshProfile = createDefaultConsumerProfile(townIdRef.current, localeRef.current);
+      consumerProfileRef.current = freshProfile;
+      setConsumerProfile(freshProfile);
 
-    pendingSyncOpsRef.current = [];
-    setPendingSyncOps([]);
-
-    if (typeof window !== "undefined") {
-      clearPersonalizationStorage(window.localStorage);
-      clearLocalConsumerProfile(window.localStorage);
-      clearPendingSyncQueue(window.localStorage);
-      try {
-        window.localStorage.removeItem(STORAGE_KEYS.cart);
-        window.localStorage.setItem(CONSUMER_OWNER_STORAGE_KEY, "guest");
-      } catch {}
-    }
-  }, []);
+      if (typeof window !== "undefined") {
+        // Preserve signing-out user's unsynchronized offline queue under their own scoped key
+        // so it is never silently discarded AND never leaks into guest or User B!
+        if (options?.preserveUserIdQueue && pendingSyncOpsRef.current.length > 0) {
+          savePendingSyncQueue(
+            window.localStorage,
+            pendingSyncOpsRef.current,
+            options.preserveUserIdQueue
+          );
+        }
+        if (options?.clearDeletedUserIdQueue) {
+          clearPendingSyncQueue(window.localStorage, options.clearDeletedUserIdQueue);
+        }
+        clearPersonalizationStorage(window.localStorage);
+        clearLocalConsumerProfile(window.localStorage);
+        queueOwnerRef.current = "guest";
+        const guestQueue = options?.clearDeletedUserIdQueue
+          ? []
+          : loadPendingSyncQueue(window.localStorage, "guest");
+        if (options?.clearDeletedUserIdQueue) {
+          clearPendingSyncQueue(window.localStorage, "guest");
+        }
+        pendingSyncOpsRef.current = guestQueue;
+        setPendingSyncOps(guestQueue);
+        try {
+          window.localStorage.removeItem(STORAGE_KEYS.cart);
+          window.localStorage.setItem(CONSUMER_OWNER_STORAGE_KEY, "guest");
+        } catch {}
+      } else {
+        queueOwnerRef.current = "guest";
+        pendingSyncOpsRef.current = [];
+        setPendingSyncOps([]);
+      }
+    },
+    []
+  );
 
   const signOutAccount = useCallback(async () => {
+    const prevUserId = authUserRef.current?.id ?? null;
+    bumpSessionEpoch();
     const supabase = await loadSupabaseBrowserClient();
     if (supabase) {
-      await supabase.auth.signOut().catch(() => {});
+      await supabase.auth.signOut().catch(() => { });
     }
     accessTokenRef.current = null;
     authUserRef.current = null;
     syncedUserIdRef.current = null;
     setAuthUser(null);
     setIsPasswordRecovery(false);
-    resetLocalConsumerStateForGuest();
+    resetLocalConsumerStateForGuest({ preserveUserIdQueue: prevUserId });
     setSyncStatus(typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "local_only");
     showToast(DICTIONARIES[locale].account.signedOutToast);
-  }, [locale, resetLocalConsumerStateForGuest, showToast]);
+  }, [bumpSessionEpoch, locale, resetLocalConsumerStateForGuest, showToast]);
 
   const deleteAccountAndData = useCallback(async (): Promise<{ ok: boolean; error?: string }> => {
     const token = accessTokenRef.current;
+    const prevUserId = authUserRef.current?.id ?? null;
     if (!token) {
       return { ok: false, error: DICTIONARIES[locale].account.errorGeneric };
     }
@@ -1889,16 +2150,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         const errData = (await res.json().catch(() => ({}))) as { error?: string };
         return { ok: false, error: errData.error || DICTIONARIES[locale].account.errorGeneric };
       }
+      bumpSessionEpoch();
       const supabase = await loadSupabaseBrowserClient();
       if (supabase) {
-        await supabase.auth.signOut().catch(() => {});
+        await supabase.auth.signOut().catch(() => { });
       }
       accessTokenRef.current = null;
       authUserRef.current = null;
       syncedUserIdRef.current = null;
       setAuthUser(null);
       setIsPasswordRecovery(false);
-      resetLocalConsumerStateForGuest();
+      resetLocalConsumerStateForGuest({ clearDeletedUserIdQueue: prevUserId });
       setSyncStatus(
         typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "local_only"
       );
@@ -1907,7 +2169,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     } catch {
       return { ok: false, error: DICTIONARIES[locale].account.errorGeneric };
     }
-  }, [locale, resetLocalConsumerStateForGuest, showToast]);
+  }, [bumpSessionEpoch, locale, resetLocalConsumerStateForGuest, showToast]);
 
   const authMode: ConsumerAuthMode = authUser
     ? authUser.isAnonymous

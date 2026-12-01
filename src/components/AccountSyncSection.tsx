@@ -281,7 +281,7 @@ export function AccountSyncSection() {
                 {accountBadgeLabel}
               </span>
             </div>
-            <p className="mt-0.5 text-[11px] text-[#667085] leading-snug truncate">
+            <p className="mt-0.5 text-[11px] text-[#667085] leading-snug line-clamp-2">
               {authMode === "authenticated" && authUser?.email
                 ? a.signedInSubtitle(authUser.email)
                 : authMode === "guest_anonymous"

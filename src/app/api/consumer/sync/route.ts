@@ -1,14 +1,20 @@
 import { NextRequest, NextResponse } from "next/server";
 import type { SupabaseClient, User } from "@supabase/supabase-js";
 import { z } from "zod";
-import { BASELINE_MALAYSIA_TOWNS } from "@/data/malaysia-locations";
 import {
-  computeExplorerProgression,
+  computeSyncOperationPayloadHash,
+  isMissingConsumerSchemaError,
+  resolveAuthoritativeTown,
+  verifyMarketplaceExplorationEvents,
+  type SyncOpInput,
+} from "@/lib/consumer-server";
+import {
   createDefaultConsumerProfile,
-  MILESTONE_XP_AWARDS,
   sanitizeNotificationPreferences,
   type ConsumerCloudSnapshot,
+  type ConsumerEngagementProgress,
   type ConsumerProfileState,
+  type ConsumerSyncBatchResponse,
 } from "@/lib/consumer-sync";
 import {
   createEmptyPersonalizationState,
@@ -22,80 +28,20 @@ import {
 } from "@/lib/personalization";
 import { normalizeTownId } from "@/lib/pricing";
 import { checkSlidingWindowRateLimit } from "@/lib/rate-limit";
-import { authenticateConsumerRequest } from "@/lib/supabase/server";
+import {
+  authenticateConsumerRequest,
+  createSupabaseServiceClient,
+} from "@/lib/supabase/server";
 import type { Locale, RequestCart, RequestCartItem } from "@/types/hitown";
 
-const KNOWN_TOWN_IDS = new Set(BASELINE_MALAYSIA_TOWNS.map((t) => normalizeTownId(t.id)));
-
-function safeTownId(raw: unknown): string {
-  if (typeof raw !== "string" || !raw.trim()) return "batu_pahat";
-  const normalized = normalizeTownId(raw);
-  return KNOWN_TOWN_IDS.has(normalized) ? normalized : "batu_pahat";
-}
-
-function isMissingSchemaError(error: { code?: string; message?: string } | null | undefined): boolean {
-  if (!error) return false;
-  const code = error.code || "";
-  const msg = (error.message || "").toLowerCase();
-  return (
-    code === "42P01" ||
-    code === "42703" ||
-    code === "PGRST204" ||
-    code === "PGRST205" ||
-    msg.includes("does not exist") ||
-    msg.includes("could not find the table") ||
-    msg.includes("schema cache")
-  );
-}
-
-const notificationPrefsSchema = z.object({
-  inquiry_updates: z.boolean().optional(),
-  local_deals: z.boolean().optional(),
-  town_launches: z.boolean().optional(),
-  push_enabled: z.boolean().optional(),
-});
-
-const savedMerchantSchema = z.object({
-  merchant_id: z.string().trim().min(1).max(100),
-  outlet_id: z.string().trim().min(1).max(100),
-  town_id: z.string().trim().min(1).max(60),
-  saved_at: z.string().optional(),
-  label_hint: z.string().max(180).optional(),
-});
-
-const savedProductSchema = z.object({
-  item_id: z.string().trim().min(1).max(100),
-  merchant_id: z.string().trim().min(1).max(100),
-  outlet_id: z.string().trim().min(1).max(100),
-  town_id: z.string().trim().min(1).max(60),
-  saved_at: z.string().optional(),
-  label_hint: z.string().max(180).optional(),
-});
-
-const recentOutletSchema = z.object({
-  merchant_id: z.string().trim().min(1).max(100),
-  outlet_id: z.string().trim().min(1).max(100),
-  town_id: z.string().trim().min(1).max(60),
-  category_id: z.string().max(80).optional(),
-  viewed_at: z.string().optional(),
-});
-
-const recentProductSchema = z.object({
-  item_id: z.string().trim().min(1).max(100),
-  merchant_id: z.string().trim().min(1).max(100),
-  outlet_id: z.string().trim().min(1).max(100),
-  town_id: z.string().trim().min(1).max(60),
-  category_id: z.string().max(80).optional(),
-  viewed_at: z.string().optional(),
-});
-
-const townExplorerSchema = z.object({
-  town_id: z.string().trim().min(1).max(60),
-  visited_outlet_ids: z.array(z.string().trim().min(1).max(100)).max(200),
-  viewed_item_ids: z.array(z.string().trim().min(1).max(100)).max(200),
-  first_explored_at: z.string().optional(),
-  last_explored_at: z.string().optional(),
-});
+const VALID_MILESTONES = new Set<DiscoveryMilestoneId>([
+  "first_spot",
+  "curious_taster",
+  "local_regular",
+  "neighborhood_pro",
+  "town_hopper",
+  "favourite_curator",
+]);
 
 const cartItemSchema = z.object({
   cart_line_id: z.string().trim().min(1).max(240),
@@ -116,11 +62,17 @@ const cartSchema = z.object({
   outlet_name: z.string().trim().min(1).max(180),
   town_id: z.string().trim().min(1).max(60),
   catalog_version: z.string().max(100).default(""),
-  fulfillment_modes: z.array(z.enum(["self_pickup", "merchant_delivery"])).default(["self_pickup"]),
-  delivery_fee_type: z.enum(["merchant_quote", "not_applicable"]).default("merchant_quote"),
-  delivery_note: z.record(z.string(), z.string()).default({ en: "", bm: "", zh: "" }),
+  fulfillment_modes: z
+    .array(z.enum(["self_pickup", "merchant_delivery"]))
+    .default(["self_pickup"]),
+  delivery_fee_type: z
+    .enum(["merchant_quote", "not_applicable"])
+    .default("merchant_quote"),
+  delivery_note: z
+    .record(z.string(), z.string())
+    .default({ en: "", bm: "", zh: "" }),
   contact_channels: z.record(z.string(), z.unknown()).default({}),
-  items: z.array(cartItemSchema).max(40),
+  items: z.array(cartItemSchema).min(1).max(40),
 });
 
 const syncOperationSchema = z.object({
@@ -144,50 +96,32 @@ const syncOperationSchema = z.object({
 });
 
 const syncPostBodySchema = z.object({
-  mode: z.enum(["upsert", "merge"]).default("upsert"),
   operations: z.array(syncOperationSchema).max(120).default([]),
-  profile: z
-    .object({
-      display_name: z.string().trim().max(80).nullable().optional(),
-      preferred_town_id: z.string().trim().min(1).max(60).optional(),
-      preferred_locale: z.enum(["en", "bm", "zh"]).optional(),
-      recent_town_ids: z.array(z.string().trim().min(1).max(60)).max(5).optional(),
-      notification_preferences: notificationPrefsSchema.optional(),
-    })
-    .optional(),
-  personalization: z
-    .object({
-      favourite_merchants: z.array(savedMerchantSchema).max(MAX_FAVOURITE_MERCHANTS).optional(),
-      favourite_products: z.array(savedProductSchema).max(MAX_FAVOURITE_PRODUCTS).optional(),
-      recent_outlets: z.array(recentOutletSchema).max(MAX_RECENT_OUTLETS).optional(),
-      recent_products: z.array(recentProductSchema).max(MAX_RECENT_PRODUCTS).optional(),
-      explorer_by_town: z.record(z.string(), townExplorerSchema).optional(),
-      unlocked_milestones: z.array(z.string()).max(20).optional(),
-    })
-    .optional(),
-  cart: cartSchema.nullable().optional(),
 });
 
 async function loadCloudSnapshot(
   userClient: SupabaseClient,
   user: User
-): Promise<{ snapshot: ConsumerCloudSnapshot | null; schemaReady: boolean; errorMessage?: string }> {
+): Promise<{
+  snapshot: ConsumerCloudSnapshot | null;
+  schemaReady: boolean;
+  errorMessage?: string;
+}> {
   const userId = user.id;
   const isAnonymous = Boolean(user.is_anonymous);
   const userEmail = user.email ? user.email.toLowerCase() : null;
   const nowIso = new Date().toISOString();
 
-  // Ensure profile exists (upsert idempotently under RLS auth.uid() = id)
   const { data: existingProfile, error: profSelectErr } = await userClient
     .from("consumer_profiles")
     .select(
-      "id, display_name, email, preferred_town_id, preferred_locale, recent_town_ids, notification_preferences, is_anonymous, explorer_xp, explorer_level, last_synced_at"
+      "id, display_name, email, preferred_town_id, preferred_locale, recent_town_ids, notification_preferences, is_anonymous, explorer_xp, explorer_level, cart_revision, last_synced_at"
     )
     .eq("id", userId)
     .maybeSingle();
 
   if (profSelectErr) {
-    if (isMissingSchemaError(profSelectErr)) {
+    if (isMissingConsumerSchemaError(profSelectErr)) {
       return { snapshot: null, schemaReady: false };
     }
     return { snapshot: null, schemaReady: true, errorMessage: profSelectErr.message };
@@ -196,7 +130,8 @@ async function loadCloudSnapshot(
   let profileRow = existingProfile;
   if (!profileRow) {
     const defaultMetaName =
-      typeof user.user_metadata?.display_name === "string" && user.user_metadata.display_name.trim()
+      typeof user.user_metadata?.display_name === "string" &&
+      user.user_metadata.display_name.trim()
         ? user.user_metadata.display_name.trim().slice(0, 80)
         : null;
     const { data: inserted, error: insertErr } = await userClient
@@ -215,12 +150,12 @@ async function loadCloudSnapshot(
         { onConflict: "id" }
       )
       .select(
-        "id, display_name, email, preferred_town_id, preferred_locale, recent_town_ids, notification_preferences, is_anonymous, explorer_xp, explorer_level, last_synced_at"
+        "id, display_name, email, preferred_town_id, preferred_locale, recent_town_ids, notification_preferences, is_anonymous, explorer_xp, explorer_level, cart_revision, last_synced_at"
       )
       .single();
 
     if (insertErr) {
-      if (isMissingSchemaError(insertErr)) {
+      if (isMissingConsumerSchemaError(insertErr)) {
         return { snapshot: null, schemaReady: false };
       }
       return { snapshot: null, schemaReady: true, errorMessage: insertErr.message };
@@ -235,6 +170,7 @@ async function loadCloudSnapshot(
     recentProductsRes,
     townExplorerRes,
     achievementsRes,
+    engagementRes,
     cartRes,
     cartItemsRes,
   ] = await Promise.all([
@@ -242,12 +178,14 @@ async function loadCloudSnapshot(
       .from("consumer_favourite_merchants")
       .select("merchant_id, outlet_id, town_id, label_hint, saved_at")
       .eq("consumer_id", userId)
+      .is("deleted_at", null)
       .order("saved_at", { ascending: false })
       .limit(MAX_FAVOURITE_MERCHANTS),
     userClient
       .from("consumer_favourite_products")
       .select("item_id, merchant_id, outlet_id, town_id, label_hint, saved_at")
       .eq("consumer_id", userId)
+      .is("deleted_at", null)
       .order("saved_at", { ascending: false })
       .limit(MAX_FAVOURITE_PRODUCTS),
     userClient
@@ -271,9 +209,13 @@ async function loadCloudSnapshot(
       .select("milestone_id, xp_awarded, unlocked_at")
       .eq("consumer_id", userId),
     userClient
+      .from("consumer_engagement_progress")
+      .select("track_type, track_key, town_id, progress_value, target_value, completed_at, metadata")
+      .eq("consumer_id", userId),
+    userClient
       .from("consumer_carts")
       .select(
-        "merchant_id, merchant_name, outlet_id, outlet_name, town_id, catalog_version, fulfillment_modes, delivery_fee_type, delivery_note, contact_channels"
+        "merchant_id, merchant_name, outlet_id, outlet_name, town_id, catalog_version, fulfillment_modes, delivery_fee_type, delivery_note, contact_channels, revision"
       )
       .eq("consumer_id", userId)
       .maybeSingle(),
@@ -292,12 +234,21 @@ async function loadCloudSnapshot(
     recentProductsRes.error,
     townExplorerRes.error,
     achievementsRes.error,
+    engagementRes.error,
     cartRes.error,
     cartItemsRes.error,
   ].filter(Boolean);
 
-  if (errors.some((e) => isMissingSchemaError(e))) {
+  if (errors.some((e) => isMissingConsumerSchemaError(e))) {
     return { snapshot: null, schemaReady: false };
+  }
+
+  if (errors.length > 0) {
+    return {
+      snapshot: null,
+      schemaReady: true,
+      errorMessage: errors[0]?.message || "Unable to load consumer cloud state",
+    };
   }
 
   const personalization: PersonalizationStateV1 = createEmptyPersonalizationState();
@@ -352,20 +303,22 @@ async function loadCloudSnapshot(
   }
   personalization.explorer_by_town = explorerMap;
 
-  const validMilestones = new Set<DiscoveryMilestoneId>([
-    "first_spot",
-    "curious_taster",
-    "local_regular",
-    "neighborhood_pro",
-    "town_hopper",
-    "favourite_curator",
-  ]);
+  // Strictly read server-authoritative achievements from DB (never recompute from untrusted client arrays)
   personalization.unlocked_milestones = (achievementsRes.data || [])
     .map((r) => String(r.milestone_id))
-    .filter((id): id is DiscoveryMilestoneId => validMilestones.has(id as DiscoveryMilestoneId));
+    .filter((id): id is DiscoveryMilestoneId => VALID_MILESTONES.has(id as DiscoveryMilestoneId));
 
-  const progression = computeExplorerProgression(personalization);
-  personalization.unlocked_milestones = progression.unlockedMilestones;
+  const engagementProgress: ConsumerEngagementProgress[] = (engagementRes.data || []).map((r) => ({
+    track_type: String(r.track_type) as ConsumerEngagementProgress["track_type"],
+    track_key: String(r.track_key),
+    town_id: r.town_id ? normalizeTownId(String(r.town_id)) : null,
+    progress_value: Number(r.progress_value || 0),
+    target_value: Number(r.target_value || 1),
+    completed_at: r.completed_at ? String(r.completed_at) : null,
+    metadata: (r.metadata && typeof r.metadata === "object"
+      ? r.metadata
+      : {}) as Record<string, unknown>,
+  }));
 
   let cart: RequestCart | null = null;
   if (cartRes.data && Array.isArray(cartItemsRes.data) && cartItemsRes.data.length > 0) {
@@ -403,7 +356,8 @@ async function loadCloudSnapshot(
   const localeRaw = profileRow.preferred_locale;
   const preferredLocale: Locale =
     localeRaw === "bm" || localeRaw === "zh" ? localeRaw : "en";
-  const preferredTown = safeTownId(profileRow.preferred_town_id);
+  const preferredTown = normalizeTownId(String(profileRow.preferred_town_id || "batu_pahat"));
+
   const profile: ConsumerProfileState = {
     ...createDefaultConsumerProfile(preferredTown, preferredLocale),
     display_name: profileRow.display_name ? String(profileRow.display_name) : null,
@@ -411,12 +365,16 @@ async function loadCloudSnapshot(
     preferred_town_id: preferredTown,
     preferred_locale: preferredLocale,
     recent_town_ids: Array.isArray(profileRow.recent_town_ids)
-      ? profileRow.recent_town_ids.map((id: unknown) => safeTownId(id)).slice(0, 5)
+      ? profileRow.recent_town_ids
+          .map((id: unknown) => normalizeTownId(String(id || "")))
+          .filter(Boolean)
+          .slice(0, 5)
       : [preferredTown],
     notification_preferences: sanitizeNotificationPreferences(profileRow.notification_preferences),
     is_anonymous: isAnonymous,
-    explorer_xp: progression.xp,
-    explorer_level: progression.level,
+    explorer_xp: Math.max(0, Number(profileRow.explorer_xp || 0)),
+    explorer_level: Math.max(1, Number(profileRow.explorer_level || 1)),
+    cart_revision: Math.max(0, Number(profileRow.cart_revision || 0)),
     last_synced_at: profileRow.last_synced_at ? String(profileRow.last_synced_at) : nowIso,
   };
 
@@ -430,6 +388,7 @@ async function loadCloudSnapshot(
       profile,
       personalization,
       cart,
+      engagement_progress: engagementProgress,
       synced_at: nowIso,
     },
   };
@@ -439,7 +398,7 @@ export async function GET(request: NextRequest) {
   const auth = await authenticateConsumerRequest(request);
   if (!auth) {
     return NextResponse.json(
-      { error: "Authentication required" },
+      { error: "Authentication required", code: "AUTH_REQUIRED" },
       { status: 401, headers: { "Cache-Control": "no-store" } }
     );
   }
@@ -451,7 +410,7 @@ export async function GET(request: NextRequest) {
   });
   if (!rate.allowed) {
     return NextResponse.json(
-      { error: "Too many sync requests" },
+      { error: "Too many sync requests", code: "RATE_LIMITED" },
       {
         status: 429,
         headers: {
@@ -460,6 +419,25 @@ export async function GET(request: NextRequest) {
         },
       }
     );
+  }
+
+  // Block stale merged anonymous sessions early on GET as well
+  const serviceClient = createSupabaseServiceClient();
+  if (serviceClient && auth.user.is_anonymous) {
+    const { data: mergedRow } = await serviceClient
+      .from("consumer_merged_accounts")
+      .select("source_consumer_id")
+      .eq("source_consumer_id", auth.user.id)
+      .maybeSingle();
+    if (mergedRow) {
+      return NextResponse.json(
+        {
+          error: "This anonymous session was already merged into a permanent account",
+          code: "CONSUMER_ACCOUNT_MERGED",
+        },
+        { status: 409, headers: { "Cache-Control": "no-store" } }
+      );
+    }
   }
 
   const loaded = await loadCloudSnapshot(auth.userClient, auth.user);
@@ -471,7 +449,7 @@ export async function GET(request: NextRequest) {
   }
   if (!loaded.snapshot) {
     return NextResponse.json(
-      { error: loaded.errorMessage || "Unable to load consumer state" },
+      { error: loaded.errorMessage || "Unable to load consumer state", code: "SYNC_LOAD_FAILED" },
       { status: 503, headers: { "Cache-Control": "no-store" } }
     );
   }
@@ -482,11 +460,20 @@ export async function GET(request: NextRequest) {
   });
 }
 
+/**
+ * Atomic, idempotent, operation-based consumer sync endpoint.
+ * - Rejects destructive whole-table overwrites: every mutation MUST be an explicit operation.
+ * - Dynamically validates every referenced `town_id` against authoritative marketplace config
+ *   and `public.towns` (rejecting unknown towns with 422 instead of silently remapping).
+ * - Verifies exploration & favourite events against real marketplace catalog entities before
+ *   passing `p_verified_events` into the service_role-only `hitown_apply_consumer_sync_batch` RPC.
+ * - Fails closed on every DB/RPC error without acknowledging operations so client retains queue.
+ */
 export async function POST(request: NextRequest) {
   const auth = await authenticateConsumerRequest(request);
   if (!auth) {
     return NextResponse.json(
-      { error: "Authentication required" },
+      { error: "Authentication required", code: "AUTH_REQUIRED" },
       { status: 401, headers: { "Cache-Control": "no-store" } }
     );
   }
@@ -498,7 +485,7 @@ export async function POST(request: NextRequest) {
   });
   if (!rate.allowed) {
     return NextResponse.json(
-      { error: "Too many sync updates" },
+      { error: "Too many sync updates", code: "RATE_LIMITED" },
       {
         status: 429,
         headers: {
@@ -514,7 +501,7 @@ export async function POST(request: NextRequest) {
     json = await request.json();
   } catch {
     return NextResponse.json(
-      { error: "Invalid JSON payload" },
+      { error: "Invalid JSON payload", code: "INVALID_JSON" },
       { status: 400, headers: { "Cache-Control": "no-store" } }
     );
   }
@@ -522,311 +509,351 @@ export async function POST(request: NextRequest) {
   const parsed = syncPostBodySchema.safeParse(json);
   if (!parsed.success) {
     return NextResponse.json(
-      { error: "Invalid sync payload" },
+      { error: "Invalid operation-based sync payload", code: "INVALID_SYNC_PAYLOAD" },
       { status: 400, headers: { "Cache-Control": "no-store" } }
     );
   }
 
-  const body = parsed.data;
-  const userId = auth.user.id;
+  const serviceClient = createSupabaseServiceClient();
+  if (!serviceClient) {
+    return NextResponse.json(
+      { error: "Consumer sync service temporarily unavailable", code: "SERVICE_UNAVAILABLE" },
+      { status: 503, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  const nowIso = new Date().toISOString();
+  const townCache = new Map<string, { valid: boolean; townId: string | null; error?: string }>();
+
+  const validateTown = async (rawTown: unknown) => {
+    const key = typeof rawTown === "string" ? normalizeTownId(rawTown) : "";
+    if (key && townCache.has(key)) {
+      return townCache.get(key)!;
+    }
+    const res = await resolveAuthoritativeTown(rawTown, { serviceClient });
+    if (key) {
+      townCache.set(key, res);
+    }
+    return res;
+  };
+
+  // Validate and normalize every operation before entering the PostgreSQL transaction
+  const normalizedOps: Array<{
+    operation_id: string;
+    op_type: string;
+    client_timestamp: string;
+    payload: Record<string, unknown>;
+    payload_hash: string;
+  }> = [];
+
+  for (const op of parsed.data.operations) {
+    const rawPayload = (op.payload || {}) as Record<string, unknown>;
+    const cleanTs =
+      op.client_timestamp && Number.isFinite(Date.parse(op.client_timestamp))
+        ? op.client_timestamp
+        : nowIso;
+    let normalizedPayload: Record<string, unknown> = {};
+
+    if (op.op_type === "profile_update") {
+      if (rawPayload.display_name !== undefined) {
+        normalizedPayload.display_name =
+          typeof rawPayload.display_name === "string" && rawPayload.display_name.trim()
+            ? rawPayload.display_name.trim().slice(0, 80)
+            : null;
+      }
+      if (rawPayload.preferred_town_id !== undefined) {
+        const tv = await validateTown(rawPayload.preferred_town_id);
+        if (!tv.valid || !tv.townId) {
+          return NextResponse.json(
+            { error: tv.error || "Invalid preferred_town_id", code: "INVALID_TOWN" },
+            { status: 422, headers: { "Cache-Control": "no-store" } }
+          );
+        }
+        normalizedPayload.preferred_town_id = tv.townId;
+      }
+      if (rawPayload.preferred_locale !== undefined) {
+        const loc = rawPayload.preferred_locale;
+        if (loc !== "en" && loc !== "bm" && loc !== "zh") {
+          return NextResponse.json(
+            { error: "Invalid preferred_locale", code: "INVALID_OPERATION" },
+            { status: 400, headers: { "Cache-Control": "no-store" } }
+          );
+        }
+        normalizedPayload.preferred_locale = loc;
+      }
+      if (Array.isArray(rawPayload.recent_town_ids)) {
+        const validRecents: string[] = [];
+        for (const rawTid of rawPayload.recent_town_ids.slice(0, 5)) {
+          const tv = await validateTown(rawTid);
+          if (!tv.valid || !tv.townId) {
+            return NextResponse.json(
+              { error: tv.error || "Invalid recent_town_ids entry", code: "INVALID_TOWN" },
+              { status: 422, headers: { "Cache-Control": "no-store" } }
+            );
+          }
+          if (!validRecents.includes(tv.townId)) {
+            validRecents.push(tv.townId);
+          }
+        }
+        normalizedPayload.recent_town_ids = validRecents;
+      }
+    } else if (op.op_type === "notification_prefs_update") {
+      const sanitized = sanitizeNotificationPreferences(rawPayload);
+      normalizedPayload = { ...sanitized };
+    } else if (op.op_type === "fav_merchant_add" || op.op_type === "fav_merchant_remove") {
+      const merchantId = typeof rawPayload.merchant_id === "string" ? rawPayload.merchant_id.trim() : "";
+      const outletId = typeof rawPayload.outlet_id === "string" ? rawPayload.outlet_id.trim() : "";
+      if (!merchantId || !outletId || merchantId.length > 100 || outletId.length > 100) {
+        return NextResponse.json(
+          { error: `${op.op_type} requires valid merchant_id and outlet_id`, code: "INVALID_OPERATION" },
+          { status: 400, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+      const tv = await validateTown(rawPayload.town_id);
+      if (!tv.valid || !tv.townId) {
+        return NextResponse.json(
+          { error: tv.error || "Invalid town_id", code: "INVALID_TOWN" },
+          { status: 422, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+      normalizedPayload = {
+        merchant_id: merchantId,
+        outlet_id: outletId,
+        town_id: tv.townId,
+        ...(typeof rawPayload.label_hint === "string" && rawPayload.label_hint.trim()
+          ? { label_hint: rawPayload.label_hint.trim().slice(0, 180) }
+          : {}),
+      };
+    } else if (op.op_type === "fav_product_add" || op.op_type === "fav_product_remove") {
+      const itemId = typeof rawPayload.item_id === "string" ? rawPayload.item_id.trim() : "";
+      const outletId = typeof rawPayload.outlet_id === "string" ? rawPayload.outlet_id.trim() : "";
+      const merchantId =
+        typeof rawPayload.merchant_id === "string" && rawPayload.merchant_id.trim()
+          ? rawPayload.merchant_id.trim()
+          : outletId;
+      if (!itemId || !outletId || itemId.length > 100 || outletId.length > 100 || merchantId.length > 100) {
+        return NextResponse.json(
+          { error: `${op.op_type} requires valid item_id and outlet_id`, code: "INVALID_OPERATION" },
+          { status: 400, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+      const tv = await validateTown(rawPayload.town_id);
+      if (!tv.valid || !tv.townId) {
+        return NextResponse.json(
+          { error: tv.error || "Invalid town_id", code: "INVALID_TOWN" },
+          { status: 422, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+      normalizedPayload = {
+        item_id: itemId,
+        merchant_id: merchantId,
+        outlet_id: outletId,
+        town_id: tv.townId,
+        ...(typeof rawPayload.label_hint === "string" && rawPayload.label_hint.trim()
+          ? { label_hint: rawPayload.label_hint.trim().slice(0, 180) }
+          : {}),
+      };
+    } else if (op.op_type === "recent_outlet_add") {
+      const outletId = typeof rawPayload.outlet_id === "string" ? rawPayload.outlet_id.trim() : "";
+      const merchantId =
+        typeof rawPayload.merchant_id === "string" && rawPayload.merchant_id.trim()
+          ? rawPayload.merchant_id.trim()
+          : outletId;
+      if (!outletId || outletId.length > 100 || merchantId.length > 100) {
+        return NextResponse.json(
+          { error: "recent_outlet_add requires valid outlet_id", code: "INVALID_OPERATION" },
+          { status: 400, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+      const tv = await validateTown(rawPayload.town_id);
+      if (!tv.valid || !tv.townId) {
+        return NextResponse.json(
+          { error: tv.error || "Invalid town_id", code: "INVALID_TOWN" },
+          { status: 422, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+      normalizedPayload = {
+        merchant_id: merchantId,
+        outlet_id: outletId,
+        town_id: tv.townId,
+        ...(typeof rawPayload.category_id === "string" && rawPayload.category_id.trim()
+          ? { category_id: rawPayload.category_id.trim().slice(0, 80) }
+          : {}),
+      };
+    } else if (op.op_type === "recent_product_add") {
+      const itemId = typeof rawPayload.item_id === "string" ? rawPayload.item_id.trim() : "";
+      const outletId = typeof rawPayload.outlet_id === "string" ? rawPayload.outlet_id.trim() : "";
+      const merchantId =
+        typeof rawPayload.merchant_id === "string" && rawPayload.merchant_id.trim()
+          ? rawPayload.merchant_id.trim()
+          : outletId;
+      if (!itemId || !outletId || itemId.length > 100 || outletId.length > 100 || merchantId.length > 100) {
+        return NextResponse.json(
+          { error: "recent_product_add requires valid item_id and outlet_id", code: "INVALID_OPERATION" },
+          { status: 400, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+      const tv = await validateTown(rawPayload.town_id);
+      if (!tv.valid || !tv.townId) {
+        return NextResponse.json(
+          { error: tv.error || "Invalid town_id", code: "INVALID_TOWN" },
+          { status: 422, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+      normalizedPayload = {
+        item_id: itemId,
+        merchant_id: merchantId,
+        outlet_id: outletId,
+        town_id: tv.townId,
+        ...(typeof rawPayload.category_id === "string" && rawPayload.category_id.trim()
+          ? { category_id: rawPayload.category_id.trim().slice(0, 80) }
+          : {}),
+      };
+    } else if (op.op_type === "clear_history" || op.op_type === "clear_personalization") {
+      normalizedPayload = {};
+    } else if (op.op_type === "cart_upsert") {
+      const cartCheck = cartSchema.safeParse(rawPayload.cart);
+      if (!cartCheck.success) {
+        return NextResponse.json(
+          { error: "cart_upsert requires a valid cart payload", code: "INVALID_OPERATION" },
+          { status: 400, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+      const tv = await validateTown(cartCheck.data.town_id);
+      if (!tv.valid || !tv.townId) {
+        return NextResponse.json(
+          { error: tv.error || "Invalid cart town_id", code: "INVALID_TOWN" },
+          { status: 422, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+      const expectedRev =
+        typeof rawPayload.expected_revision === "number" &&
+        Number.isInteger(rawPayload.expected_revision) &&
+        rawPayload.expected_revision >= 0
+          ? rawPayload.expected_revision
+          : undefined;
+      normalizedPayload = {
+        cart: { ...cartCheck.data, town_id: tv.townId },
+        ...(expectedRev !== undefined ? { expected_revision: expectedRev } : {}),
+      };
+    } else if (op.op_type === "cart_clear") {
+      const expectedRev =
+        typeof rawPayload.expected_revision === "number" &&
+        Number.isInteger(rawPayload.expected_revision) &&
+        rawPayload.expected_revision >= 0
+          ? rawPayload.expected_revision
+          : undefined;
+      normalizedPayload = {
+        ...(expectedRev !== undefined ? { expected_revision: expectedRev } : {}),
+      };
+    }
+
+    normalizedOps.push({
+      operation_id: op.operation_id,
+      op_type: op.op_type,
+      client_timestamp: cleanTs,
+      payload: normalizedPayload,
+      payload_hash: computeSyncOperationPayloadHash(op.op_type, normalizedPayload),
+    });
+  }
+
+  // Server-authoritative entity verification: ONLY real marketplace entities earn progression
+  const verifiedEvents = await verifyMarketplaceExplorationEvents(
+    normalizedOps as SyncOpInput[]
+  );
+
   const userEmail = auth.user.email ? auth.user.email.toLowerCase() : null;
   const isAnonymous = Boolean(auth.user.is_anonymous);
-  const nowIso = new Date().toISOString();
 
-  // Verify schema readiness and ensure profile row exists
-  const initialCheck = await loadCloudSnapshot(auth.userClient, auth.user);
-  if (!initialCheck.schemaReady) {
+  // Execute atomic PostgreSQL transaction via service_role-only RPC
+  const { data: rpcData, error: rpcError } = await serviceClient.rpc(
+    "hitown_apply_consumer_sync_batch",
+    {
+      p_consumer_id: auth.user.id,
+      p_is_anonymous: isAnonymous,
+      p_email: userEmail,
+      p_operations: normalizedOps,
+      p_verified_events: verifiedEvents,
+    }
+  );
+
+  if (rpcError) {
+    if (isMissingConsumerSchemaError(rpcError)) {
+      return NextResponse.json(
+        { schema_ready: false, message: "Consumer sync hardening migration not yet applied." },
+        { status: 200, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+
+    const msg = rpcError.message || "";
+    if (msg.includes("operation_id_conflict")) {
+      return NextResponse.json(
+        {
+          error: "Sync operation ID was reused with conflicting payload",
+          code: "OPERATION_ID_CONFLICT",
+        },
+        { status: 409, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+
+    if (msg.includes("cart_revision_conflict:")) {
+      const parts = msg.split("cart_revision_conflict:")[1]?.split(":") || [];
+      const currentRev = Number.parseInt(parts[1] || "0", 10);
+      return NextResponse.json(
+        {
+          error: "Cart was updated from another device; refresh required",
+          code: "CART_REVISION_CONFLICT",
+          current_cart_revision: Number.isFinite(currentRev) ? currentRev : 0,
+        },
+        { status: 409, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+
+    if (msg.includes("consumer_account_merged")) {
+      return NextResponse.json(
+        {
+          error: "This anonymous session was already merged into a permanent account",
+          code: "CONSUMER_ACCOUNT_MERGED",
+        },
+        { status: 409, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+
+    // Fail closed: do NOT acknowledge sync on any database failure
+    return NextResponse.json(
+      { error: "Unable to persist consumer sync batch", code: "SYNC_PERSIST_FAILED" },
+      { status: 503, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  const refreshed = await loadCloudSnapshot(auth.userClient, auth.user);
+  if (!refreshed.schemaReady) {
     return NextResponse.json(
       { schema_ready: false, message: "Consumer sync migration not yet applied." },
       { status: 200, headers: { "Cache-Control": "no-store" } }
     );
   }
-
-  // Record deduplicated sync operation IDs (best-effort audit & idempotency tracking)
-  if (body.operations.length > 0) {
-    await auth.userClient.from("consumer_sync_operations").upsert(
-      body.operations.map((op) => ({
-        consumer_id: userId,
-        operation_id: op.operation_id,
-        op_type: op.op_type,
-        client_timestamp: op.client_timestamp || nowIso,
-      })),
-      { onConflict: "consumer_id,operation_id", ignoreDuplicates: true }
-    );
-  }
-
-  // 1. Update consumer profile & stored notification preferences
-  const profilePatch: Record<string, unknown> = {
-    id: userId,
-    is_anonymous: isAnonymous,
-    email: userEmail,
-    last_synced_at: nowIso,
-  };
-  if (body.profile) {
-    if (body.profile.display_name !== undefined) {
-      profilePatch.display_name = body.profile.display_name
-        ? body.profile.display_name.trim().slice(0, 80)
-        : null;
-    }
-    if (body.profile.preferred_town_id) {
-      profilePatch.preferred_town_id = safeTownId(body.profile.preferred_town_id);
-    }
-    if (body.profile.preferred_locale) {
-      profilePatch.preferred_locale = body.profile.preferred_locale;
-    }
-    if (body.profile.recent_town_ids && body.profile.recent_town_ids.length > 0) {
-      profilePatch.recent_town_ids = Array.from(
-        new Set(body.profile.recent_town_ids.map((id) => safeTownId(id)))
-      ).slice(0, 5);
-    }
-    if (body.profile.notification_preferences) {
-      profilePatch.notification_preferences = sanitizeNotificationPreferences(
-        body.profile.notification_preferences
-      );
-    }
-  }
-
-  const { error: profileUpsertErr } = await auth.userClient
-    .from("consumer_profiles")
-    .upsert(profilePatch, { onConflict: "id" });
-
-  if (profileUpsertErr) {
-    if (isMissingSchemaError(profileUpsertErr)) {
-      return NextResponse.json(
-        { schema_ready: false, message: "Consumer sync migration not yet applied." },
-        { status: 200, headers: { "Cache-Control": "no-store" } }
-      );
-    }
-    return NextResponse.json(
-      { error: "Unable to persist consumer profile" },
-      { status: 503, headers: { "Cache-Control": "no-store" } }
-    );
-  }
-
-  // 2. Sync personalization tables (upsert mode replaces removed entries; merge mode unions cleanly)
-  if (body.personalization) {
-    const p = body.personalization;
-    const isUpsertMode = body.mode === "upsert";
-
-    if (p.favourite_merchants) {
-      if (isUpsertMode) {
-        await auth.userClient
-          .from("consumer_favourite_merchants")
-          .delete()
-          .eq("consumer_id", userId);
-      }
-      if (p.favourite_merchants.length > 0) {
-        await auth.userClient.from("consumer_favourite_merchants").upsert(
-          p.favourite_merchants.map((m) => ({
-            consumer_id: userId,
-            merchant_id: m.merchant_id,
-            outlet_id: m.outlet_id,
-            town_id: safeTownId(m.town_id),
-            label_hint: m.label_hint ?? null,
-            saved_at: m.saved_at || nowIso,
-          })),
-          { onConflict: "consumer_id,merchant_id,outlet_id" }
-        );
-      }
-    }
-
-    if (p.favourite_products) {
-      if (isUpsertMode) {
-        await auth.userClient
-          .from("consumer_favourite_products")
-          .delete()
-          .eq("consumer_id", userId);
-      }
-      if (p.favourite_products.length > 0) {
-        await auth.userClient.from("consumer_favourite_products").upsert(
-          p.favourite_products.map((item) => ({
-            consumer_id: userId,
-            item_id: item.item_id,
-            merchant_id: item.merchant_id,
-            outlet_id: item.outlet_id,
-            town_id: safeTownId(item.town_id),
-            label_hint: item.label_hint ?? null,
-            saved_at: item.saved_at || nowIso,
-          })),
-          { onConflict: "consumer_id,outlet_id,item_id" }
-        );
-      }
-    }
-
-    if (p.recent_outlets) {
-      if (isUpsertMode) {
-        await auth.userClient
-          .from("consumer_recent_outlets")
-          .delete()
-          .eq("consumer_id", userId);
-      }
-      if (p.recent_outlets.length > 0) {
-        await auth.userClient.from("consumer_recent_outlets").upsert(
-          p.recent_outlets.map((o) => ({
-            consumer_id: userId,
-            merchant_id: o.merchant_id,
-            outlet_id: o.outlet_id,
-            town_id: safeTownId(o.town_id),
-            category_id: o.category_id ?? null,
-            viewed_at: o.viewed_at || nowIso,
-          })),
-          { onConflict: "consumer_id,outlet_id" }
-        );
-      }
-    }
-
-    if (p.recent_products) {
-      if (isUpsertMode) {
-        await auth.userClient
-          .from("consumer_recent_products")
-          .delete()
-          .eq("consumer_id", userId);
-      }
-      if (p.recent_products.length > 0) {
-        await auth.userClient.from("consumer_recent_products").upsert(
-          p.recent_products.map((item) => ({
-            consumer_id: userId,
-            item_id: item.item_id,
-            merchant_id: item.merchant_id,
-            outlet_id: item.outlet_id,
-            town_id: safeTownId(item.town_id),
-            category_id: item.category_id ?? null,
-            viewed_at: item.viewed_at || nowIso,
-          })),
-          { onConflict: "consumer_id,outlet_id,item_id" }
-        );
-      }
-    }
-
-    if (p.explorer_by_town) {
-      const entries = Object.values(p.explorer_by_town).filter(
-        (rec) => rec.visited_outlet_ids.length > 0 || rec.viewed_item_ids.length > 0
-      );
-      if (isUpsertMode && entries.length === 0) {
-        await auth.userClient
-          .from("consumer_town_explorer")
-          .delete()
-          .eq("consumer_id", userId);
-      } else if (entries.length > 0) {
-        const existingMap = initialCheck.snapshot?.personalization.explorer_by_town || {};
-        await auth.userClient.from("consumer_town_explorer").upsert(
-          entries.map((rec) => {
-            const tid = safeTownId(rec.town_id);
-            const prev = !isUpsertMode ? existingMap[tid] : undefined;
-            return {
-              consumer_id: userId,
-              town_id: tid,
-              visited_outlet_ids: Array.from(
-                new Set([...(prev?.visited_outlet_ids || []), ...rec.visited_outlet_ids])
-              ).slice(0, 200),
-              viewed_item_ids: Array.from(
-                new Set([...(prev?.viewed_item_ids || []), ...rec.viewed_item_ids])
-              ).slice(0, 200),
-              first_explored_at: rec.first_explored_at || prev?.first_explored_at || nowIso,
-              last_explored_at: rec.last_explored_at || nowIso,
-            };
-          }),
-          { onConflict: "consumer_id,town_id" }
-        );
-      }
-    }
-  }
-
-  // 3. Sync single-outlet shopping cart
-  if (body.cart !== undefined) {
-    if (body.cart === null || body.cart.items.length === 0) {
-      if (body.mode === "upsert") {
-        await auth.userClient.from("consumer_carts").delete().eq("consumer_id", userId);
-      }
-    } else {
-      const shouldWriteCart =
-        body.mode === "upsert" || !initialCheck.snapshot?.cart;
-      if (shouldWriteCart) {
-        await auth.userClient.from("consumer_carts").upsert(
-          {
-            consumer_id: userId,
-            merchant_id: body.cart.merchant_id,
-            merchant_name: body.cart.merchant_name,
-            outlet_id: body.cart.outlet_id,
-            outlet_name: body.cart.outlet_name,
-            town_id: safeTownId(body.cart.town_id),
-            catalog_version: body.cart.catalog_version,
-            fulfillment_modes: body.cart.fulfillment_modes,
-            delivery_fee_type: body.cart.delivery_fee_type,
-            delivery_note: body.cart.delivery_note,
-            contact_channels: body.cart.contact_channels,
-          },
-          { onConflict: "consumer_id" }
-        );
-        await auth.userClient.from("consumer_cart_items").delete().eq("consumer_id", userId);
-        await auth.userClient.from("consumer_cart_items").insert(
-          body.cart.items.map((item) => ({
-            consumer_id: userId,
-            cart_line_id: item.cart_line_id,
-            product_id: item.product_id,
-            product_name: item.product_name,
-            image_url: item.image_url,
-            unit_price_sen: item.unit_price_sen,
-            extra_choice_surcharge_sen: item.extra_choice_surcharge_sen,
-            quantity: item.quantity,
-            selected_options: item.selected_options,
-            item_note: item.item_note ?? null,
-          }))
-        );
-      }
-    }
-  }
-
-  // 4. Recompute authoritative Explorer XP, level, and unlocked achievements
-  const refreshed = await loadCloudSnapshot(auth.userClient, auth.user);
   if (!refreshed.snapshot) {
     return NextResponse.json(
-      { error: refreshed.errorMessage || "Unable to refresh synced state" },
+      { error: refreshed.errorMessage || "Unable to refresh synced state", code: "SYNC_LOAD_FAILED" },
       { status: 503, headers: { "Cache-Control": "no-store" } }
     );
   }
 
-  const progression = computeExplorerProgression(refreshed.snapshot.personalization);
-  if (
-    body.mode === "upsert" &&
-    body.operations.some((op) => op.op_type === "clear_personalization")
-  ) {
-    await auth.userClient
-      .from("consumer_achievements")
-      .delete()
-      .eq("consumer_id", userId);
-  }
-  if (progression.unlockedMilestones.length > 0) {
-    await auth.userClient.from("consumer_achievements").upsert(
-      progression.unlockedMilestones.map((milestoneId) => ({
-        consumer_id: userId,
-        milestone_id: milestoneId,
-        xp_awarded: MILESTONE_XP_AWARDS[milestoneId] ?? 0,
-      })),
-      { onConflict: "consumer_id,milestone_id", ignoreDuplicates: true }
-    );
-  }
+  const rpcObj = (rpcData && typeof rpcData === "object" ? rpcData : {}) as Record<string, unknown>;
+  const response: ConsumerSyncBatchResponse = {
+    ...refreshed.snapshot,
+    applied_op_ids: Array.isArray(rpcObj.applied_op_ids)
+      ? rpcObj.applied_op_ids.map(String)
+      : [],
+    duplicate_op_ids: Array.isArray(rpcObj.duplicate_op_ids)
+      ? rpcObj.duplicate_op_ids.map(String)
+      : [],
+    stale_op_ids: Array.isArray(rpcObj.stale_op_ids) ? rpcObj.stale_op_ids.map(String) : [],
+  };
 
-  await auth.userClient
-    .from("consumer_profiles")
-    .update({
-      explorer_xp: progression.xp,
-      explorer_level: progression.level,
-      last_synced_at: nowIso,
-    })
-    .eq("id", userId);
-
-  return NextResponse.json(
-    {
-      ...refreshed.snapshot,
-      profile: {
-        ...refreshed.snapshot.profile,
-        explorer_xp: progression.xp,
-        explorer_level: progression.level,
-        last_synced_at: nowIso,
-      },
-      synced_at: nowIso,
-    },
-    { status: 200, headers: { "Cache-Control": "no-store" } }
-  );
+  return NextResponse.json(response, {
+    status: 200,
+    headers: { "Cache-Control": "no-store" },
+  });
 }

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
+import { isMissingConsumerSchemaError } from "@/lib/consumer-server";
 import { checkSlidingWindowRateLimit } from "@/lib/rate-limit";
 import {
   authenticateConsumerRequest,
@@ -13,17 +14,17 @@ const deleteBodySchema = z.object({
 /**
  * Authenticated consumer self-service account & cloud data deletion.
  * - Requires verified Bearer JWT and explicit `{ confirm_delete: true }`.
- * - Deletes the user's `consumer_profiles` row (cascading all consumer favourites,
- *   recents, cart, town passport, achievements, and sync operations).
- * - Preserves merchant-side `inquiries` records with `consumer_id = NULL` (`ON DELETE SET NULL`)
- *   so active merchant fulfillment & guest tracking tokens remain intact.
- * - Removes the Supabase Auth user record via `service_role`.
+ * - Atomically runs `hitown_delete_consumer_account` via `service_role`, detaching
+ *   merchant `inquiries` (`consumer_id = NULL`) and cascading all consumer rows.
+ * - Removes the Supabase Auth user record via `service_role.auth.admin.deleteUser`.
+ * - Explicitly checks every DB/Auth error and returns retryable 503 on partial failure
+ *   so the user can safely retry without orphaned records.
  */
 export async function DELETE(request: NextRequest) {
   const auth = await authenticateConsumerRequest(request);
   if (!auth) {
     return NextResponse.json(
-      { error: "Authentication required" },
+      { error: "Authentication required", code: "AUTH_REQUIRED" },
       { status: 401, headers: { "Cache-Control": "no-store" } }
     );
   }
@@ -35,7 +36,7 @@ export async function DELETE(request: NextRequest) {
   });
   if (!rate.allowed) {
     return NextResponse.json(
-      { error: "Too many account deletion requests" },
+      { error: "Too many account deletion requests", code: "RATE_LIMITED" },
       {
         status: 429,
         headers: {
@@ -51,7 +52,7 @@ export async function DELETE(request: NextRequest) {
     body = await request.json();
   } catch {
     return NextResponse.json(
-      { error: "Explicit confirmation required" },
+      { error: "Explicit confirmation required", code: "INVALID_JSON" },
       { status: 400, headers: { "Cache-Control": "no-store" } }
     );
   }
@@ -59,33 +60,76 @@ export async function DELETE(request: NextRequest) {
   const parsed = deleteBodySchema.safeParse(body);
   if (!parsed.success) {
     return NextResponse.json(
-      { error: "Explicit confirm_delete: true is required" },
+      { error: "Explicit confirm_delete: true is required", code: "CONFIRMATION_REQUIRED" },
       { status: 400, headers: { "Cache-Control": "no-store" } }
     );
   }
 
-  // Delete consumer profile via user-scoped RLS client first (cascades child consumer tables)
-  await auth.userClient.from("consumer_profiles").delete().eq("id", auth.user.id);
-
-  // Remove Supabase Auth user via server-side service role
   const serviceClient = createSupabaseServiceClient();
   if (!serviceClient) {
     return NextResponse.json(
-      { error: "Account deletion service is temporarily unavailable" },
+      {
+        error: "Account deletion service is temporarily unavailable",
+        code: "SERVICE_UNAVAILABLE",
+        retryable: true,
+      },
       { status: 503, headers: { "Cache-Control": "no-store" } }
     );
   }
 
+  // Step 1: Atomically detach inquiries & delete all consumer rows in PostgreSQL
+  const { data: rpcResult, error: rpcError } = await serviceClient.rpc(
+    "hitown_delete_consumer_account",
+    {
+      p_consumer_id: auth.user.id,
+    }
+  );
+
+  if (rpcError) {
+    if (isMissingConsumerSchemaError(rpcError)) {
+      // Migration 202612030001 not yet applied — fall back safely to explicit RLS delete
+      // and check error explicitly before proceeding to Auth user deletion.
+      const { error: fallbackDelErr } = await auth.userClient
+        .from("consumer_profiles")
+        .delete()
+        .eq("id", auth.user.id);
+      if (fallbackDelErr && !isMissingConsumerSchemaError(fallbackDelErr)) {
+        return NextResponse.json(
+          {
+            error: "Unable to delete consumer profile data",
+            code: "DATA_DELETE_FAILED",
+            retryable: true,
+          },
+          { status: 503, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+    } else {
+      return NextResponse.json(
+        {
+          error: "Unable to delete consumer data right now",
+          code: "DATA_DELETE_FAILED",
+          retryable: true,
+        },
+        { status: 503, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+  }
+
+  // Step 2: Remove Supabase Auth user via service role (treat already-deleted as idempotent)
   const { error: deleteUserErr } = await serviceClient.auth.admin.deleteUser(auth.user.id);
-  if (deleteUserErr) {
+  if (deleteUserErr && !deleteUserErr.message?.toLowerCase().includes("not found")) {
     return NextResponse.json(
-      { error: "Unable to delete account right now" },
-      { status: 500, headers: { "Cache-Control": "no-store" } }
+      {
+        error: "Your saved profile data was removed, but account sign-in deletion needs a retry.",
+        code: "AUTH_DELETE_RETRY_REQUIRED",
+        retryable: true,
+      },
+      { status: 503, headers: { "Cache-Control": "no-store" } }
     );
   }
 
   return NextResponse.json(
-    { deleted: true },
+    { deleted: true, details: rpcResult ?? null },
     { status: 200, headers: { "Cache-Control": "no-store" } }
   );
 }

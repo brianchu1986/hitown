@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
+import { isMissingConsumerSchemaError } from "@/lib/consumer-server";
 import { checkSlidingWindowRateLimit } from "@/lib/rate-limit";
 import {
   authenticateConsumerRequest,
@@ -8,28 +9,33 @@ import {
 } from "@/lib/supabase/server";
 
 const mergeSchema = z.object({
-  source_access_token: z.string().min(20).optional(),
+  source_access_token: z.string().min(20),
 });
 
 /**
  * Atomically merges an anonymous guest Supabase account into a verified permanent account.
  * Security:
  * - Target account MUST be authenticated with a verified non-anonymous Bearer JWT.
- * - Source account MUST prove ownership via its own valid anonymous Supabase JWT (`source_access_token`).
+ * - Source account MUST prove ownership via its own valid anonymous Supabase JWT.
  * - Executes the service_role-only `hitown_merge_consumer_account` RPC only after verifying both JWTs.
+ * - Never returns false 200 success on expired source tokens, conflict, or DB errors.
+ * - Idempotent across retries (`already_merged` -> 200; `already_merged_elsewhere` -> 409).
  */
 export async function POST(request: NextRequest) {
   const targetAuth = await authenticateConsumerRequest(request);
   if (!targetAuth) {
     return NextResponse.json(
-      { error: "Authentication required" },
+      { error: "Authentication required", code: "AUTH_REQUIRED" },
       { status: 401, headers: { "Cache-Control": "no-store" } }
     );
   }
 
   if (targetAuth.user.is_anonymous) {
     return NextResponse.json(
-      { error: "Target account must be a permanent verified account" },
+      {
+        error: "Target account must be a permanent verified account",
+        code: "TARGET_MUST_BE_PERMANENT",
+      },
       { status: 400, headers: { "Cache-Control": "no-store" } }
     );
   }
@@ -41,7 +47,7 @@ export async function POST(request: NextRequest) {
   });
   if (!rate.allowed) {
     return NextResponse.json(
-      { error: "Too many merge attempts" },
+      { error: "Too many merge attempts", code: "RATE_LIMITED" },
       {
         status: 429,
         headers: {
@@ -56,21 +62,24 @@ export async function POST(request: NextRequest) {
   try {
     body = await request.json();
   } catch {
-    body = {};
+    return NextResponse.json(
+      { error: "Invalid JSON payload", code: "INVALID_JSON" },
+      { status: 400, headers: { "Cache-Control": "no-store" } }
+    );
   }
 
   const parsed = mergeSchema.safeParse(body);
-  if (!parsed.success || !parsed.data.source_access_token) {
+  if (!parsed.success) {
     return NextResponse.json(
-      { outcome: "noop_no_source" },
-      { status: 200, headers: { "Cache-Control": "no-store" } }
+      { error: "source_access_token is required", code: "SOURCE_TOKEN_REQUIRED" },
+      { status: 400, headers: { "Cache-Control": "no-store" } }
     );
   }
 
   const sourceClient = createSupabaseUserServerClient(parsed.data.source_access_token);
   if (!sourceClient) {
     return NextResponse.json(
-      { error: "Supabase client not configured" },
+      { error: "Supabase client not configured", code: "SERVICE_UNAVAILABLE" },
       { status: 503, headers: { "Cache-Control": "no-store" } }
     );
   }
@@ -80,14 +89,20 @@ export async function POST(request: NextRequest) {
   );
   if (sourceErr || !sourceData?.user?.id) {
     return NextResponse.json(
-      { outcome: "source_session_expired" },
-      { status: 200, headers: { "Cache-Control": "no-store" } }
+      {
+        error: "Anonymous guest session has expired or is invalid",
+        code: "SOURCE_SESSION_EXPIRED",
+      },
+      { status: 401, headers: { "Cache-Control": "no-store" } }
     );
   }
 
   if (!sourceData.user.is_anonymous) {
     return NextResponse.json(
-      { error: "Only anonymous guest sessions can be merged into a permanent account" },
+      {
+        error: "Only anonymous guest sessions can be merged into a permanent account",
+        code: "SOURCE_NOT_ANONYMOUS",
+      },
       { status: 403, headers: { "Cache-Control": "no-store" } }
     );
   }
@@ -102,7 +117,7 @@ export async function POST(request: NextRequest) {
   const serviceClient = createSupabaseServiceClient();
   if (!serviceClient) {
     return NextResponse.json(
-      { error: "Server merge service unavailable" },
+      { error: "Server merge service unavailable", code: "SERVICE_UNAVAILABLE" },
       { status: 503, headers: { "Cache-Control": "no-store" } }
     );
   }
@@ -116,26 +131,45 @@ export async function POST(request: NextRequest) {
   );
 
   if (rpcError) {
-    // Gracefully surface if migration has not yet been applied
-    if (rpcError.code === "PGRST202" || rpcError.message?.includes("does not exist")) {
+    if (isMissingConsumerSchemaError(rpcError)) {
       return NextResponse.json(
-        { outcome: "schema_not_ready" },
-        { status: 200, headers: { "Cache-Control": "no-store" } }
+        { error: "Consumer merge migration is not yet applied", code: "SCHEMA_NOT_READY" },
+        { status: 503, headers: { "Cache-Control": "no-store" } }
       );
     }
     return NextResponse.json(
-      { error: "Unable to merge guest account" },
-      { status: 500, headers: { "Cache-Control": "no-store" } }
+      { error: "Unable to merge guest account", code: "MERGE_FAILED" },
+      { status: 503, headers: { "Cache-Control": "no-store" } }
     );
   }
 
-  // Cleanly remove the now-merged anonymous auth user so no orphan auth record remains
-  await serviceClient.auth.admin.deleteUser(sourceData.user.id).catch(() => {
-    // Non-fatal: consumer_profiles & child data were already merged & removed
-  });
+  const outcome =
+    rpcResult && typeof rpcResult === "object" && "outcome" in rpcResult
+      ? String((rpcResult as { outcome?: unknown }).outcome || "merged")
+      : "merged";
+
+  if (outcome === "already_merged_elsewhere") {
+    return NextResponse.json(
+      {
+        error: "This guest session was already merged into another account",
+        code: "SOURCE_ALREADY_MERGED_ELSEWHERE",
+      },
+      { status: 409, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  // Cleanly remove the now-merged anonymous Auth user so old JWT cannot be reused
+  const { error: deleteErr } = await serviceClient.auth.admin.deleteUser(sourceData.user.id);
+  const authCleanupPending = Boolean(
+    deleteErr && !deleteErr.message?.toLowerCase().includes("not found")
+  );
 
   return NextResponse.json(
-    { outcome: "merged", details: rpcResult },
+    {
+      outcome,
+      details: rpcResult,
+      ...(authCleanupPending ? { auth_cleanup_pending: true } : {}),
+    },
     { status: 200, headers: { "Cache-Control": "no-store" } }
   );
 }

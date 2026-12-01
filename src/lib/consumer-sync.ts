@@ -19,8 +19,14 @@ import type { Locale, RequestCart } from "@/types/hitown";
 
 export const CONSUMER_PROFILE_STORAGE_KEY = "hitown_consumer_profile_v1";
 export const PENDING_SYNC_QUEUE_STORAGE_KEY = "hitown_pending_sync_v1";
+export const PENDING_SYNC_QUEUE_PREFIX = "hitown_pending_sync_v2:";
 export const ANON_AUTH_GUARD_STORAGE_KEY = "hitown_anon_auth_guard_v1";
 export const CONSUMER_OWNER_STORAGE_KEY = "hitown_consumer_owner_v1";
+
+export function getPendingSyncStorageKey(ownerKey = "guest"): string {
+  const clean = typeof ownerKey === "string" && ownerKey.trim() ? ownerKey.trim() : "guest";
+  return `${PENDING_SYNC_QUEUE_PREFIX}${clean}`;
+}
 
 export const MAX_PENDING_SYNC_OPS = 120;
 export const ANON_AUTH_MAX_ATTEMPTS_PER_WINDOW = 3;
@@ -63,6 +69,7 @@ export interface ConsumerProfileState {
   is_anonymous: boolean;
   explorer_xp: number;
   explorer_level: number;
+  cart_revision: number;
   last_synced_at: string | null;
 }
 
@@ -81,6 +88,7 @@ export function createDefaultConsumerProfile(
     is_anonymous: false,
     explorer_xp: 0,
     explorer_level: 1,
+    cart_revision: 0,
     last_synced_at: null,
   };
 }
@@ -199,6 +207,33 @@ export function recordAnonymousAuthAttempt(
 // ============================================================================
 // Non-Financial Gamification Progression (Explorer XP & Level)
 // ============================================================================
+
+export type EngagementTrackType =
+  | "mission"
+  | "collectible"
+  | "seasonal_challenge"
+  | "minigame";
+
+export type ProgressionEventKind =
+  | "verified_outlet_visit"
+  | "verified_item_view"
+  | "verified_favourite"
+  | "milestone_unlock"
+  | "town_stamp"
+  | "mission_progress"
+  | "collectible_grant"
+  | "seasonal_challenge"
+  | "minigame_completion";
+
+export interface ConsumerEngagementProgress {
+  track_type: EngagementTrackType;
+  track_key: string;
+  town_id: string | null;
+  progress_value: number;
+  target_value: number;
+  completed_at: string | null;
+  metadata: Record<string, unknown>;
+}
 
 export const MILESTONE_XP_AWARDS: Record<DiscoveryMilestoneId, number> = {
   first_spot: 25,
@@ -454,15 +489,34 @@ export function enqueueSyncOperation(
 }
 
 export function loadPendingSyncQueue(
-  storage: StorageLike | null | undefined
+  storage: StorageLike | null | undefined,
+  ownerKey = "guest"
 ): PendingSyncOperation[] {
   if (!storage) return [];
   try {
-    const raw = storage.getItem(PENDING_SYNC_QUEUE_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return compactSyncQueue(parsed as PendingSyncOperation[]);
+    const scopedKey = getPendingSyncStorageKey(ownerKey);
+    const raw = storage.getItem(scopedKey);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      return compactSyncQueue(parsed as PendingSyncOperation[]);
+    }
+    // One-time migration fallback from legacy v1 global key for guest sessions only
+    if (ownerKey === "guest") {
+      const legacyRaw = storage.getItem(PENDING_SYNC_QUEUE_STORAGE_KEY);
+      if (legacyRaw) {
+        const parsed = JSON.parse(legacyRaw);
+        if (Array.isArray(parsed)) {
+          const compacted = compactSyncQueue(parsed as PendingSyncOperation[]);
+          if (compacted.length > 0) {
+            storage.setItem(scopedKey, JSON.stringify(compacted));
+          }
+          storage.removeItem(PENDING_SYNC_QUEUE_STORAGE_KEY);
+          return compacted;
+        }
+      }
+    }
+    return [];
   } catch {
     return [];
   }
@@ -470,26 +524,133 @@ export function loadPendingSyncQueue(
 
 export function savePendingSyncQueue(
   storage: StorageLike | null | undefined,
-  queue: PendingSyncOperation[]
+  queue: PendingSyncOperation[],
+  ownerKey = "guest"
 ): void {
   if (!storage) return;
   try {
+    const scopedKey = getPendingSyncStorageKey(ownerKey);
     const compacted = compactSyncQueue(queue);
     if (compacted.length === 0) {
-      storage.removeItem(PENDING_SYNC_QUEUE_STORAGE_KEY);
+      storage.removeItem(scopedKey);
     } else {
-      storage.setItem(PENDING_SYNC_QUEUE_STORAGE_KEY, JSON.stringify(compacted));
+      storage.setItem(scopedKey, JSON.stringify(compacted));
     }
   } catch {
     // Ignore storage quota errors
   }
 }
 
-export function clearPendingSyncQueue(storage: StorageLike | null | undefined): void {
+export function clearPendingSyncQueue(
+  storage: StorageLike | null | undefined,
+  ownerKey = "guest"
+): void {
   if (!storage) return;
   try {
-    storage.removeItem(PENDING_SYNC_QUEUE_STORAGE_KEY);
+    storage.removeItem(getPendingSyncStorageKey(ownerKey));
+    if (ownerKey === "guest") {
+      storage.removeItem(PENDING_SYNC_QUEUE_STORAGE_KEY);
+    }
   } catch {}
+}
+
+/**
+ * Converts local-only guest data into explicit operation-based sync items
+ * when a purely local guest signs into or creates a cloud account for the
+ * first time. Deliberately NEVER emits operations for `legacy_visited_outlet_ids`,
+ * `explorer_by_town`, or `unlocked_milestones` — all gamification progression is
+ * strictly server-authoritative after verifying real marketplace entities.
+ */
+export function buildGuestUpgradeSyncOperations(params: {
+  personalization: PersonalizationStateV1;
+  profile: ConsumerProfileState;
+  cart: RequestCart | null;
+}): PendingSyncOperation[] {
+  const ops: PendingSyncOperation[] = [];
+  const now = new Date().toISOString();
+
+  ops.push({
+    operation_id: createSyncOperationId(),
+    op_type: "profile_update",
+    client_timestamp: now,
+    payload: {
+      ...(params.profile.display_name ? { display_name: params.profile.display_name } : {}),
+      preferred_town_id: params.profile.preferred_town_id,
+      preferred_locale: params.profile.preferred_locale,
+      recent_town_ids: params.profile.recent_town_ids,
+    },
+  });
+
+  for (const m of params.personalization.favourite_merchants) {
+    ops.push({
+      operation_id: createSyncOperationId(),
+      op_type: "fav_merchant_add",
+      client_timestamp: m.saved_at || now,
+      payload: {
+        merchant_id: m.merchant_id,
+        outlet_id: m.outlet_id,
+        town_id: m.town_id,
+        ...(m.label_hint ? { label_hint: m.label_hint } : {}),
+      },
+    });
+  }
+
+  for (const p of params.personalization.favourite_products) {
+    ops.push({
+      operation_id: createSyncOperationId(),
+      op_type: "fav_product_add",
+      client_timestamp: p.saved_at || now,
+      payload: {
+        item_id: p.item_id,
+        merchant_id: p.merchant_id,
+        outlet_id: p.outlet_id,
+        town_id: p.town_id,
+        ...(p.label_hint ? { label_hint: p.label_hint } : {}),
+      },
+    });
+  }
+
+  for (const o of params.personalization.recent_outlets) {
+    ops.push({
+      operation_id: createSyncOperationId(),
+      op_type: "recent_outlet_add",
+      client_timestamp: o.viewed_at || now,
+      payload: {
+        merchant_id: o.merchant_id,
+        outlet_id: o.outlet_id,
+        town_id: o.town_id,
+        ...(o.category_id ? { category_id: o.category_id } : {}),
+      },
+    });
+  }
+
+  for (const p of params.personalization.recent_products) {
+    ops.push({
+      operation_id: createSyncOperationId(),
+      op_type: "recent_product_add",
+      client_timestamp: p.viewed_at || now,
+      payload: {
+        item_id: p.item_id,
+        merchant_id: p.merchant_id,
+        outlet_id: p.outlet_id,
+        town_id: p.town_id,
+        ...(p.category_id ? { category_id: p.category_id } : {}),
+      },
+    });
+  }
+
+  if (params.cart && params.cart.items.length > 0) {
+    ops.push({
+      operation_id: createSyncOperationId(),
+      op_type: "cart_upsert",
+      client_timestamp: now,
+      payload: {
+        cart: params.cart,
+      },
+    });
+  }
+
+  return compactSyncQueue(ops);
 }
 
 // ============================================================================
@@ -545,6 +706,10 @@ export function loadLocalConsumerProfile(
         typeof obj.explorer_level === "number" && Number.isFinite(obj.explorer_level)
           ? Math.max(1, Math.round(obj.explorer_level))
           : 1,
+      cart_revision:
+        typeof obj.cart_revision === "number" && Number.isFinite(obj.cart_revision)
+          ? Math.max(0, Math.round(obj.cart_revision))
+          : 0,
       last_synced_at:
         typeof obj.last_synced_at === "string" && Number.isFinite(Date.parse(obj.last_synced_at))
           ? obj.last_synced_at
@@ -712,5 +877,12 @@ export interface ConsumerCloudSnapshot {
   profile: ConsumerProfileState;
   personalization: PersonalizationStateV1;
   cart: RequestCart | null;
+  engagement_progress?: ConsumerEngagementProgress[];
   synced_at: string;
+}
+
+export interface ConsumerSyncBatchResponse extends ConsumerCloudSnapshot {
+  applied_op_ids: string[];
+  duplicate_op_ids: string[];
+  stale_op_ids: string[];
 }

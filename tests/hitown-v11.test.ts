@@ -90,10 +90,14 @@ import {
 } from "@/lib/catalog-freshness";
 import {
   ANON_AUTH_MAX_ATTEMPTS_PER_WINDOW,
+  buildGuestUpgradeSyncOperations,
   canAttemptAnonymousAuth,
+  clearPendingSyncQueue,
   compactSyncQueue,
   computeExplorerProgression,
+  createDefaultConsumerProfile,
   enqueueSyncOperation,
+  getPendingSyncStorageKey,
   isLikelyBotUserAgent,
   loadPendingSyncQueue,
   MAX_PENDING_SYNC_OPS,
@@ -102,6 +106,12 @@ import {
   sanitizeNotificationPreferences,
   savePendingSyncQueue,
 } from "@/lib/consumer-sync";
+import {
+  computeSyncOperationPayloadHash,
+  resolveAuthoritativeTown,
+  resolveSafeAuthRedirect,
+  verifyMarketplaceExplorationEvents,
+} from "@/lib/consumer-server";
 import { checkSlidingWindowRateLimit, resetRateLimitsForTests } from "@/lib/rate-limit";
 import { recordRecentTown, requiresCartClearOnTownSwitch } from "@/lib/town-switch";
 import {
@@ -2574,5 +2584,229 @@ describe("HT-M10 Customer Identity, Offline Sync Queue & Gamification", () => {
       assert.ok(a.deleteAccountConfirmTitle.length > 0);
       assert.ok(a.notifPushInactiveNote.length > 0);
     }
+  });
+});
+
+describe("HT-M10B Customer Sync, Auth & Gamification Security Hardening", () => {
+  function makeStorage(): StorageLike & { map: Map<string, string> } {
+    const map = new Map<string, string>();
+    return {
+      map,
+      getItem: (k) => (map.has(k) ? map.get(k)! : null),
+      setItem: (k, v) => void map.set(k, v),
+      removeItem: (k) => void map.delete(k),
+    };
+  }
+
+  it("blocks all open-redirect vectors in auth callback and enforces exact same-origin internal allowlist", () => {
+    const origin = "https://hitown-pwa.brianchu1986.workers.dev";
+    const maliciousTargets = [
+      "//evil.com",
+      "https://evil.com/me",
+      "http://evil.com",
+      "/\\evil.com",
+      "/%5cevil.com",
+      "/%255cevil.com",
+      "/%2f%2fevil.com",
+      "/@evil.com",
+      "/me@evil.com",
+      "javascript:alert(1)",
+      "/me\r\nSet-Cookie: a=b",
+      "/%E0%A4%A", // malformed percent encoding
+      "/api/consumer/sync", // non-allowlisted internal path
+      "/admin",
+      "",
+      null,
+      undefined,
+    ];
+
+    for (const raw of maliciousTargets) {
+      const resolved = resolveSafeAuthRedirect(raw, origin);
+      assert.equal(resolved.origin, origin, `Origin must never leave ${origin} for ${String(raw)}`);
+      assert.equal(resolved.pathname, "/me", `Unsafe target ${String(raw)} must fall back to /me`);
+    }
+
+    // Valid allowlisted routes preserve safe query params on exact same origin
+    const exploreTarget = resolveSafeAuthRedirect("/explore?town=ipoh", origin);
+    assert.equal(exploreTarget.origin, origin);
+    assert.equal(exploreTarget.pathname, "/explore");
+    assert.equal(exploreTarget.searchParams.get("town"), "ipoh");
+
+    const rootTarget = resolveSafeAuthRedirect("/", origin);
+    assert.equal(rootTarget.pathname, "/");
+
+    const trailingSlash = resolveSafeAuthRedirect("/deals/", origin);
+    assert.equal(trailingSlash.pathname, "/deals");
+  });
+
+  it("computes deterministic key-order-invariant payload hashes for operation idempotency & conflict detection", () => {
+    const h1 = computeSyncOperationPayloadHash("fav_merchant_add", {
+      town_id: "batu_pahat",
+      outlet_id: "out_1",
+      merchant_id: "m_1",
+    });
+    const h2 = computeSyncOperationPayloadHash("fav_merchant_add", {
+      merchant_id: "m_1",
+      town_id: "batu_pahat",
+      outlet_id: "out_1",
+    });
+    const hDifferentPayload = computeSyncOperationPayloadHash("fav_merchant_add", {
+      merchant_id: "m_2",
+      town_id: "batu_pahat",
+      outlet_id: "out_1",
+    });
+    const hDifferentOp = computeSyncOperationPayloadHash("fav_merchant_remove", {
+      merchant_id: "m_1",
+      town_id: "batu_pahat",
+      outlet_id: "out_1",
+    });
+
+    assert.equal(h1, h2);
+    assert.notEqual(h1, hDifferentPayload);
+    assert.notEqual(h1, hDifferentOp);
+  });
+
+  it("validates towns dynamically from authoritative config without silently remapping unknown towns to batu_pahat", async () => {
+    const dynamicTown = {
+      id: "segamat_baru",
+      slug: "segamat-baru",
+      name: { en: "Segamat Baru", bm: "Segamat Baru", zh: "昔加末新区" },
+      state: "Johor",
+      state_code: "JHR",
+      status: "active" as const,
+      is_active: true,
+      is_coming_soon: false,
+      sort_order: 88,
+    };
+
+    const accepted = await resolveAuthoritativeTown("segamat_baru", {
+      getTownsFromConfig: async () => [...BASELINE_MALAYSIA_TOWNS, dynamicTown],
+    });
+    assert.equal(accepted.valid, true);
+    assert.equal(accepted.townId, "segamat_baru");
+
+    const rejected = await resolveAuthoritativeTown("atlantis_fake_town", {
+      getTownsFromConfig: async () => [...BASELINE_MALAYSIA_TOWNS, dynamicTown],
+    });
+    assert.equal(rejected.valid, false);
+    assert.equal(rejected.townId, null);
+    assert.notEqual(rejected.townId, "batu_pahat");
+  });
+
+  it("grants verified gamification events ONLY for real marketplace catalog entities and blocks fabricated or legacy localStorage IDs", async () => {
+    const realMerchant = SEED_MERCHANTS[0];
+    const realOutlet = SEED_OUTLETS.find((o) => o.merchant_id === realMerchant.id)!;
+    const realProduct = SEED_PRODUCTS.find((p) => p.outlet_id === realOutlet.id)!;
+
+    const fakeAndRealOps = [
+      // Fabricated IDs MUST produce ZERO verified events
+      {
+        operation_id: "op_fake_visit",
+        op_type: "recent_outlet_add",
+        client_timestamp: "2026-12-03T01:00:00Z",
+        payload: { merchant_id: "fake_merchant", outlet_id: "fake_outlet_999", town_id: "batu_pahat" },
+      },
+      {
+        operation_id: "op_fake_fav",
+        op_type: "fav_product_add",
+        client_timestamp: "2026-12-03T01:01:00Z",
+        payload: { item_id: "fake_item_999", merchant_id: realMerchant.id, outlet_id: realOutlet.id, town_id: "batu_pahat" },
+      },
+      // Real catalog entities MUST produce verified events
+      {
+        operation_id: "op_real_visit",
+        op_type: "recent_outlet_add",
+        client_timestamp: "2026-12-03T01:02:00Z",
+        payload: { merchant_id: realMerchant.id, outlet_id: realOutlet.id, town_id: "batu_pahat" },
+      },
+      {
+        operation_id: "op_real_item",
+        op_type: "recent_product_add",
+        client_timestamp: "2026-12-03T01:03:00Z",
+        payload: { item_id: realProduct.id, merchant_id: realMerchant.id, outlet_id: realOutlet.id, town_id: "batu_pahat" },
+      },
+      {
+        operation_id: "op_real_fav_m",
+        op_type: "fav_merchant_add",
+        client_timestamp: "2026-12-03T01:04:00Z",
+        payload: { merchant_id: realMerchant.id, outlet_id: realOutlet.id, town_id: "batu_pahat" },
+      },
+    ];
+
+    const verified = await verifyMarketplaceExplorationEvents(fakeAndRealOps, {
+      getTownCatalog: async () => ({
+        merchantCards: [
+          {
+            merchant: realMerchant,
+            outlet: realOutlet,
+            product_count: 1,
+            highlight_price_sen: realProduct.price_sen,
+          },
+        ],
+        products: [
+          {
+            ...realProduct,
+            merchant_name: realMerchant.merchant_name,
+            outlet_name: realOutlet.outlet_name,
+            area_label: realOutlet.area_label,
+            fulfillment_modes: realOutlet.fulfillment_modes,
+            is_open: true,
+            accepting_inquiries: true,
+            catalog_version: "v1",
+          },
+        ],
+      }),
+    });
+
+    assert.equal(verified.length, 3);
+    assert.equal(verified.some((v) => v.outlet_id === "fake_outlet_999"), false);
+    assert.equal(verified.some((v) => v.item_id === "fake_item_999"), false);
+    assert.equal(verified.some((v) => v.event_kind === "verified_outlet_visit" && v.outlet_id === realOutlet.id), true);
+    assert.equal(verified.some((v) => v.event_kind === "verified_item_view" && v.item_id === realProduct.id), true);
+    assert.equal(verified.some((v) => v.event_kind === "verified_favourite" && v.merchant_id === realMerchant.id), true);
+
+    // Guest upgrade operation builder MUST NOT convert legacy_visited_outlet_ids into verified operations
+    const guestState = createEmptyPersonalizationState();
+    guestState.legacy_visited_outlet_ids = ["legacy_outlet_a", "legacy_outlet_b"];
+    const upgradeOps = buildGuestUpgradeSyncOperations({
+      personalization: guestState,
+      profile: createDefaultConsumerProfile("batu_pahat", "en"),
+      cart: null,
+    });
+    assert.equal(
+      upgradeOps.some((op) => JSON.stringify(op).includes("legacy_outlet_a")),
+      false,
+      "Legacy localStorage outlet history must never be promoted into sync operations"
+    );
+  });
+
+  it("isolates offline pending sync queues per identity so User A ops never leak to User B and never get discarded on sign-out", () => {
+    const storage = makeStorage();
+    assert.notEqual(getPendingSyncStorageKey("user_a"), getPendingSyncStorageKey("user_b"));
+    assert.notEqual(getPendingSyncStorageKey("user_a"), getPendingSyncStorageKey("guest"));
+
+    // User A queues an offline favourite before signing out
+    const userAOps = enqueueSyncOperation([], {
+      op_type: "fav_merchant_add",
+      payload: { merchant_id: "m_a", outlet_id: "out_a", town_id: "batu_pahat" },
+    });
+    savePendingSyncQueue(storage, userAOps, "user_a");
+
+    // User B signs in on the same device -> sees 0 of User A's ops
+    const userBOpsInitial = loadPendingSyncQueue(storage, "user_b");
+    assert.equal(userBOpsInitial.length, 0);
+
+    // User B queues their own offline op and clears their queue on sync
+    const userBOps = enqueueSyncOperation([], {
+      op_type: "fav_merchant_add",
+      payload: { merchant_id: "m_b", outlet_id: "out_b", town_id: "ipoh" },
+    });
+    savePendingSyncQueue(storage, userBOps, "user_b");
+    clearPendingSyncQueue(storage, "user_b");
+
+    // User A signs back in later -> User A's unsynchronized offline queue is still safely preserved!
+    const userARestored = loadPendingSyncQueue(storage, "user_a");
+    assert.equal(userARestored.length, 1);
+    assert.equal(userARestored[0].payload?.merchant_id, "m_a");
   });
 });
