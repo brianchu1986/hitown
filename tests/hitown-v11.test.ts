@@ -2922,7 +2922,20 @@ describe("HT-M10C Turnstile Verification, Bounded Rate Limits & Legacy Isolation
     assert.deepEqual(authSummary.unlockedMilestones, []);
 
     for (const locale of ["en", "bm", "zh"] as const) {
-      assert.ok(DICTIONARIES[locale].account.errorCaptchaRequired.length > 0);
+      const a = DICTIONARIES[locale].account;
+      assert.ok(a.errorCaptchaRequired.length > 0);
+      assert.ok(a.errorCaptchaExpired.length > 0);
+      assert.ok(a.errorCaptchaFailed.length > 0);
+      assert.ok(a.retryCaptchaCta.length > 0);
+      assert.ok(a.enableGuestSyncCta.length > 0);
+      assert.ok(a.enableGuestSyncConfirmCta.length > 0);
+      assert.ok(a.enableGuestSyncTitle.length > 0);
+      assert.ok(a.enableGuestSyncBody.length > 0);
+      assert.ok(a.guestRecoveryWarning.length > 0);
+      assert.ok(a.guestSyncSuccessNotice.length > 0);
+      assert.ok(a.guestSyncOfflineError.length > 0);
+      assert.ok(a.guestSyncUnavailableError.length > 0);
+      assert.ok(a.guestSyncRateLimitedError.length > 0);
     }
   });
 });

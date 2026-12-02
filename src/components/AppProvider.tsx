@@ -227,6 +227,17 @@ interface AppContextValue {
     notificationPreferences?: Partial<ConsumerNotificationPreferences>;
   }) => void;
   syncNow: () => Promise<boolean>;
+  enableGuestCloudSync: (captchaToken?: string) => Promise<{
+    ok: boolean;
+    outcome:
+      | "synced"
+      | "pending_offline"
+      | "disabled"
+      | "rate_limited"
+      | "captcha_required"
+      | "error";
+    error?: string;
+  }>;
   signUpWithEmail: (params: {
     email: string;
     password: string;
@@ -757,20 +768,34 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [applyCloudSnapshot, bumpSessionEpoch]
   );
 
-  // Lazy anonymous Supabase Auth sign-in (ONLY when a real human triggers a syncable action;
-  // NEVER on passive page loads, bots/crawlers, when Turnstile requires a human token that
-  // hasn't been provided yet, or when Supabase Anonymous Sign-Ins are disabled).
+  const lastAnonAuthErrorRef = useRef<{
+    reason: "disabled" | "rate_limited" | "captcha_required" | "offline" | "error";
+    message?: string;
+  } | null>(null);
+
+  // Lazy anonymous Supabase Auth sign-in (ONLY when a real human triggers a syncable action
+  // or explicitly enables Guest Cloud Sync; NEVER on passive page loads, bots/crawlers, when
+  // Turnstile requires a fresh human token that hasn't been provided yet, or when disabled).
   const ensureLazyAnonymousSession = useCallback(
-    async (captchaToken?: string): Promise<string | null> => {
+    async (
+      captchaToken?: string,
+      options?: { explicitUserAction?: boolean }
+    ): Promise<string | null> => {
+      lastAnonAuthErrorRef.current = null;
       if (accessTokenRef.current) return accessTokenRef.current;
       if (typeof window === "undefined" || (typeof navigator !== "undefined" && !navigator.onLine)) {
+        lastAnonAuthErrorRef.current = { reason: "offline" };
         return null;
       }
-      if (!schemaReadyRef.current) return null;
+      if (!schemaReadyRef.current) {
+        lastAnonAuthErrorRef.current = { reason: "disabled" };
+        return null;
+      }
 
-      // When Cloudflare Turnstile is configured, avoid unverified background anonymous sign-in
-      // without a fresh captchaToken (prevents burning Supabase Auth CAPTCHA/rate-limit quotas).
+      // When Cloudflare Turnstile is configured, NEVER fire an anonymous sign-in without a
+      // fresh single-use captchaToken (prevents burning Supabase Auth CAPTCHA/rate-limit quotas).
       if (isTurnstileConfigured() && !captchaToken) {
+        lastAnonAuthErrorRef.current = { reason: "captcha_required" };
         return null;
       }
 
@@ -778,11 +803,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         userAgent: typeof navigator !== "undefined" ? navigator.userAgent : null,
       });
       if (!guard.allowed) {
-        return null;
+        // Explicit user tap on "Enable Cloud Sync" may retry if provider_disabled backoff was cached earlier,
+        // while still strictly honoring bot & rate-limit guards.
+        if (!(options?.explicitUserAction && guard.reason === "provider_disabled")) {
+          lastAnonAuthErrorRef.current = {
+            reason: guard.reason === "rate_limited" ? "rate_limited" : "disabled",
+          };
+          return null;
+        }
       }
 
       const supabase = await loadSupabaseBrowserClient();
-      if (!supabase) return null;
+      if (!supabase) {
+        lastAnonAuthErrorRef.current = { reason: "error" };
+        return null;
+      }
 
       if (anonInitInFlightRef.current) {
         return anonInitInFlightRef.current;
@@ -794,49 +829,77 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           const { data, error } = await supabase.auth.signInAnonymously(
             captchaToken ? { options: { captchaToken } } : undefined
           );
-        if (sessionEpochRef.current !== epoch) {
+          if (sessionEpochRef.current !== epoch) {
+            return null;
+          }
+          if (error || !data.session?.access_token || !data.user) {
+            const msg = (error?.message || "").toLowerCase();
+            const code = (error as { code?: string } | null)?.code || "";
+            const disabled =
+              code === "anonymous_provider_disabled" ||
+              msg.includes("anonymous sign-ins are disabled");
+            const captchaErr = msg.includes("captcha") || code.includes("captcha");
+            const rateErr =
+              code === "over_request_rate_limit" ||
+              msg.includes("rate limit") ||
+              (error as { status?: number } | null)?.status === 429;
+            recordAnonymousAuthAttempt(window.localStorage, { providerDisabled: disabled });
+            lastAnonAuthErrorRef.current = {
+              reason: disabled
+                ? "disabled"
+                : captchaErr
+                ? "captcha_required"
+                : rateErr
+                ? "rate_limited"
+                : "error",
+              message: error?.message,
+            };
+            return null;
+          }
+          recordAnonymousAuthAttempt(window.localStorage);
+          accessTokenRef.current = data.session.access_token;
+          const nextUser = {
+            id: data.user.id,
+            email: data.user.email ?? null,
+            isAnonymous: Boolean(data.user.is_anonymous),
+          };
+          authUserRef.current = nextUser;
+          setAuthUser(nextUser);
+          syncedUserIdRef.current = nextUser.id;
+          // Convert eligible local guest data (excluding legacy localStorage history) + pending guest queue
+          // into this new anonymous user's isolated operation queue.
+          const guestUpgradeOps = buildGuestUpgradeSyncOperations({
+            personalization: personalizationRef.current,
+            profile: consumerProfileRef.current,
+            cart: cartRef.current,
+          });
+          const mergedOps = compactSyncQueue([
+            ...guestUpgradeOps,
+            ...pendingSyncOpsRef.current,
+          ]);
+          clearPendingSyncQueue(window.localStorage, "guest");
+          queueOwnerRef.current = nextUser.id;
+          pendingSyncOpsRef.current = mergedOps;
+          setPendingSyncOps(mergedOps);
+          savePendingSyncQueue(window.localStorage, mergedOps, nextUser.id);
+          try {
+            window.localStorage.setItem(CONSUMER_OWNER_STORAGE_KEY, nextUser.id);
+          } catch {}
+          return data.session.access_token;
+        } catch {
+          recordAnonymousAuthAttempt(window.localStorage);
+          lastAnonAuthErrorRef.current = { reason: "error" };
           return null;
+        } finally {
+          anonInitInFlightRef.current = null;
         }
-        if (error || !data.session?.access_token || !data.user) {
-          const msg = (error?.message || "").toLowerCase();
-          const code = (error as { code?: string } | null)?.code || "";
-          const disabled =
-            code === "anonymous_provider_disabled" ||
-            msg.includes("anonymous sign-ins are disabled") ||
-            msg.includes("anonymous");
-          recordAnonymousAuthAttempt(window.localStorage, { providerDisabled: disabled });
-          return null;
-        }
-        recordAnonymousAuthAttempt(window.localStorage);
-        accessTokenRef.current = data.session.access_token;
-        const nextUser = {
-          id: data.user.id,
-          email: data.user.email ?? null,
-          isAnonymous: Boolean(data.user.is_anonymous),
-        };
-        authUserRef.current = nextUser;
-        setAuthUser(nextUser);
-        syncedUserIdRef.current = nextUser.id;
-        // Transfer current guest queue cleanly to this new anonymous user's scoped key
-        const guestOps = [...pendingSyncOpsRef.current];
-        clearPendingSyncQueue(window.localStorage, "guest");
-        queueOwnerRef.current = nextUser.id;
-        savePendingSyncQueue(window.localStorage, guestOps, nextUser.id);
-        try {
-          window.localStorage.setItem(CONSUMER_OWNER_STORAGE_KEY, nextUser.id);
-        } catch {}
-        return data.session.access_token;
-      } catch {
-        recordAnonymousAuthAttempt(window.localStorage);
-        return null;
-      } finally {
-        anonInitInFlightRef.current = null;
-      }
-    })();
+      })();
 
-    anonInitInFlightRef.current = promise;
-    return promise;
-  }, []);
+      anonInitInFlightRef.current = promise;
+      return promise;
+    },
+    []
+  );
 
   const scheduleSyncFlush = useCallback(
     (triggerLazyAnon = true) => {
@@ -1873,6 +1936,67 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return flushSyncQueue({ tokenOverride: token, forceEvenIfEmpty: true });
   }, [ensureLazyAnonymousSession, flushSyncQueue]);
 
+  const enableGuestCloudSync = useCallback(
+    async (
+      captchaToken?: string
+    ): Promise<{
+      ok: boolean;
+      outcome:
+        | "synced"
+        | "pending_offline"
+        | "disabled"
+        | "rate_limited"
+        | "captcha_required"
+        | "error";
+      error?: string;
+    }> => {
+      const a = DICTIONARIES[locale].account;
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        setSyncStatus("offline");
+        return { ok: false, outcome: "pending_offline", error: a.guestSyncOfflineError };
+      }
+      if (isTurnstileConfigured() && !captchaToken) {
+        return { ok: false, outcome: "captcha_required", error: a.errorCaptchaRequired };
+      }
+
+      const token = await ensureLazyAnonymousSession(captchaToken, { explicitUserAction: true });
+      if (!token) {
+        const err = lastAnonAuthErrorRef.current;
+        if (err?.reason === "offline") {
+          return { ok: false, outcome: "pending_offline", error: a.guestSyncOfflineError };
+        }
+        if (err?.reason === "captcha_required") {
+          return {
+            ok: false,
+            outcome: "captcha_required",
+            error: err.message || a.errorCaptchaRequired,
+          };
+        }
+        if (err?.reason === "rate_limited") {
+          return { ok: false, outcome: "rate_limited", error: a.guestSyncRateLimitedError };
+        }
+        if (err?.reason === "disabled") {
+          return { ok: false, outcome: "disabled", error: a.guestSyncUnavailableError };
+        }
+        return { ok: false, outcome: "error", error: err?.message || a.errorGeneric };
+      }
+
+      const flushed = await flushSyncQueue({
+        tokenOverride: token,
+        expectedUserId: authUserRef.current?.id ?? undefined,
+        forceEvenIfEmpty: true,
+      });
+      if (!flushed) {
+        if (typeof navigator !== "undefined" && !navigator.onLine) {
+          return { ok: false, outcome: "pending_offline", error: a.guestSyncOfflineError };
+        }
+        return { ok: false, outcome: "error", error: a.errorGeneric };
+      }
+      return { ok: true, outcome: "synced" };
+    },
+    [ensureLazyAnonymousSession, flushSyncQueue, locale]
+  );
+
   const signUpWithEmail = useCallback(
     async (params: {
       email: string;
@@ -2289,6 +2413,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       isPasswordRecovery,
       updateConsumerProfile,
       syncNow,
+      enableGuestCloudSync,
       signUpWithEmail,
       signInWithEmail,
       sendMagicLink,
@@ -2357,6 +2482,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       isPasswordRecovery,
       updateConsumerProfile,
       syncNow,
+      enableGuestCloudSync,
       signUpWithEmail,
       signInWithEmail,
       sendMagicLink,

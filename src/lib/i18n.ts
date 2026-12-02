@@ -480,6 +480,18 @@ export interface Dictionary {
     errorInvalidEmail: string;
     errorShortPassword: string;
     errorCaptchaRequired: string;
+    errorCaptchaExpired: string;
+    errorCaptchaFailed: string;
+    retryCaptchaCta: string;
+    enableGuestSyncCta: string;
+    enableGuestSyncConfirmCta: string;
+    enableGuestSyncTitle: string;
+    enableGuestSyncBody: string;
+    guestRecoveryWarning: string;
+    guestSyncSuccessNotice: string;
+    guestSyncOfflineError: string;
+    guestSyncUnavailableError: string;
+    guestSyncRateLimitedError: string;
     errorGeneric: string;
     lastSyncedLabel: (time: string) => string;
   };
@@ -1101,6 +1113,18 @@ const en: Dictionary = {
     errorInvalidEmail: "Please enter a valid email address.",
     errorShortPassword: "Please use a password with at least 8 characters.",
     errorCaptchaRequired: "Please complete the quick security verification first.",
+    errorCaptchaExpired: "Security verification expired. Please complete it again.",
+    errorCaptchaFailed: "Security verification could not load. Check your connection and retry.",
+    retryCaptchaCta: "Retry",
+    enableGuestSyncCta: "Enable Cloud Sync",
+    enableGuestSyncConfirmCta: "Start Guest Cloud Sync",
+    enableGuestSyncTitle: "Sync as Guest without an email",
+    enableGuestSyncBody: "Back up your saved shops, cart, preferences, and verified Explorer progress to the cloud right now.",
+    guestRecoveryWarning: "Guest cloud sync is tied to this browser. Clearing browser storage/data may prevent recovery unless you upgrade to a verified email account.",
+    guestSyncSuccessNotice: "Guest cloud sync is active and your saved Hi!Town data is synced.",
+    guestSyncOfflineError: "You're offline. Your items stay saved on this device and can sync once you're back online.",
+    guestSyncUnavailableError: "Guest cloud sync is not enabled on this server yet. Sign in with email to sync across devices.",
+    guestSyncRateLimitedError: "Too many sync activation attempts. Please wait a few minutes or sign in with email.",
     errorGeneric: "Could not complete request right now. Please try again.",
     lastSyncedLabel: (time) => `Last synced ${time}`,
   },
@@ -1817,6 +1841,18 @@ const bm: Dictionary = {
     errorInvalidEmail: "Sila masukkan alamat e-mel yang sah.",
     errorShortPassword: "Sila guna kata laluan sekurang-kurangnya 8 aksara.",
     errorCaptchaRequired: "Sila lengkapkan pengesahan keselamatan ringkas dahulu.",
+    errorCaptchaExpired: "Pengesahan keselamatan telah tamat tempoh. Sila cuba lagi.",
+    errorCaptchaFailed: "Pengesahan keselamatan gagal dimuatkan. Semak sambungan anda dan cuba lagi.",
+    retryCaptchaCta: "Cuba lagi",
+    enableGuestSyncCta: "Aktifkan Segerak Awan",
+    enableGuestSyncConfirmCta: "Mula Segerak Awan Tetamu",
+    enableGuestSyncTitle: "Segerak sebagai Tetamu tanpa e-mel",
+    enableGuestSyncBody: "Sandarkan kedai disimpan, troli, pilihan dan kemajuan Peneroka yang disahkan ke awan sekarang.",
+    guestRecoveryWarning: "Segerak awan tetamu terikat pada pelayar ini. Memadam data pelayar mungkin menghalang pemulihan melainkan anda menaik taraf ke akaun e-mel yang disahkan.",
+    guestSyncSuccessNotice: "Segerak awan tetamu aktif dan data Hi!Town anda telah disegerakkan.",
+    guestSyncOfflineError: "Anda sedang luar talian. Item anda kekal disimpan pada peranti ini dan boleh disegerak apabila dalam talian.",
+    guestSyncUnavailableError: "Segerak awan tetamu belum diaktifkan pada pelayan ini. Log masuk dengan e-mel untuk segerak merentas peranti.",
+    guestSyncRateLimitedError: "Terlalu banyak percubaan. Sila tunggu beberapa minit atau log masuk dengan e-mel.",
     errorGeneric: "Tidak dapat melengkapkan permintaan sekarang. Sila cuba lagi.",
     lastSyncedLabel: (time) => `Terakhir disegerak ${time}`,
   },
@@ -2501,6 +2537,18 @@ const zh: Dictionary = {
     errorInvalidEmail: "请输入有效的电子邮箱地址。",
     errorShortPassword: "密码长度需至少 8 位字符。",
     errorCaptchaRequired: "请先完成安全验证后再继续。",
+    errorCaptchaExpired: "安全验证已过期，请重新完成验证。",
+    errorCaptchaFailed: "安全验证加载失败，请检查网络后重试。",
+    retryCaptchaCta: "重试",
+    enableGuestSyncCta: "开启云端同步",
+    enableGuestSyncConfirmCta: "立即开启访客云端同步",
+    enableGuestSyncTitle: "无需邮箱即可访客云端同步",
+    enableGuestSyncBody: "立即将您的收藏店铺、咨询清单、偏好设置与已验证的探索进度备份至云端。",
+    guestRecoveryWarning: "访客云端同步仅绑定当前浏览器；若清除浏览器存储数据，未升级为已验证邮箱账号前可能无法找回。",
+    guestSyncSuccessNotice: "访客云端同步已开启，您的 Hi!Town 数据已同步。",
+    guestSyncOfflineError: "当前处于离线状态。您的数据已保存在本机，联网后可自动同步。",
+    guestSyncUnavailableError: "服务器暂未开启访客云端同步，请使用邮箱登录以跨设备同步。",
+    guestSyncRateLimitedError: "操作过于频繁，请稍候几分钟或直接使用邮箱登录。",
     errorGeneric: "暂时无法完成请求，请稍后再试。",
     lastSyncedLabel: (time) => `上次同步 ${time}`,
   },

@@ -33,6 +33,7 @@ export function AccountSyncSection() {
     isPasswordRecovery,
     updateConsumerProfile,
     syncNow,
+    enableGuestCloudSync,
     signUpWithEmail,
     signInWithEmail,
     sendMagicLink,
@@ -44,6 +45,7 @@ export function AccountSyncSection() {
 
   const a = t.account;
   const [authPanelOpen, setAuthPanelOpen] = useState(false);
+  const [guestSyncPanelOpen, setGuestSyncPanelOpen] = useState(false);
   const [authTab, setAuthTab] = useState<AuthTab>("signin");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -55,6 +57,8 @@ export function AccountSyncSection() {
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [captchaToken, setCaptchaToken] = useState<string | null>(null);
   const [turnstileResetKey, setTurnstileResetKey] = useState(0);
+  const [guestCaptchaToken, setGuestCaptchaToken] = useState<string | null>(null);
+  const [guestTurnstileResetKey, setGuestTurnstileResetKey] = useState(0);
   const turnstileEnabled = isTurnstileConfigured();
 
   useEffect(() => {
@@ -70,6 +74,28 @@ export function AccountSyncSection() {
   }, [a.authConfirmedNotice]);
 
   const validateEmail = (val: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(val.trim());
+
+  const handleEnableGuestCloudSync = async () => {
+    setErrorMsg(null);
+    setNotice(null);
+    if (turnstileEnabled && !guestCaptchaToken) {
+      setErrorMsg(a.errorCaptchaRequired);
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await enableGuestCloudSync(guestCaptchaToken ?? undefined);
+      if (res.ok) {
+        setNotice(a.guestSyncSuccessNotice);
+        setGuestSyncPanelOpen(false);
+      } else {
+        setErrorMsg(res.error || a.errorGeneric);
+      }
+    } finally {
+      setBusy(false);
+      if (turnstileEnabled) setGuestTurnstileResetKey((k) => k + 1);
+    }
+  };
 
   const handleSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -474,6 +500,7 @@ export function AccountSyncSection() {
               type="button"
               onClick={() => {
                 setAuthPanelOpen((prev) => !prev);
+                setGuestSyncPanelOpen(false);
                 setErrorMsg(null);
                 setNotice(null);
                 if (authMode === "guest_anonymous") setAuthTab("signup");
@@ -490,7 +517,24 @@ export function AccountSyncSection() {
               </span>
             </button>
 
-            {pendingSyncCount > 0 && (
+            {authMode === "guest_local" && (
+              <button
+                type="button"
+                onClick={() => {
+                  setGuestSyncPanelOpen((prev) => !prev);
+                  setAuthPanelOpen(false);
+                  setErrorMsg(null);
+                  setNotice(null);
+                  setGuestCaptchaToken(null);
+                }}
+                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-2xl border border-[#003D2B]/15 bg-[#E8F3EC] px-3.5 py-2 text-xs font-extrabold text-[#003D2B] active:scale-95 transition-transform"
+              >
+                <Cloud className="h-3.5 w-3.5 text-[#003D2B]" />
+                <span>{guestSyncPanelOpen ? a.closeAuthCta : a.enableGuestSyncCta}</span>
+              </button>
+            )}
+
+            {authMode === "guest_anonymous" && pendingSyncCount > 0 && (
               <button
                 type="button"
                 onClick={() => void syncNow()}
@@ -501,6 +545,50 @@ export function AccountSyncSection() {
               </button>
             )}
           </div>
+
+          {authMode === "guest_anonymous" && (
+            <p className="rounded-xl bg-[#FFF7E8] border border-[#FF6500]/20 px-3 py-2 text-[11px] font-medium text-[#667085] leading-relaxed">
+              {a.guestRecoveryWarning}
+            </p>
+          )}
+
+          {authMode === "guest_local" && guestSyncPanelOpen && (
+            <div className="rounded-2xl bg-[#FFF7E8]/80 border border-[#003D2B]/12 p-3.5 space-y-2.5">
+              <div className="space-y-1">
+                <p className="text-xs font-extrabold text-[#003D2B] flex items-center gap-1.5">
+                  <Cloud className="h-3.5 w-3.5 text-[#FF6500]" />
+                  {a.enableGuestSyncTitle}
+                </p>
+                <p className="text-[11px] text-[#667085] leading-relaxed">
+                  {a.enableGuestSyncBody}
+                </p>
+              </div>
+              <p className="rounded-xl bg-white/80 border border-[#003D2B]/10 px-2.5 py-2 text-[11px] font-medium text-[#667085] leading-relaxed">
+                {a.guestRecoveryWarning}
+              </p>
+              <TurnstileWidget
+                action="anon_signin"
+                resetKey={guestTurnstileResetKey}
+                onToken={setGuestCaptchaToken}
+                expiredMessage={a.errorCaptchaExpired}
+                errorMessage={a.errorCaptchaFailed}
+                retryLabel={a.retryCaptchaCta}
+              />
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleEnableGuestCloudSync()}
+                className="w-full min-h-[42px] inline-flex items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-extrabold btn-tactile-forest disabled:opacity-50"
+              >
+                {busy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Cloud className="h-3.5 w-3.5 text-[#FFC400]" />
+                )}
+                {a.enableGuestSyncConfirmCta}
+              </button>
+            </div>
+          )}
 
           {authPanelOpen && (
             <div className="rounded-2xl bg-[#FFF7E8]/80 border border-[#003D2B]/12 p-3.5 space-y-3">
@@ -578,6 +666,9 @@ export function AccountSyncSection() {
                     action="signin"
                     resetKey={turnstileResetKey}
                     onToken={setCaptchaToken}
+                    expiredMessage={a.errorCaptchaExpired}
+                    errorMessage={a.errorCaptchaFailed}
+                    retryLabel={a.retryCaptchaCta}
                   />
                   <div className="flex items-center justify-between gap-2 pt-0.5">
                     <button
@@ -663,6 +754,9 @@ export function AccountSyncSection() {
                     action="signup"
                     resetKey={turnstileResetKey}
                     onToken={setCaptchaToken}
+                    expiredMessage={a.errorCaptchaExpired}
+                    errorMessage={a.errorCaptchaFailed}
+                    retryLabel={a.retryCaptchaCta}
                   />
                   <button
                     type="submit"
@@ -700,6 +794,9 @@ export function AccountSyncSection() {
                     action="magic_link"
                     resetKey={turnstileResetKey}
                     onToken={setCaptchaToken}
+                    expiredMessage={a.errorCaptchaExpired}
+                    errorMessage={a.errorCaptchaFailed}
+                    retryLabel={a.retryCaptchaCta}
                   />
                   <button
                     type="submit"

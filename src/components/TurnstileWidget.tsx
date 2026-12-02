@@ -28,6 +28,14 @@ declare global {
   }
 }
 
+export type TurnstileWidgetStatus =
+  | "idle"
+  | "loading"
+  | "ready"
+  | "verified"
+  | "expired"
+  | "error";
+
 let turnstileScriptPromise: Promise<void> | null = null;
 
 function loadTurnstileScript(): Promise<void> {
@@ -67,24 +75,47 @@ interface TurnstileWidgetProps {
   /** Increment after every submission attempt so single-use Turnstile tokens reset cleanly */
   resetKey: number;
   onToken: (token: string | null) => void;
+  onStatusChange?: (status: TurnstileWidgetStatus) => void;
+  expiredMessage?: string;
+  errorMessage?: string;
+  retryLabel?: string;
 }
 
 /**
- * Lazy-loaded explicit Cloudflare Turnstile CAPTCHA widget for Hi!Town Auth forms.
- * Renders nothing and loads zero scripts when `NEXT_PUBLIC_TURNSTILE_SITE_KEY` is unset.
+ * Lazy-loaded explicit Cloudflare Turnstile CAPTCHA widget for Hi!Town Auth & Guest Cloud Sync.
+ * Renders nothing and loads zero scripts when `NEXT_PUBLIC_TURNSTILE_SITE_KEY` is unset at build time.
+ * Tokens are strictly single-use: callers MUST increment `resetKey` after every Supabase Auth call
+ * and NEVER re-verify a token already consumed by Supabase Auth.
  */
-export function TurnstileWidget({ action, resetKey, onToken }: TurnstileWidgetProps) {
+export function TurnstileWidget({
+  action,
+  resetKey,
+  onToken,
+  onStatusChange,
+  expiredMessage,
+  errorMessage,
+  retryLabel,
+}: TurnstileWidgetProps) {
   const siteKey = getTurnstileSiteKey();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const widgetIdRef = useRef<string | null>(null);
   const onTokenRef = useRef(onToken);
+  const onStatusRef = useRef(onStatusChange);
   onTokenRef.current = onToken;
+  onStatusRef.current = onStatusChange;
 
-  const [loadFailed, setLoadFailed] = useState(false);
+  const [status, setStatus] = useState<TurnstileWidgetStatus>("idle");
+  const [manualReloadNonce, setManualReloadNonce] = useState(0);
+
+  const updateStatus = (next: TurnstileWidgetStatus) => {
+    setStatus(next);
+    onStatusRef.current?.(next);
+  };
 
   useEffect(() => {
     if (!siteKey) return;
     let active = true;
+    updateStatus("loading");
 
     loadTurnstileScript()
       .then(() => {
@@ -100,15 +131,25 @@ export function TurnstileWidget({ action, resetKey, onToken }: TurnstileWidgetPr
           action,
           theme: "light",
           size: "flexible",
-          callback: (token: string) => onTokenRef.current(token),
-          "expired-callback": () => onTokenRef.current(null),
-          "error-callback": () => onTokenRef.current(null),
+          callback: (token: string) => {
+            onTokenRef.current(token);
+            updateStatus("verified");
+          },
+          "expired-callback": () => {
+            onTokenRef.current(null);
+            updateStatus("expired");
+          },
+          "error-callback": () => {
+            onTokenRef.current(null);
+            updateStatus("error");
+          },
         });
+        updateStatus("ready");
       })
       .catch(() => {
         if (active) {
-          setLoadFailed(true);
           onTokenRef.current(null);
+          updateStatus("error");
         }
       });
 
@@ -121,7 +162,7 @@ export function TurnstileWidget({ action, resetKey, onToken }: TurnstileWidgetPr
         widgetIdRef.current = null;
       }
     };
-  }, [siteKey, action]);
+  }, [siteKey, action, manualReloadNonce]);
 
   useEffect(() => {
     if (!siteKey || resetKey === 0) return;
@@ -129,19 +170,55 @@ export function TurnstileWidget({ action, resetKey, onToken }: TurnstileWidgetPr
     if (widgetIdRef.current && window.turnstile) {
       try {
         window.turnstile.reset(widgetIdRef.current);
-      } catch {}
+        updateStatus("ready");
+      } catch {
+        updateStatus("error");
+      }
     }
   }, [siteKey, resetKey]);
+
+  const handleManualRetry = () => {
+    onTokenRef.current(null);
+    if (widgetIdRef.current && window.turnstile) {
+      try {
+        window.turnstile.reset(widgetIdRef.current);
+        updateStatus("ready");
+        return;
+      } catch {}
+    }
+    setManualReloadNonce((n) => n + 1);
+  };
 
   if (!siteKey) return null;
 
   return (
-    <div className="pt-1">
+    <div className="pt-1 space-y-1.5">
       <div ref={containerRef} className="min-h-[65px] w-full overflow-hidden rounded-xl" />
-      {loadFailed && (
-        <p className="mt-1 text-[11px] font-bold text-amber-700">
-          Security verification failed to load. Please refresh and try again.
-        </p>
+      {status === "expired" && (
+        <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-amber-800">
+          <span>{expiredMessage || "Verification expired. Please verify again."}</span>
+          <button
+            type="button"
+            onClick={handleManualRetry}
+            className="shrink-0 underline font-extrabold text-[#FF6500]"
+          >
+            {retryLabel || "Retry"}
+          </button>
+        </div>
+      )}
+      {status === "error" && (
+        <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-red-700">
+          <span>
+            {errorMessage || "Security verification could not load. Please retry."}
+          </span>
+          <button
+            type="button"
+            onClick={handleManualRetry}
+            className="shrink-0 underline font-extrabold text-[#003D2B]"
+          >
+            {retryLabel || "Retry"}
+          </button>
+        </div>
       )}
     </div>
   );
