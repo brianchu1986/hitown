@@ -455,6 +455,17 @@ export interface Dictionary {
     passwordUpdatedToast: string;
     profileSectionTitle: string;
     saveProfileCta: string;
+    savingProfileCta: string;
+    editProfileCta: string;
+    cancelEditCta: string;
+    profileSaveFailedError: string;
+    profileSaveOfflineError: string;
+    displayNameEmptyError: string;
+    magicLinkSendingCta: string;
+    magicLinkHintInvalidEmail: string;
+    magicLinkHintCaptchaPending: string;
+    magicLinkHintCaptchaExpired: string;
+    magicLinkHintCaptchaError: string;
     signOutCta: string;
     switchAccountHint: string;
     notifPrefsTitle: string;
@@ -1091,6 +1102,17 @@ const en: Dictionary = {
     passwordUpdatedToast: "Password updated successfully",
     profileSectionTitle: "Customer Profile",
     saveProfileCta: "Save profile",
+    savingProfileCta: "Saving…",
+    editProfileCta: "Edit profile",
+    cancelEditCta: "Cancel",
+    profileSaveFailedError: "Couldn't save your display name right now. Your draft is kept — please try again.",
+    profileSaveOfflineError: "You're offline. Reconnect to save your display name to your account.",
+    displayNameEmptyError: "Please enter a display name before saving.",
+    magicLinkSendingCta: "Sending magic link…",
+    magicLinkHintInvalidEmail: "Enter a valid email address to enable sending a magic sign-in link.",
+    magicLinkHintCaptchaPending: "Complete the security verification above to enable sending.",
+    magicLinkHintCaptchaExpired: "Security verification expired — tap Retry above to verify again.",
+    magicLinkHintCaptchaError: "Security verification failed to load — tap Retry above to try again.",
     signOutCta: "Sign out",
     switchAccountHint: "To switch accounts, sign out first—your next sign-in loads cleanly without mixing saved items.",
     notifPrefsTitle: "Notification Preferences",
@@ -1829,6 +1851,17 @@ const bm: Dictionary = {
     passwordUpdatedToast: "Kata laluan berjaya dikemas kini",
     profileSectionTitle: "Profil Pelanggan",
     saveProfileCta: "Simpan profil",
+    savingProfileCta: "Menyimpan…",
+    editProfileCta: "Sunting profil",
+    cancelEditCta: "Batal",
+    profileSaveFailedError: "Tidak dapat menyimpan nama paparan sekarang. Draf anda dikekalkan — sila cuba lagi.",
+    profileSaveOfflineError: "Anda di luar talian. Sambung semula internet untuk menyimpan nama paparan.",
+    displayNameEmptyError: "Sila masukkan nama paparan sebelum menyimpan.",
+    magicLinkSendingCta: "Menghantar pautan ajaib…",
+    magicLinkHintInvalidEmail: "Masukkan alamat e-mel yang sah untuk mengaktifkan butang pautan ajaib.",
+    magicLinkHintCaptchaPending: "Lengkapkan pengesahan keselamatan di atas untuk menghantar pautan.",
+    magicLinkHintCaptchaExpired: "Pengesahan keselamatan tamat tempoh — tekan Cuba lagi di atas.",
+    magicLinkHintCaptchaError: "Pengesahan keselamatan gagal dimuatkan — tekan Cuba lagi di atas.",
     signOutCta: "Log keluar",
     switchAccountHint: "Untuk menukar akaun, log keluar dahulu — log masuk seterusnya dimuatkan dengan bersih tanpa mencampur item disimpan.",
     notifPrefsTitle: "Pilihan Notifikasi",
@@ -2535,6 +2568,17 @@ const zh: Dictionary = {
     passwordUpdatedToast: "密码已成功更新",
     profileSectionTitle: "顾客资料",
     saveProfileCta: "保存资料",
+    savingProfileCta: "保存中…",
+    editProfileCta: "编辑资料",
+    cancelEditCta: "取消",
+    profileSaveFailedError: "暂时无法保存显示名称，已保留您输入的内容，请重试。",
+    profileSaveOfflineError: "当前处于离线状态，恢复网络连接后即可保存显示名称。",
+    displayNameEmptyError: "请先输入显示名称再保存。",
+    magicLinkSendingCta: "正在发送免密链接…",
+    magicLinkHintInvalidEmail: "请输入有效的电子邮箱地址以启用发送按钮。",
+    magicLinkHintCaptchaPending: "请先完成上方的安全验证以启用发送按钮。",
+    magicLinkHintCaptchaExpired: "安全验证已过期，请点击上方“重试”重新验证。",
+    magicLinkHintCaptchaError: "安全验证加载失败，请点击上方“重试”后继续。",
     signOutCta: "退出登录",
     switchAccountHint: "如需切换账号，请先退出登录；下次登录将独立加载对应账号数据，绝不串号。",
     notifPrefsTitle: "通知偏好设置",

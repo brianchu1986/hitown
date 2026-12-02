@@ -230,15 +230,15 @@ export function DealsClient({
     <div className="min-h-dvh bg-[#FFF7E8]">
       <TopHeader surface="cream" towns={effectiveTowns} />
 
-      <div className="px-4 pt-4 space-y-5 pb-10">
+      <div className="mx-auto w-full max-w-[1440px] px-4 sm:px-5 lg:px-8 pt-4 lg:pt-6 space-y-5 pb-10">
         {/* Warm editorial header banner */}
-        <section className="rounded-3xl bg-gradient-to-br from-[#FF6500] to-[#E05300] p-5 text-white shadow-[0_10px_28px_rgba(255,101,0,0.22)]">
+        <section className="rounded-3xl bg-gradient-to-br from-[#FF6500] to-[#E05300] p-5 lg:p-6 text-white shadow-[0_10px_28px_rgba(255,101,0,0.22)]">
           <span className="inline-flex items-center gap-1 rounded-full bg-[#FFC400] px-3 py-1 text-[11px] font-extrabold text-[#003D2B]">
             <Flame className="h-3.5 w-3.5" />
             {t.deals.townPicksBadge} · {activeTownName}
           </span>
-          <h1 className="mt-2.5 text-xl font-extrabold leading-tight">{t.deals.title}</h1>
-          <p className="mt-1 text-xs text-white/90 leading-relaxed">{t.deals.subtitle}</p>
+          <h1 className="mt-2.5 text-xl lg:text-2xl font-extrabold leading-tight">{t.deals.title}</h1>
+          <p className="mt-1 text-xs sm:text-sm text-white/90 leading-relaxed max-w-2xl">{t.deals.subtitle}</p>
         </section>
 
         {!isTownActive ? (
@@ -246,7 +246,7 @@ export function DealsClient({
         ) : (
           <section className="space-y-3.5">
             {/* Dynamic Category Filter Chips for Deals */}
-            <div className="-mx-4 flex gap-2 overflow-x-auto px-4 no-scrollbar">
+            <div className="-mx-4 flex gap-2 overflow-x-auto px-4 no-scrollbar md:mx-0 md:px-0 md:flex-wrap md:overflow-visible">
               <button
                 type="button"
                 onClick={() => setSelectedCategory("all")}
@@ -402,7 +402,7 @@ export function DealsClient({
                 )}
               </div>
             ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
                 {filteredDeals.map((product) => (
                   <div
                     key={product.id}

@@ -25,10 +25,10 @@ export default function RequestsListPage() {
     <div className="min-h-dvh bg-[#FFF7E8]">
       <TopHeader surface="white" />
 
-      <div className="px-4 pt-4 space-y-4 pb-10">
+      <div className="mx-auto w-full max-w-[1440px] px-4 sm:px-5 lg:px-8 pt-4 lg:pt-6 space-y-4 pb-10">
         <div>
-          <h1 className="text-xl font-extrabold text-[#003D2B]">{t.requests.title}</h1>
-          <p className="text-xs text-[#667085]">{t.requests.subtitle}</p>
+          <h1 className="text-xl lg:text-2xl font-extrabold text-[#003D2B]">{t.requests.title}</h1>
+          <p className="text-xs sm:text-sm text-[#667085]">{t.requests.subtitle}</p>
         </div>
 
         {/* Active unsent draft reminder */}
@@ -76,8 +76,9 @@ export default function RequestsListPage() {
             </Link>
           </div>
         ) : (
-          <div className="space-y-3">
-            {guestInquiries.map((inq) => (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
+              {guestInquiries.map((inq) => (
               <Link
                 key={inq.hitown_inquiry_id}
                 href={`/requests/${encodeURIComponent(inq.hitown_inquiry_id)}`}
@@ -119,7 +120,8 @@ export default function RequestsListPage() {
                   <ChevronRight className="h-4 w-4 text-[#FF6500]" />
                 </div>
               </Link>
-            ))}
+              ))}
+            </div>
 
             <p className="flex items-center justify-center gap-1.5 text-[11px] text-[#667085] pt-2">
               <Lock className="h-3 w-3 text-[#003D2B]" />

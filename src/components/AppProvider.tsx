@@ -29,6 +29,7 @@ import {
   type PendingSyncOpType,
 } from "@/lib/consumer-sync";
 import { DICTIONARIES, pickLocalized, type Dictionary } from "@/lib/i18n";
+import { validateDisplayNameDraft } from "@/lib/auth-ux";
 import {
   pickGamificationText,
   type AuthoritativeGamificationSnapshot,
@@ -230,6 +231,9 @@ interface AppContextValue {
     displayName?: string | null;
     notificationPreferences?: Partial<ConsumerNotificationPreferences>;
   }) => void;
+  saveDisplayName: (
+    displayName: string
+  ) => Promise<{ ok: boolean; savedName?: string; error?: string }>;
   syncNow: () => Promise<boolean>;
   signUpWithEmail: (params: {
     email: string;
@@ -1971,6 +1975,120 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [locale, queueSyncOp, showToast]
   );
 
+  // HT-M11.1 Confirmed display name save: reuses /api/consumer/sync (`profile_update`)
+  // and only transitions to saved state + toast once persistence is confirmed by the backend.
+  const saveDisplayName = useCallback(
+    async (
+      rawDisplayName: string
+    ): Promise<{ ok: boolean; savedName?: string; error?: string }> => {
+      const a = DICTIONARIES[locale].account;
+      const validation = validateDisplayNameDraft(rawDisplayName);
+      if (!validation.valid) {
+        return { ok: false, error: a.displayNameEmptyError };
+      }
+      const nextName = validation.normalized;
+      const token = accessTokenRef.current;
+      const expectedUserId = authUserRef.current?.id ?? null;
+      if (!token || !expectedUserId) {
+        return { ok: false, error: a.profileSaveFailedError };
+      }
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        setSyncStatus("offline");
+        return { ok: false, error: a.profileSaveOfflineError };
+      }
+
+      const epoch = sessionEpochRef.current;
+      const [op] = enqueueSyncOperation([], {
+        op_type: "profile_update",
+        payload: { display_name: nextName },
+      });
+
+      setSyncStatus("syncing");
+      try {
+        const res = await fetch("/api/consumer/sync", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ operations: [op] }),
+        });
+
+        // Stale session guard: never mutate new user's profile after sign-out/switch
+        if (
+          sessionEpochRef.current !== epoch ||
+          authUserRef.current?.id !== expectedUserId
+        ) {
+          return { ok: false, error: a.profileSaveFailedError };
+        }
+
+        if (!res.ok) {
+          if (typeof navigator !== "undefined" && !navigator.onLine) {
+            setSyncStatus("offline");
+            return { ok: false, error: a.profileSaveOfflineError };
+          }
+          setSyncStatus("error");
+          return { ok: false, error: a.profileSaveFailedError };
+        }
+
+        const data = (await res.json()) as ConsumerSyncBatchResponse | { schema_ready: false };
+        if (
+          sessionEpochRef.current !== epoch ||
+          authUserRef.current?.id !== expectedUserId
+        ) {
+          return { ok: false, error: a.profileSaveFailedError };
+        }
+
+        if (!data || data.schema_ready === false) {
+          schemaReadyRef.current = false;
+          setSyncStatus("local_only");
+          return { ok: false, error: a.profileSaveFailedError };
+        }
+
+        const confirmed =
+          (Array.isArray(data.applied_op_ids) && data.applied_op_ids.includes(op.operation_id)) ||
+          (Array.isArray(data.duplicate_op_ids) &&
+            data.duplicate_op_ids.includes(op.operation_id));
+        if (!confirmed) {
+          setSyncStatus("error");
+          return { ok: false, error: a.profileSaveFailedError };
+        }
+
+        const nextProfile: ConsumerProfileState = {
+          ...consumerProfileRef.current,
+          display_name: nextName,
+          email: data.email ?? consumerProfileRef.current.email,
+          is_anonymous: data.is_anonymous,
+          explorer_xp: data.profile.explorer_xp,
+          explorer_level: data.profile.explorer_level,
+          cart_revision: data.profile.cart_revision,
+          last_synced_at: data.synced_at,
+        };
+        consumerProfileRef.current = nextProfile;
+        setConsumerProfile(nextProfile);
+
+        if (data.gamification) {
+          prevAuthoritativeXpRef.current = data.gamification.progression.current_xp;
+          setGamification(data.gamification);
+        }
+
+        setSyncStatus(pendingSyncOpsRef.current.length > 0 ? "pending" : "synced");
+        showToast(a.profileSavedToast);
+        return { ok: true, savedName: nextName };
+      } catch {
+        if (sessionEpochRef.current === epoch) {
+          if (typeof navigator !== "undefined" && !navigator.onLine) {
+            setSyncStatus("offline");
+            return { ok: false, error: a.profileSaveOfflineError };
+          }
+          setSyncStatus("error");
+        }
+        return { ok: false, error: a.profileSaveFailedError };
+      }
+    },
+    [locale, showToast]
+  );
+
   // Error-recovery retry action strictly for logged-in customers (normal sync is automatic).
   const syncNow = useCallback(async (): Promise<boolean> => {
     const token = accessTokenRef.current;
@@ -2341,6 +2459,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       pendingSyncCount,
       isPasswordRecovery,
       updateConsumerProfile,
+      saveDisplayName,
       syncNow,
       signUpWithEmail,
       signInWithEmail,
@@ -2411,6 +2530,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       pendingSyncCount,
       isPasswordRecovery,
       updateConsumerProfile,
+      saveDisplayName,
       syncNow,
       signUpWithEmail,
       signInWithEmail,
@@ -2434,7 +2554,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
       {/* Playful floating toast feedback (prefers-reduced-motion compliant) */}
       {toastMessage && (
-        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 pointer-events-none">
+        <div className="fixed top-16 left-1/2 -translate-x-1/2 lg:left-[calc(50%+118px)] xl:left-[calc(50%+124px)] z-50 pointer-events-none">
           <div className="rounded-full bg-[#003D2B] text-white px-4 py-2 text-xs font-bold shadow-lg flex items-center gap-2 motion-safe:animate-bounce">
             <span className="inline-block h-2 w-2 rounded-full bg-[#FFC400]" />
             {toastMessage}

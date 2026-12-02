@@ -38,7 +38,7 @@ export const ProductCard = React.memo(function ProductCard({
   return (
     <div
       className={`group flex flex-col overflow-hidden rounded-3xl bg-white border border-[#003D2B]/8 shadow-[0_6px_20px_rgba(0,61,43,0.05)] transition-transform ${
-        compact ? "w-[216px] shrink-0" : "w-full"
+        compact ? "w-[216px] shrink-0 md:w-full md:shrink" : "w-full"
       }`}
     >
       <div className="relative">

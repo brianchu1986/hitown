@@ -99,7 +99,7 @@ export function BecomeMerchantClient({
     <div className="min-h-dvh bg-[#FFF7E8]">
       <TopHeader surface="cream" towns={effectiveTowns} />
 
-      <div className="px-4 pt-3 pb-10 space-y-5">
+      <div className="mx-auto w-full max-w-4xl px-4 sm:px-5 lg:px-8 pt-3 lg:pt-6 pb-10 space-y-5">
         {/* Subtle Back Link */}
         <div>
           <Link
@@ -265,7 +265,7 @@ export function BecomeMerchantClient({
             <p className="text-xs text-[#667085]">{m.benefitsSubtitle}</p>
           </div>
 
-          <div className="space-y-2.5">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {m.benefits.map((benefit, idx) => {
               const Icon = BENEFIT_ICONS[benefit.id] || Sparkles;
               const isHighlight = idx === 0;

@@ -367,14 +367,17 @@ export default function MePage() {
     <div className="min-h-dvh bg-[#FFF7E8]">
       <TopHeader surface="white" />
 
-      <div className="px-4 pt-4 space-y-4 pb-10">
+      <div className="mx-auto w-full max-w-[1440px] px-4 sm:px-5 lg:px-8 pt-4 lg:pt-6 space-y-5 pb-10">
         <div>
-          <h1 className="text-xl font-extrabold text-[#003D2B]">{t.me.title}</h1>
-          <p className="text-xs text-[#667085]">{t.me.subtitle}</p>
+          <h1 className="text-xl lg:text-2xl font-extrabold text-[#003D2B]">{t.me.title}</h1>
+          <p className="text-xs sm:text-sm text-[#667085]">{t.me.subtitle}</p>
         </div>
 
-        {/* 0. Customer Identity, Profile & Cloud Sync Status */}
-        <AccountSyncSection />
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+          {/* Primary Column: Account, Explorer & Missions, Saved Items, History */}
+          <div className="lg:col-span-7 space-y-4 lg:space-y-5 min-w-0">
+            {/* 0. Customer Identity, Profile & Cloud Sync Status */}
+            <AccountSyncSection />
 
         {/* 1. Authenticated Explorer, Missions, Achievements & Town Passport OR Guest Preview */}
         {isSignedIn ? (
@@ -819,7 +822,10 @@ export default function MePage() {
             </div>
           )}
         </section>
+          </div>
 
+          {/* Secondary Column: Requests, Town & Language, App Experience, Merchant CTA, Privacy */}
+          <div className="lg:col-span-5 space-y-4 lg:space-y-5 min-w-0">
         {/* 5. My Requests (Existing Inquiry Tracking Preserved Intact) */}
         <section className="rounded-3xl bg-white p-4 border border-[#003D2B]/10 shadow-xs space-y-3">
           <div className="flex items-center justify-between gap-2">
@@ -1216,6 +1222,8 @@ export default function MePage() {
           </h2>
           <p className="text-xs text-[#E8F3EC] leading-relaxed">{t.me.aboutBody}</p>
         </section>
+          </div>
+        </div>
       </div>
     </div>
   );

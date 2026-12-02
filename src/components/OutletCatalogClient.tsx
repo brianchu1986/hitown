@@ -176,7 +176,7 @@ export function OutletCatalogClient({
       </div>
 
       {/* Outlet Info Card */}
-      <div className="px-4 -mt-3 relative z-10 space-y-4">
+      <div className="mx-auto w-full max-w-[1440px] px-4 sm:px-5 lg:px-8 -mt-3 relative z-10 space-y-4">
         <div className="rounded-3xl bg-white p-4 border border-[#003D2B]/10 shadow-[0_8px_24px_rgba(0,61,43,0.08)] space-y-3">
           <p className="text-xs text-[#667085] leading-relaxed">
             {pickLocalized(merchant.description, locale)}
@@ -276,7 +276,7 @@ export function OutletCatalogClient({
                 </span>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
                 {sectionProducts.map((product) => {
                   const hasOptions = product.option_groups.some((g) => g.is_available);
                   const canAdd = product.is_available && outlet.accepting_inquiries;

@@ -321,27 +321,29 @@ export function HomeClient({
     <div className="min-h-dvh bg-[#FFF7E8]">
       <TopHeader surface="cream" towns={effectiveTowns} />
 
-      <div className="px-4 pt-4 space-y-6 pb-8">
+      <div className="mx-auto w-full max-w-[1440px] px-4 sm:px-5 lg:px-8 pt-4 lg:pt-6 space-y-6 lg:space-y-8 pb-8">
         {/* Hero Greeting & Search */}
-        <section>
-          <div className="flex items-end justify-between gap-2">
+        <section className="space-y-3.5">
+          <div className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
             <div>
-              <h1 className="text-2xl font-extrabold tracking-tight text-[#003D2B] leading-tight">
+              <h1 className="text-2xl lg:text-3xl font-extrabold tracking-tight text-[#003D2B] leading-tight">
                 {t.home.greetingPrefix} {activeTownName}!
               </h1>
-              <p className="mt-1 text-xs font-semibold text-[#667085]">{t.tagline}</p>
+              <p className="mt-1 text-xs sm:text-sm font-semibold text-[#667085]">{t.tagline}</p>
             </div>
-            <button
-              type="button"
-              onClick={openTownPicker}
-              className="inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-full bg-[#E8F3EC] px-3 py-1.5 text-[11px] font-extrabold text-[#003D2B] active:scale-95 transition-transform"
-            >
-              <MapPin className="h-3.5 w-3.5 text-[#FF6500]" />
-              <span>{activeTown.state}</span>
-            </button>
+            <div className="flex items-center justify-between gap-2 lg:justify-end">
+              <button
+                type="button"
+                onClick={openTownPicker}
+                className="inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-full bg-[#E8F3EC] px-3 py-1.5 text-[11px] font-extrabold text-[#003D2B] hover:bg-[#dcebe1] active:scale-95 transition-all"
+              >
+                <MapPin className="h-3.5 w-3.5 text-[#FF6500]" />
+                <span>{activeTown.state}</span>
+              </button>
+            </div>
           </div>
 
-          <form onSubmit={handleSearchSubmit} className="mt-3.5 relative">
+          <form onSubmit={handleSearchSubmit} className="relative max-w-2xl">
             <Search className="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 h-4.5 w-4.5 text-[#667085]" />
             <input
               id="home-search"
@@ -382,7 +384,7 @@ export function HomeClient({
                   {t.nationwide.allCategoriesLabel}
                 </Link>
               </div>
-              <div className="-mx-4 flex gap-3 overflow-x-auto px-4 pb-1 no-scrollbar md:mx-0 md:px-0 md:grid md:grid-cols-6 md:gap-2.5 md:overflow-visible">
+              <div className="-mx-4 flex gap-3 overflow-x-auto px-4 pb-1 no-scrollbar md:mx-0 md:px-0 md:grid md:grid-cols-6 lg:grid-cols-8 xl:grid-cols-11 md:gap-3 md:overflow-visible">
                 <Link
                   href="/explore"
                   className="group flex w-[68px] shrink-0 md:w-auto flex-col items-center text-center active:scale-95 transition-transform"
@@ -475,7 +477,7 @@ export function HomeClient({
                 </div>
 
                 {personalizedSections.yourFavourites.merchants.length > 0 && (
-                  <div className="space-y-2.5">
+                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
                     {personalizedSections.yourFavourites.merchants.map((card) => (
                       <ShopCard key={`fav-${card.outlet.id}`} card={card} />
                     ))}
@@ -483,7 +485,7 @@ export function HomeClient({
                 )}
 
                 {personalizedSections.yourFavourites.products.length > 0 && (
-                  <div className="-mx-4 flex gap-3 overflow-x-auto px-4 pb-2 no-scrollbar">
+                  <div className="-mx-4 flex gap-3 overflow-x-auto px-4 pb-2 no-scrollbar md:mx-0 md:px-0 md:grid md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 md:overflow-visible">
                     {personalizedSections.yourFavourites.products.map((product) => (
                       <ProductCard
                         key={`fav-p-${product.id}`}
@@ -512,7 +514,7 @@ export function HomeClient({
                 </div>
 
                 {personalizedSections.continueExploring.merchants.length > 0 && (
-                  <div className="space-y-2.5">
+                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
                     {personalizedSections.continueExploring.merchants.map((card) => (
                       <ShopCard key={`cont-${card.outlet.id}`} card={card} />
                     ))}
@@ -520,7 +522,7 @@ export function HomeClient({
                 )}
 
                 {personalizedSections.continueExploring.products.length > 0 && (
-                  <div className="-mx-4 flex gap-3 overflow-x-auto px-4 pb-2 no-scrollbar">
+                  <div className="-mx-4 flex gap-3 overflow-x-auto px-4 pb-2 no-scrollbar md:mx-0 md:px-0 md:grid md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 md:overflow-visible">
                     {personalizedSections.continueExploring.products.map((product) => (
                       <ProductCard
                         key={`cont-p-${product.id}`}
@@ -554,7 +556,7 @@ export function HomeClient({
                 </div>
 
                 {personalizedSections.recentlyViewed.merchants.length > 0 && (
-                  <div className="space-y-2.5">
+                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
                     {personalizedSections.recentlyViewed.merchants.map((card) => (
                       <ShopCard key={`rec-${card.outlet.id}`} card={card} />
                     ))}
@@ -562,7 +564,7 @@ export function HomeClient({
                 )}
 
                 {personalizedSections.recentlyViewed.products.length > 0 && (
-                  <div className="-mx-4 flex gap-3 overflow-x-auto px-4 pb-2 no-scrollbar">
+                  <div className="-mx-4 flex gap-3 overflow-x-auto px-4 pb-2 no-scrollbar md:mx-0 md:px-0 md:grid md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 md:overflow-visible">
                     {personalizedSections.recentlyViewed.products.map((product) => (
                       <ProductCard
                         key={`rec-p-${product.id}`}
@@ -588,7 +590,7 @@ export function HomeClient({
                     {t.personalization.recommendedSubtitle}
                   </p>
                 </div>
-                <div className="-mx-4 flex gap-3 overflow-x-auto px-4 pb-2 no-scrollbar">
+                <div className="-mx-4 flex gap-3 overflow-x-auto px-4 pb-2 no-scrollbar md:mx-0 md:px-0 md:grid md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 md:overflow-visible">
                   {personalizedSections.recommendedForYou.products.map((product) => (
                     <ProductCard
                       key={`rec-u-${product.id}`}
@@ -616,7 +618,7 @@ export function HomeClient({
                 </div>
 
                 {personalizedSections.discoverSomethingNew.merchants.length > 0 && (
-                  <div className="space-y-2.5">
+                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
                     {personalizedSections.discoverSomethingNew.merchants.map((card) => (
                       <ShopCard key={`disc-${card.outlet.id}`} card={card} />
                     ))}
@@ -624,7 +626,7 @@ export function HomeClient({
                 )}
 
                 {personalizedSections.discoverSomethingNew.products.length > 0 && (
-                  <div className="-mx-4 flex gap-3 overflow-x-auto px-4 pb-2 no-scrollbar">
+                  <div className="-mx-4 flex gap-3 overflow-x-auto px-4 pb-2 no-scrollbar md:mx-0 md:px-0 md:grid md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 md:overflow-visible">
                     {personalizedSections.discoverSomethingNew.products.map((product) => (
                       <ProductCard
                         key={`disc-p-${product.id}`}
@@ -716,7 +718,7 @@ export function HomeClient({
                   </Link>
                 </div>
 
-                <div className="-mx-4 flex gap-3 overflow-x-auto px-4 pb-2 no-scrollbar">
+                <div className="-mx-4 flex gap-3 overflow-x-auto px-4 pb-2 no-scrollbar md:mx-0 md:px-0 md:grid md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 md:overflow-visible">
                   {popularProducts.map((product) => (
                     <ProductCard
                       key={product.id}
@@ -842,7 +844,7 @@ export function HomeClient({
                       </button>
                     </div>
                   )}
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
                     {townMerchants.map((card) => (
                       <ShopCard key={card.outlet.id} card={card} />
                     ))}

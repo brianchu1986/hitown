@@ -17,14 +17,15 @@ export function FloatingRequestBar({ aboveBottomNav = true }: FloatingRequestBar
 
   return (
     <div
-      className={`fixed left-1/2 -translate-x-1/2 z-40 w-full max-w-md md:max-w-2xl lg:max-w-4xl px-4 pointer-events-none ${
-        aboveBottomNav ? "bottom-[76px]" : "bottom-4"
+      className={`fixed inset-x-0 lg:left-[236px] xl:left-[248px] z-40 px-4 pointer-events-none ${
+        aboveBottomNav ? "bottom-[76px] lg:bottom-5" : "bottom-4"
       }`}
     >
-      <Link
-        href="/request/new"
-        className="pointer-events-auto flex items-center justify-between gap-3 rounded-2xl bg-[#003D2B] px-4 py-3.5 text-white shadow-[0_10px_28px_rgba(0,61,43,0.35)] border border-white/10 active:scale-[0.99] transition-transform"
-      >
+      <div className="mx-auto w-full max-w-xl">
+        <Link
+          href="/request/new"
+          className="pointer-events-auto flex items-center justify-between gap-3 rounded-2xl bg-[#003D2B] px-4 py-3.5 text-white shadow-[0_10px_28px_rgba(0,61,43,0.35)] border border-white/10 active:scale-[0.99] transition-transform"
+        >
         <div className="flex items-center gap-3 min-w-0">
           <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#FFC400] text-sm font-extrabold text-[#003D2B]">
             {cartItemCount}
@@ -45,6 +46,7 @@ export function FloatingRequestBar({ aboveBottomNav = true }: FloatingRequestBar
           <ArrowRight className="h-3.5 w-3.5" />
         </span>
       </Link>
+      </div>
     </div>
   );
 }

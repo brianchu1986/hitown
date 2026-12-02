@@ -298,7 +298,7 @@ export default function NewRequestPage() {
         <img src="/images/logo.png" alt="Hi!Town" className="h-6 w-auto object-contain shrink-0" />
       </header>
 
-      <form onSubmit={handleSubmit} className="px-4 pt-4 space-y-4">
+      <form onSubmit={handleSubmit} className="mx-auto w-full max-w-3xl px-4 sm:px-5 lg:px-8 pt-4 lg:pt-6 space-y-4">
         {/* Live Delivery State Feedback Banner */}
         {deliveryBanner && (
           <div

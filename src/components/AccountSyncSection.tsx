@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   CheckCircle2,
   Cloud,
@@ -9,6 +9,7 @@ import {
   Loader2,
   LogOut,
   Mail,
+  Pencil,
   RefreshCw,
   ShieldAlert,
   Sparkles,
@@ -18,6 +19,17 @@ import {
 } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
 import { TurnstileWidget } from "@/components/TurnstileWidget";
+import {
+  applyDisplayNameSaveResult,
+  cancelDisplayNameEdit,
+  canSaveDisplayNameDraft,
+  createInitialDisplayNameState,
+  evaluateMagicLinkSubmitState,
+  isValidAuthEmail,
+  MAX_DISPLAY_NAME_LENGTH,
+  type ProfileDisplayNameState,
+  type TurnstileLifecycleStatus,
+} from "@/lib/auth-ux";
 import { isTurnstileConfigured } from "@/lib/turnstile";
 
 type AuthTab = "signin" | "signup" | "magic";
@@ -32,7 +44,7 @@ export function AccountSyncSection() {
     syncStatus,
     pendingSyncCount,
     isPasswordRecovery,
-    updateConsumerProfile,
+    saveDisplayName,
     syncNow,
     signUpWithEmail,
     signInWithEmail,
@@ -48,23 +60,47 @@ export function AccountSyncSection() {
   const [authTab, setAuthTab] = useState<AuthTab>("signin");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [displayNameInput, setDisplayNameInput] = useState(consumerProfile.display_name || "");
+  const [signUpDisplayName, setSignUpDisplayName] = useState("");
+  const [profileState, setProfileState] = useState<ProfileDisplayNameState>(() =>
+    createInitialDisplayNameState(consumerProfile.display_name)
+  );
   const [newPassword, setNewPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [captchaToken, setCaptchaToken] = useState<string | null>(null);
+  const [captchaStatus, setCaptchaStatus] = useState<TurnstileLifecycleStatus>("idle");
   const [turnstileResetKey, setTurnstileResetKey] = useState(0);
+  const submitInFlightRef = useRef(false);
+  const lastAuthUserIdRef = useRef<string | null>(authUser?.id ?? null);
+  const displayNameInputRef = useRef<HTMLInputElement | null>(null);
   const turnstileEnabled = isTurnstileConfigured();
 
+  // Keep signed-in display name isolated per user & synchronized with authoritative profile
   useEffect(() => {
-    setDisplayNameInput(consumerProfile.display_name || "");
-  }, [consumerProfile.display_name]);
+    const currentUserId = authUser?.id ?? null;
+    if (lastAuthUserIdRef.current !== currentUserId) {
+      lastAuthUserIdRef.current = currentUserId;
+      setProfileState(createInitialDisplayNameState(consumerProfile.display_name));
+      setDeleteConfirmOpen(false);
+      return;
+    }
+    setProfileState((prev) => {
+      if (prev.saving) return prev;
+      const confirmed = consumerProfile.display_name?.trim() || "";
+      // Preserve in-progress user edits/errors unless transitioning from empty -> confirmed on hydrate
+      if (prev.mode === "edit" && (prev.draft.trim().length > 0 || prev.error !== null)) {
+        return prev;
+      }
+      return createInitialDisplayNameState(confirmed);
+    });
+  }, [authUser?.id, consumerProfile.display_name]);
 
   useEffect(() => {
     setErrorMsg(null);
     setNotice(null);
+    setProfileState((prev) => (prev.error ? { ...prev, error: null } : prev));
   }, [locale]);
 
   useEffect(() => {
@@ -75,13 +111,50 @@ export function AccountSyncSection() {
     }
   }, [a.authConfirmedNotice]);
 
-  const validateEmail = (val: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(val.trim());
+  const consumeCaptchaToken = (): string | undefined => {
+    const token = captchaToken;
+    setCaptchaToken(null);
+    setCaptchaStatus("ready");
+    return token ?? undefined;
+  };
+
+  const resetCaptchaState = () => {
+    setCaptchaToken(null);
+    setCaptchaStatus("idle");
+    if (turnstileEnabled) {
+      setTurnstileResetKey((k) => k + 1);
+    }
+  };
+
+  const magicLinkState = evaluateMagicLinkSubmitState({
+    email,
+    turnstileEnabled,
+    captchaToken,
+    captchaStatus,
+    submitting: busy,
+  });
+
+  const magicLinkHelperText = (() => {
+    switch (magicLinkState.disabledReason) {
+      case "invalid_email":
+        return a.magicLinkHintInvalidEmail;
+      case "captcha_expired":
+        return a.magicLinkHintCaptchaExpired;
+      case "captcha_error":
+        return a.magicLinkHintCaptchaError;
+      case "captcha_pending":
+        return a.magicLinkHintCaptchaPending;
+      default:
+        return null;
+    }
+  })();
 
   const handleSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitInFlightRef.current || busy) return;
     setErrorMsg(null);
     setNotice(null);
-    if (!validateEmail(email)) {
+    if (!isValidAuthEmail(email)) {
       setErrorMsg(a.errorInvalidEmail);
       return;
     }
@@ -89,16 +162,18 @@ export function AccountSyncSection() {
       setErrorMsg(a.errorShortPassword);
       return;
     }
-    if (turnstileEnabled && !captchaToken) {
+    if (turnstileEnabled && (!captchaToken || captchaStatus !== "verified")) {
       setErrorMsg(a.errorCaptchaRequired);
       return;
     }
+    submitInFlightRef.current = true;
     setBusy(true);
+    const tokenToSend = consumeCaptchaToken();
     try {
       const res = await signInWithEmail({
         email,
         password,
-        captchaToken: captchaToken ?? undefined,
+        captchaToken: tokenToSend,
       });
       if (!res.ok) {
         setErrorMsg(res.error || a.errorGeneric);
@@ -107,16 +182,18 @@ export function AccountSyncSection() {
         setAuthPanelOpen(false);
       }
     } finally {
+      submitInFlightRef.current = false;
       setBusy(false);
-      if (turnstileEnabled) setTurnstileResetKey((k) => k + 1);
+      resetCaptchaState();
     }
   };
 
   const handleSignUp = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitInFlightRef.current || busy) return;
     setErrorMsg(null);
     setNotice(null);
-    if (!validateEmail(email)) {
+    if (!isValidAuthEmail(email)) {
       setErrorMsg(a.errorInvalidEmail);
       return;
     }
@@ -124,17 +201,19 @@ export function AccountSyncSection() {
       setErrorMsg(a.errorShortPassword);
       return;
     }
-    if (turnstileEnabled && !captchaToken) {
+    if (turnstileEnabled && (!captchaToken || captchaStatus !== "verified")) {
       setErrorMsg(a.errorCaptchaRequired);
       return;
     }
+    submitInFlightRef.current = true;
     setBusy(true);
+    const tokenToSend = consumeCaptchaToken();
     try {
       const res = await signUpWithEmail({
         email,
         password,
-        displayName: displayNameInput || undefined,
-        captchaToken: captchaToken ?? undefined,
+        displayName: signUpDisplayName.trim() || undefined,
+        captchaToken: tokenToSend,
       });
       if (!res.ok) {
         setErrorMsg(res.error || a.errorGeneric);
@@ -143,79 +222,136 @@ export function AccountSyncSection() {
         setPassword("");
       } else {
         setPassword("");
+        setSignUpDisplayName("");
         setAuthPanelOpen(false);
       }
     } finally {
+      submitInFlightRef.current = false;
       setBusy(false);
-      if (turnstileEnabled) setTurnstileResetKey((k) => k + 1);
+      resetCaptchaState();
     }
   };
 
   const handleMagicLink = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitInFlightRef.current || busy) return;
     setErrorMsg(null);
     setNotice(null);
-    if (!validateEmail(email)) {
-      setErrorMsg(a.errorInvalidEmail);
+    const currentSubmitState = evaluateMagicLinkSubmitState({
+      email,
+      turnstileEnabled,
+      captchaToken,
+      captchaStatus,
+      submitting: busy,
+    });
+    if (!currentSubmitState.canSubmit) {
+      if (currentSubmitState.disabledReason === "invalid_email") {
+        setErrorMsg(a.errorInvalidEmail);
+      } else if (currentSubmitState.disabledReason === "captcha_expired") {
+        setErrorMsg(a.errorCaptchaExpired);
+      } else if (currentSubmitState.disabledReason === "captcha_error") {
+        setErrorMsg(a.errorCaptchaFailed);
+      } else if (currentSubmitState.disabledReason === "captcha_pending") {
+        setErrorMsg(a.errorCaptchaRequired);
+      }
       return;
     }
-    if (turnstileEnabled && !captchaToken) {
-      setErrorMsg(a.errorCaptchaRequired);
-      return;
-    }
+    submitInFlightRef.current = true;
     setBusy(true);
+    const tokenToSend = consumeCaptchaToken();
     try {
-      const res = await sendMagicLink(email, captchaToken ?? undefined);
-      if (!res.ok) setErrorMsg(res.error || a.errorGeneric);
-      else setNotice(a.magicLinkSent);
+      const res = await sendMagicLink(email, tokenToSend);
+      if (!res.ok) {
+        setErrorMsg(res.error || a.errorGeneric);
+      } else {
+        setNotice(a.magicLinkSent);
+      }
     } finally {
+      submitInFlightRef.current = false;
       setBusy(false);
-      if (turnstileEnabled) setTurnstileResetKey((k) => k + 1);
+      resetCaptchaState();
     }
   };
 
   const handleForgotPassword = async () => {
+    if (submitInFlightRef.current || busy) return;
     setErrorMsg(null);
     setNotice(null);
-    if (!validateEmail(email)) {
+    if (!isValidAuthEmail(email)) {
       setErrorMsg(a.errorInvalidEmail);
       return;
     }
-    if (turnstileEnabled && !captchaToken) {
+    if (turnstileEnabled && (!captchaToken || captchaStatus !== "verified")) {
       setErrorMsg(a.errorCaptchaRequired);
       return;
     }
+    submitInFlightRef.current = true;
     setBusy(true);
+    const tokenToSend = consumeCaptchaToken();
     try {
-      const res = await sendPasswordReset(email, captchaToken ?? undefined);
+      const res = await sendPasswordReset(email, tokenToSend);
       if (!res.ok) setErrorMsg(res.error || a.errorGeneric);
       else setNotice(a.resetPasswordSent);
     } finally {
+      submitInFlightRef.current = false;
       setBusy(false);
-      if (turnstileEnabled) setTurnstileResetKey((k) => k + 1);
+      resetCaptchaState();
     }
   };
 
   const handleUpdatePassword = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitInFlightRef.current || busy) return;
     setErrorMsg(null);
     if (newPassword.length < 8) {
       setErrorMsg(a.errorShortPassword);
       return;
     }
+    submitInFlightRef.current = true;
     setBusy(true);
     try {
       const res = await updateAccountPassword(newPassword);
       if (!res.ok) setErrorMsg(res.error || a.errorGeneric);
       else setNewPassword("");
     } finally {
+      submitInFlightRef.current = false;
       setBusy(false);
     }
   };
 
-  const handleSaveProfile = (e: React.FormEvent) => {
+  const confirmedDisplayName = consumerProfile.display_name?.trim() || "";
+  const hasSavedDisplayName = confirmedDisplayName.length > 0;
+  const canSaveProfile = canSaveDisplayNameDraft({
+    savedDisplayName: confirmedDisplayName,
+    draft: profileState.draft,
+    saving: profileState.saving,
+  });
+
+  const handleStartEditProfile = () => {
+    setProfileState({
+      mode: "edit",
+      draft: confirmedDisplayName,
+      saving: false,
+      error: null,
+    });
+    if (typeof window !== "undefined") {
+      window.requestAnimationFrame(() => {
+        displayNameInputRef.current?.focus();
+      });
+    }
+  };
+
+  const handleCancelEditProfile = () => {
+    if (profileState.saving) return;
+    setProfileState(cancelDisplayNameEdit(confirmedDisplayName));
+  };
+
+  const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
-    updateConsumerProfile({ displayName: displayNameInput });
+    if (!canSaveProfile) return;
+    setProfileState((prev) => ({ ...prev, saving: true, error: null }));
+    const res = await saveDisplayName(profileState.draft);
+    setProfileState((prev) => applyDisplayNameSaveResult(prev, res));
   };
 
   const handleDeleteAccount = async () => {
@@ -367,32 +503,87 @@ export function AccountSyncSection() {
       {/* Signed-In Customer Profile & Account Controls */}
       {authMode === "authenticated" ? (
         <div className="space-y-3 pt-1">
-          <form onSubmit={handleSaveProfile} className="space-y-2">
-            <label
-              htmlFor="consumer-display-name"
-              className="block text-[11px] font-extrabold text-[#003D2B]"
-            >
-              {a.displayNameLabel}
-            </label>
-            <div className="flex gap-2">
-              <input
-                id="consumer-display-name"
-                name="display_name"
-                type="text"
-                maxLength={80}
-                value={displayNameInput}
-                onChange={(e) => setDisplayNameInput(e.target.value)}
-                placeholder={a.displayNamePlaceholder}
-                className="flex-1 min-w-0 rounded-xl bg-[#FFF7E8]/60 border border-[#003D2B]/15 px-3 py-2 text-xs font-medium text-[#202520] focus:border-[#FF6500] focus:outline-none"
-              />
-              <button
-                type="submit"
-                className="min-h-[40px] shrink-0 rounded-xl bg-[#003D2B] px-3.5 py-2 text-xs font-extrabold text-white active:scale-95 transition-transform"
-              >
-                {a.saveProfileCta}
-              </button>
+          {profileState.mode === "view" && hasSavedDisplayName ? (
+            <div className="space-y-1.5">
+              <p className="text-[11px] font-extrabold text-[#003D2B]">
+                {a.displayNameLabel}
+              </p>
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[#FFF7E8]/65 border border-[#003D2B]/12 px-3.5 py-2.5">
+                <p
+                  data-testid="consumer-display-name-readonly"
+                  className="min-w-0 flex-1 truncate text-sm font-extrabold text-[#003D2B]"
+                >
+                  {confirmedDisplayName}
+                </p>
+                <button
+                  type="button"
+                  onClick={handleStartEditProfile}
+                  className="inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-xl bg-white border border-[#003D2B]/15 px-3 py-1.5 text-xs font-extrabold text-[#003D2B] hover:border-[#FF6500] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF6500] active:scale-95 transition-all"
+                >
+                  <Pencil className="h-3.5 w-3.5 text-[#FF6500]" />
+                  <span>{a.editProfileCta}</span>
+                </button>
+              </div>
             </div>
-          </form>
+          ) : (
+            <form onSubmit={handleSaveProfile} className="space-y-2">
+              <label
+                htmlFor="consumer-display-name"
+                className="block text-[11px] font-extrabold text-[#003D2B]"
+              >
+                {a.displayNameLabel}
+              </label>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  ref={displayNameInputRef}
+                  id="consumer-display-name"
+                  name="display_name"
+                  type="text"
+                  maxLength={MAX_DISPLAY_NAME_LENGTH}
+                  value={profileState.draft}
+                  disabled={profileState.saving}
+                  onChange={(e) =>
+                    setProfileState((prev) => ({
+                      ...prev,
+                      draft: e.target.value,
+                      error: null,
+                    }))
+                  }
+                  placeholder={a.displayNamePlaceholder}
+                  aria-invalid={profileState.error ? "true" : "false"}
+                  className="flex-1 min-w-0 rounded-xl bg-[#FFF7E8]/60 border border-[#003D2B]/15 px-3 py-2.5 text-xs font-medium text-[#202520] focus:border-[#FF6500] focus:outline-none disabled:opacity-60"
+                />
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="submit"
+                    disabled={!canSaveProfile}
+                    className="inline-flex min-h-[40px] flex-1 sm:flex-initial items-center justify-center gap-1.5 rounded-xl bg-[#003D2B] px-3.5 py-2 text-xs font-extrabold text-white active:scale-95 transition-all disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
+                  >
+                    {profileState.saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    <span>{profileState.saving ? a.savingProfileCta : a.saveProfileCta}</span>
+                  </button>
+                  {hasSavedDisplayName && (
+                    <button
+                      type="button"
+                      disabled={profileState.saving}
+                      onClick={handleCancelEditProfile}
+                      className="inline-flex min-h-[40px] shrink-0 items-center justify-center rounded-xl bg-white border border-[#003D2B]/15 px-3.5 py-2 text-xs font-extrabold text-[#003D2B] hover:border-[#FF6500] disabled:opacity-50"
+                    >
+                      {a.cancelEditCta}
+                    </button>
+                  )}
+                </div>
+              </div>
+              {profileState.error && (
+                <p
+                  role="alert"
+                  className="rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-[11px] font-bold text-red-700"
+                >
+                  {profileState.error}
+                </p>
+              )}
+            </form>
+          )}
 
           <div className="flex flex-wrap items-center gap-2">
             {syncStatus === "error" && (
@@ -496,6 +687,7 @@ export function AccountSyncSection() {
                       setErrorMsg(null);
                       setNotice(null);
                       setCaptchaToken(null);
+                      setCaptchaStatus("idle");
                     }}
                     className={`min-h-[36px] rounded-lg px-2 py-1.5 text-[11px] font-extrabold transition-all ${
                       authTab === tab.id
@@ -553,6 +745,7 @@ export function AccountSyncSection() {
                     action="signin"
                     resetKey={turnstileResetKey}
                     onToken={setCaptchaToken}
+                    onStatusChange={setCaptchaStatus}
                     expiredMessage={a.errorCaptchaExpired}
                     errorMessage={a.errorCaptchaFailed}
                     retryLabel={a.retryCaptchaCta}
@@ -591,9 +784,9 @@ export function AccountSyncSection() {
                       id="auth-signup-name"
                       name="display_name"
                       type="text"
-                      maxLength={80}
-                      value={displayNameInput}
-                      onChange={(e) => setDisplayNameInput(e.target.value)}
+                      maxLength={MAX_DISPLAY_NAME_LENGTH}
+                      value={signUpDisplayName}
+                      onChange={(e) => setSignUpDisplayName(e.target.value)}
                       placeholder={a.displayNamePlaceholder}
                       className="w-full rounded-xl bg-white border border-[#003D2B]/15 px-3 py-2.5 text-xs text-[#202520] focus:border-[#FF6500] focus:outline-none"
                     />
@@ -641,6 +834,7 @@ export function AccountSyncSection() {
                     action="signup"
                     resetKey={turnstileResetKey}
                     onToken={setCaptchaToken}
+                    onStatusChange={setCaptchaStatus}
                     expiredMessage={a.errorCaptchaExpired}
                     errorMessage={a.errorCaptchaFailed}
                     retryLabel={a.retryCaptchaCta}
@@ -657,7 +851,7 @@ export function AccountSyncSection() {
               )}
 
               {authTab === "magic" && (
-                <form onSubmit={handleMagicLink} className="space-y-2.5">
+                <form onSubmit={handleMagicLink} noValidate className="space-y-2.5">
                   <div>
                     <label
                       htmlFor="auth-magic-email"
@@ -671,28 +865,49 @@ export function AccountSyncSection() {
                       type="email"
                       autoComplete="email"
                       required
+                      disabled={busy}
                       value={email}
-                      onChange={(e) => setEmail(e.target.value)}
+                      onChange={(e) => {
+                        setEmail(e.target.value);
+                        if (errorMsg) setErrorMsg(null);
+                      }}
                       placeholder={a.emailPlaceholder}
-                      className="w-full rounded-xl bg-white border border-[#003D2B]/15 px-3 py-2.5 text-xs text-[#202520] focus:border-[#FF6500] focus:outline-none"
+                      className="w-full rounded-xl bg-white border border-[#003D2B]/15 px-3 py-2.5 text-xs text-[#202520] focus:border-[#FF6500] focus:outline-none disabled:opacity-60"
                     />
                   </div>
                   <TurnstileWidget
                     action="magic_link"
                     resetKey={turnstileResetKey}
                     onToken={setCaptchaToken}
+                    onStatusChange={setCaptchaStatus}
                     expiredMessage={a.errorCaptchaExpired}
                     errorMessage={a.errorCaptchaFailed}
                     retryLabel={a.retryCaptchaCta}
                   />
                   <button
                     type="submit"
-                    disabled={busy}
-                    className="w-full min-h-[42px] inline-flex items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-extrabold btn-tactile-forest disabled:opacity-50"
+                    disabled={!magicLinkState.canSubmit}
+                    aria-disabled={!magicLinkState.canSubmit}
+                    aria-describedby={magicLinkHelperText ? "magic-link-submit-hint" : undefined}
+                    data-testid="send-magic-link-btn"
+                    className="w-full min-h-[42px] inline-flex items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-extrabold btn-tactile-forest disabled:opacity-50 disabled:cursor-not-allowed"
                   >
-                    {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Mail className="h-3.5 w-3.5 text-[#FFC400]" />}
-                    {a.magicLinkCta}
+                    {busy ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Mail className="h-3.5 w-3.5 text-[#FFC400]" />
+                    )}
+                    <span>{busy ? a.magicLinkSendingCta : a.magicLinkCta}</span>
                   </button>
+                  {magicLinkHelperText && (
+                    <p
+                      id="magic-link-submit-hint"
+                      aria-live="polite"
+                      className="text-[11px] font-semibold text-[#667085] leading-snug"
+                    >
+                      {magicLinkHelperText}
+                    </p>
+                  )}
                 </form>
               )}
             </div>

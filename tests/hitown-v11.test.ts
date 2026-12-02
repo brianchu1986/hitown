@@ -21,6 +21,17 @@ import {
 import { computeExtraChoiceSurchargeSen, normalizeTownId } from "@/lib/pricing";
 import { DICTIONARIES } from "@/lib/i18n";
 import {
+  applyDisplayNameSaveResult,
+  cancelDisplayNameEdit,
+  canSaveDisplayNameDraft,
+  createInitialDisplayNameState,
+  evaluateMagicLinkSubmitState,
+  isValidAuthEmail,
+  MAX_DISPLAY_NAME_LENGTH,
+  validateDisplayNameDraft,
+} from "@/lib/auth-ux";
+import { getRequestsNavBadge, PRIMARY_NAV_ITEMS } from "@/lib/nav-items";
+import {
   buildAuthoritativeGamificationSnapshot,
   computeEligibleMissions,
   computeExplorerLevelProgress,
@@ -3328,5 +3339,237 @@ describe("HT-M11 Configurable Gamification Engine & Discovery Missions", () => {
     assert.ok(css.includes(".xp-pop-badge"));
     assert.ok(css.includes(".celebrate-pulse"));
     assert.ok(css.includes(".progress-bar-fill"));
+  });
+});
+
+describe("HT-M11.1 — Authentication UX, Profile Editing & Responsive Desktop Shell", () => {
+  it("keeps Send Magic Link disabled until valid email + verified Turnstile token + not submitting", () => {
+    assert.equal(isValidAuthEmail(""), false);
+    assert.equal(isValidAuthEmail("not-an-email"), false);
+    assert.equal(isValidAuthEmail("  ali@example.my "), true);
+
+    // 1. Default state: empty email + idle Turnstile -> disabled
+    const initial = evaluateMagicLinkSubmitState({
+      email: "",
+      turnstileEnabled: true,
+      captchaToken: null,
+      captchaStatus: "idle",
+      submitting: false,
+    });
+    assert.equal(initial.canSubmit, false);
+    assert.equal(initial.disabledReason, "invalid_email");
+
+    // 2. Valid email entered, Turnstile still ready/unverified -> disabled
+    const pendingCaptcha = evaluateMagicLinkSubmitState({
+      email: "ali@example.my",
+      turnstileEnabled: true,
+      captchaToken: null,
+      captchaStatus: "ready",
+      submitting: false,
+    });
+    assert.equal(pendingCaptcha.canSubmit, false);
+    assert.equal(pendingCaptcha.disabledReason, "captcha_pending");
+
+    // 3. Valid email + Turnstile verified with token -> enabled immediately
+    const verified = evaluateMagicLinkSubmitState({
+      email: "ali@example.my",
+      turnstileEnabled: true,
+      captchaToken: "cf-turnstile-token-valid",
+      captchaStatus: "verified",
+      submitting: false,
+    });
+    assert.equal(verified.canSubmit, true);
+    assert.equal(verified.disabledReason, null);
+
+    // 4. Token expires -> disabled immediately with expired reason
+    const expired = evaluateMagicLinkSubmitState({
+      email: "ali@example.my",
+      turnstileEnabled: true,
+      captchaToken: null,
+      captchaStatus: "expired",
+      submitting: false,
+    });
+    assert.equal(expired.canSubmit, false);
+    assert.equal(expired.disabledReason, "captcha_expired");
+
+    // 5. Turnstile error -> disabled immediately with error reason
+    const errored = evaluateMagicLinkSubmitState({
+      email: "ali@example.my",
+      turnstileEnabled: true,
+      captchaToken: null,
+      captchaStatus: "error",
+      submitting: false,
+    });
+    assert.equal(errored.canSubmit, false);
+    assert.equal(errored.disabledReason, "captcha_error");
+
+    // 6. Token consumed / reset -> disabled immediately even if status lingered
+    const consumed = evaluateMagicLinkSubmitState({
+      email: "ali@example.my",
+      turnstileEnabled: true,
+      captchaToken: "   ",
+      captchaStatus: "verified",
+      submitting: false,
+    });
+    assert.equal(consumed.canSubmit, false);
+    assert.equal(consumed.disabledReason, "captcha_pending");
+
+    // 7. Request in flight -> disabled to prevent duplicate submissions
+    const submitting = evaluateMagicLinkSubmitState({
+      email: "ali@example.my",
+      turnstileEnabled: true,
+      captchaToken: "cf-turnstile-token-valid",
+      captchaStatus: "verified",
+      submitting: true,
+    });
+    assert.equal(submitting.canSubmit, false);
+    assert.equal(submitting.disabledReason, "submitting");
+
+    // 8. Non-Turnstile dev environments still enforce valid email + non-submitting
+    assert.equal(
+      evaluateMagicLinkSubmitState({
+        email: "bad",
+        turnstileEnabled: false,
+        captchaToken: null,
+        captchaStatus: "idle",
+        submitting: false,
+      }).canSubmit,
+      false
+    );
+    assert.equal(
+      evaluateMagicLinkSubmitState({
+        email: "ali@example.my",
+        turnstileEnabled: false,
+        captchaToken: null,
+        captchaStatus: "idle",
+        submitting: false,
+      }).canSubmit,
+      true
+    );
+  });
+
+  it("manages signed-in display name read-only mode, editing, cancel, and failed save preservation", () => {
+    // Saved display name starts in read-only view mode
+    const withName = createInitialDisplayNameState("Aina Rahman");
+    assert.equal(withName.mode, "view");
+    assert.equal(withName.draft, "Aina Rahman");
+
+    // Missing display name starts in edit mode so user can set it immediately
+    const withoutName = createInitialDisplayNameState(null);
+    assert.equal(withoutName.mode, "edit");
+    assert.equal(withoutName.draft, "");
+
+    // Validation rejects empty/whitespace and >80 chars
+    assert.equal(validateDisplayNameDraft("   ").valid, false);
+    assert.equal(validateDisplayNameDraft("A".repeat(MAX_DISPLAY_NAME_LENGTH + 1)).valid, false);
+    assert.equal(validateDisplayNameDraft("  Aina  ").normalized, "Aina");
+
+    // Save button disabled when unchanged, invalid, or saving
+    assert.equal(
+      canSaveDisplayNameDraft({ savedDisplayName: "Aina Rahman", draft: "  Aina Rahman ", saving: false }),
+      false
+    );
+    assert.equal(
+      canSaveDisplayNameDraft({ savedDisplayName: "Aina Rahman", draft: "   ", saving: false }),
+      false
+    );
+    assert.equal(
+      canSaveDisplayNameDraft({ savedDisplayName: "Aina Rahman", draft: "Aina B.", saving: true }),
+      false
+    );
+    assert.equal(
+      canSaveDisplayNameDraft({ savedDisplayName: "Aina Rahman", draft: "Aina B.", saving: false }),
+      true
+    );
+
+    // Cancel restores last confirmed value and returns to read-only view
+    const cancelled = cancelDisplayNameEdit("Aina Rahman");
+    assert.equal(cancelled.mode, "view");
+    assert.equal(cancelled.draft, "Aina Rahman");
+    assert.equal(cancelled.error, null);
+
+    // Failed save stays in edit mode, preserves user draft, and surfaces error
+    const failed = applyDisplayNameSaveResult(
+      { mode: "edit", draft: "Aina Updated", saving: true, error: null },
+      { ok: false, error: "Could not save right now." }
+    );
+    assert.equal(failed.mode, "edit");
+    assert.equal(failed.draft, "Aina Updated");
+    assert.equal(failed.saving, false);
+    assert.equal(failed.error, "Could not save right now.");
+
+    // Successful save transitions back to read-only view with confirmed name
+    const succeeded = applyDisplayNameSaveResult(failed, { ok: true, savedName: "Aina Updated" });
+    assert.equal(succeeded.mode, "view");
+    assert.equal(succeeded.draft, "Aina Updated");
+    assert.equal(succeeded.saving, false);
+    assert.equal(succeeded.error, null);
+  });
+
+  it("enforces full-width responsive shell, single desktop/mobile navigation, and EN/BM/ZH parity", () => {
+    // Exact 5 primary navigation items preserved
+    assert.deepEqual(
+      PRIMARY_NAV_ITEMS.map((item) => item.href),
+      ["/", "/explore", "/deals", "/requests", "/me"]
+    );
+    assert.equal(getRequestsNavBadge(0, 0), 0);
+    assert.equal(getRequestsNavBadge(0, 3), 3);
+    assert.equal(getRequestsNavBadge(2, 5), 2);
+
+    // Root layout uses full-width responsive shell (no narrow global max-w-md/2xl/4xl wrapper)
+    const layoutSrc = fs.readFileSync(path.join(process.cwd(), "src/app/layout.tsx"), "utf8");
+    assert.equal(layoutSrc.includes("max-w-md md:max-w-2xl lg:max-w-4xl"), false);
+    assert.ok(layoutSrc.includes("<DesktopSidebar />"));
+    assert.ok(layoutSrc.includes("<BottomNav />"));
+
+    // BottomNav hides on desktop (`lg:hidden`), DesktopSidebar shows on desktop (`hidden lg:flex`)
+    const bottomNavSrc = fs.readFileSync(
+      path.join(process.cwd(), "src/components/BottomNav.tsx"),
+      "utf8"
+    );
+    assert.ok(bottomNavSrc.includes("lg:hidden"));
+    assert.equal(bottomNavSrc.includes("max-w-md md:max-w-2xl lg:max-w-4xl"), false);
+
+    const sidebarSrc = fs.readFileSync(
+      path.join(process.cwd(), "src/components/DesktopSidebar.tsx"),
+      "utf8"
+    );
+    assert.ok(sidebarSrc.includes("hidden lg:flex"));
+    assert.ok(sidebarSrc.includes("PRIMARY_NAV_ITEMS"));
+
+    // AccountSyncSection enforces submit-in-flight guard, Turnstile status binding, and confirmed profile save
+    const accountSrc = fs.readFileSync(
+      path.join(process.cwd(), "src/components/AccountSyncSection.tsx"),
+      "utf8"
+    );
+    assert.ok(accountSrc.includes("submitInFlightRef"));
+    assert.ok(accountSrc.includes("evaluateMagicLinkSubmitState"));
+    assert.ok(accountSrc.includes("onStatusChange={setCaptchaStatus}"));
+    assert.ok(accountSrc.includes("saveDisplayName"));
+    assert.ok(accountSrc.includes("handleCancelEditProfile"));
+
+    // TurnstileWidget handles timeout-callback & synchronous render callback race
+    const turnstileSrc = fs.readFileSync(
+      path.join(process.cwd(), "src/components/TurnstileWidget.tsx"),
+      "utf8"
+    );
+    assert.ok(turnstileSrc.includes("timeout-callback"));
+    assert.ok(turnstileSrc.includes("resolvedDuringRender"));
+
+    // EN / BM / ZH parity for all new HT-M11.1 account strings
+    for (const locale of ["en", "bm", "zh"] as const) {
+      const a = DICTIONARIES[locale].account;
+      assert.ok(a.savingProfileCta.length > 0);
+      assert.ok(a.editProfileCta.length > 0);
+      assert.ok(a.cancelEditCta.length > 0);
+      assert.ok(a.profileSaveFailedError.length > 0);
+      assert.ok(a.profileSaveOfflineError.length > 0);
+      assert.ok(a.displayNameEmptyError.length > 0);
+      assert.ok(a.magicLinkSendingCta.length > 0);
+      assert.ok(a.magicLinkHintInvalidEmail.length > 0);
+      assert.ok(a.magicLinkHintCaptchaPending.length > 0);
+      assert.ok(a.magicLinkHintCaptchaExpired.length > 0);
+      assert.ok(a.magicLinkHintCaptchaError.length > 0);
+    }
   });
 });

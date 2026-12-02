@@ -494,7 +494,7 @@ export function PwaProvider({ children }: { children: React.ReactNode }) {
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-24 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-2rem)] max-w-[416px] md:max-w-xl"
+          className="fixed bottom-24 lg:bottom-5 left-1/2 -translate-x-1/2 lg:left-[calc(50%+118px)] xl:left-[calc(50%+124px)] z-40 w-[calc(100%-2rem)] max-w-[416px] md:max-w-xl"
         >
           <div className="rounded-2xl bg-[#003D2B] text-white p-3.5 shadow-xl border border-[#FFC400]/30 space-y-2">
             <div className="flex items-center justify-between gap-2">
@@ -535,7 +535,7 @@ export function PwaProvider({ children }: { children: React.ReactNode }) {
 
       {/* Deferred Custom Install Invitation Banner (only after meaningful browsing) */}
       {installPromptOpen && !showUpdateBanner && (
-        <div className="fixed bottom-24 left-1/2 -translate-x-1/2 z-30 w-[calc(100%-2rem)] max-w-[416px] md:max-w-xl">
+        <div className="fixed bottom-24 lg:bottom-5 left-1/2 -translate-x-1/2 lg:left-[calc(50%+118px)] xl:left-[calc(50%+124px)] z-30 w-[calc(100%-2rem)] max-w-[416px] md:max-w-xl">
           <div className="rounded-3xl bg-white p-3.5 border border-[#FF6500]/25 shadow-[0_12px_32px_rgba(0,61,43,0.16)] flex items-center gap-3">
             <img
               src="/icons/icon-192x192.png"

@@ -19,6 +19,7 @@ declare global {
           size?: "normal" | "compact" | "flexible";
           callback?: (token: string) => void;
           "expired-callback"?: () => void;
+          "timeout-callback"?: () => void;
           "error-callback"?: () => void;
         }
       ) => string;
@@ -126,25 +127,36 @@ export function TurnstileWidget({
           } catch {}
           widgetIdRef.current = null;
         }
+        let resolvedDuringRender = false;
         widgetIdRef.current = window.turnstile.render(containerRef.current, {
           sitekey: siteKey,
           action,
           theme: "light",
           size: "flexible",
           callback: (token: string) => {
+            resolvedDuringRender = true;
             onTokenRef.current(token);
             updateStatus("verified");
           },
           "expired-callback": () => {
+            resolvedDuringRender = true;
+            onTokenRef.current(null);
+            updateStatus("expired");
+          },
+          "timeout-callback": () => {
+            resolvedDuringRender = true;
             onTokenRef.current(null);
             updateStatus("expired");
           },
           "error-callback": () => {
+            resolvedDuringRender = true;
             onTokenRef.current(null);
             updateStatus("error");
           },
         });
-        updateStatus("ready");
+        if (!resolvedDuringRender) {
+          updateStatus("ready");
+        }
       })
       .catch(() => {
         if (active) {

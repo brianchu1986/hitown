@@ -279,13 +279,13 @@ export function ExploreClient({
     <div className="min-h-dvh bg-[#FFF7E8]">
       <TopHeader surface="white" towns={effectiveTowns} />
 
-      <div className="px-4 pt-4 space-y-4 pb-10">
+      <div className="mx-auto w-full max-w-[1440px] px-4 sm:px-5 lg:px-8 pt-4 lg:pt-6 space-y-4 lg:space-y-5 pb-10">
         <div className="flex items-start justify-between gap-2">
           <div>
-            <h1 className="text-xl font-extrabold text-[#003D2B]">
+            <h1 className="text-xl lg:text-2xl font-extrabold text-[#003D2B]">
               {t.explore.title} · {activeTownName}
             </h1>
-            <p className="text-xs text-[#667085]">{t.explore.subtitle}</p>
+            <p className="text-xs sm:text-sm text-[#667085]">{t.explore.subtitle}</p>
           </div>
           {isBackgroundRefreshing && (
             <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#E8F3EC] px-2.5 py-1 text-[10px] font-extrabold text-[#003D2B]">
@@ -299,59 +299,62 @@ export function ExploreClient({
           <TownStatusCard town={activeTown} />
         ) : (
           <>
-            {/* Search box */}
-            <div className="relative">
-              <Search className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-[#667085]" />
-              <input
-                id="explore-search"
-                name="q"
-                type="search"
-                aria-label={t.explore.searchPlaceholder}
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder={t.explore.searchPlaceholder}
-                className="w-full rounded-2xl bg-white border border-[#003D2B]/12 py-3 pl-10 pr-10 text-sm text-[#202520] placeholder:text-[#667085] focus:border-[#FF6500] focus:outline-none"
-              />
-              {query && (
+            {/* Search & Products/Shops Toggle (side-by-side on desktop) */}
+            <div className="flex flex-col md:flex-row md:items-center gap-3">
+              {/* Search box */}
+              <div className="relative flex-1 min-w-0">
+                <Search className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-[#667085]" />
+                <input
+                  id="explore-search"
+                  name="q"
+                  type="search"
+                  aria-label={t.explore.searchPlaceholder}
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder={t.explore.searchPlaceholder}
+                  className="w-full rounded-2xl bg-white border border-[#003D2B]/12 py-3 pl-10 pr-10 text-sm text-[#202520] placeholder:text-[#667085] focus:border-[#FF6500] focus:outline-none"
+                />
+                {query && (
+                  <button
+                    type="button"
+                    onClick={() => setQuery("")}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-[#667085]"
+                    aria-label="Clear search"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                )}
+              </div>
+
+              {/* Products vs Shops segmented toggle */}
+              <div className="grid grid-cols-2 rounded-2xl bg-[#E8F3EC] p-1 border border-[#003D2B]/10 md:w-[320px] shrink-0">
                 <button
                   type="button"
-                  onClick={() => setQuery("")}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 text-[#667085]"
-                  aria-label="Clear search"
+                  onClick={() => setViewMode("products")}
+                  className={`flex items-center justify-center gap-1.5 rounded-xl py-2.5 text-xs font-extrabold transition-all ${
+                    viewMode === "products"
+                      ? "bg-white text-[#003D2B] shadow-xs"
+                      : "text-[#003D2B]/70"
+                  }`}
                 >
-                  <X className="h-4 w-4" />
+                  <Utensils className="h-3.5 w-3.5" />
+                  {t.explore.productsTab} ({products.length})
                 </button>
-              )}
-            </div>
-
-            {/* Products vs Shops segmented toggle */}
-            <div className="grid grid-cols-2 rounded-2xl bg-[#E8F3EC] p-1 border border-[#003D2B]/10">
-              <button
-                type="button"
-                onClick={() => setViewMode("products")}
-                className={`flex items-center justify-center gap-1.5 rounded-xl py-2.5 text-xs font-extrabold transition-all ${
-                  viewMode === "products"
-                    ? "bg-white text-[#003D2B] shadow-xs"
-                    : "text-[#003D2B]/70"
-                }`}
-              >
-                <Utensils className="h-3.5 w-3.5" />
-                {t.explore.productsTab} ({products.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setViewMode("shops")}
-                className={`flex items-center justify-center gap-1.5 rounded-xl py-2.5 text-xs font-extrabold transition-all ${
-                  viewMode === "shops" ? "bg-white text-[#003D2B] shadow-xs" : "text-[#003D2B]/70"
-                }`}
-              >
-                <Store className="h-3.5 w-3.5" />
-                {t.explore.shopsTab} ({merchantCards.length})
-              </button>
+                <button
+                  type="button"
+                  onClick={() => setViewMode("shops")}
+                  className={`flex items-center justify-center gap-1.5 rounded-xl py-2.5 text-xs font-extrabold transition-all ${
+                    viewMode === "shops" ? "bg-white text-[#003D2B] shadow-xs" : "text-[#003D2B]/70"
+                  }`}
+                >
+                  <Store className="h-3.5 w-3.5" />
+                  {t.explore.shopsTab} ({merchantCards.length})
+                </button>
+              </div>
             </div>
 
             {/* Dynamic Category Filter Chips (with All Categories) */}
-            <div className="-mx-4 flex gap-2 overflow-x-auto px-4 no-scrollbar">
+            <div className="-mx-4 flex gap-2 overflow-x-auto px-4 no-scrollbar md:mx-0 md:px-0 md:flex-wrap md:overflow-visible">
               <button
                 type="button"
                 onClick={() => setSelectedCategory("all")}
@@ -384,7 +387,7 @@ export function ExploreClient({
             </div>
 
             {/* Fulfillment Mode Filter (single clean scrollable row on mobile) */}
-            <div className="-mx-4 flex flex-nowrap gap-2 overflow-x-auto px-4 pb-0.5 no-scrollbar">
+            <div className="-mx-4 flex flex-nowrap gap-2 overflow-x-auto px-4 pb-0.5 no-scrollbar md:mx-0 md:px-0 md:flex-wrap md:overflow-visible">
               {(
                 [
                   { id: "all", label: t.explore.allFulfillment, icon: null },
@@ -525,7 +528,7 @@ export function ExploreClient({
                 )}
               </div>
             ) : viewMode === "products" ? (
-              <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3">
+              <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-3.5">
                 {products.map((product) => (
                   <ProductCard
                     key={product.id}
@@ -535,7 +538,7 @@ export function ExploreClient({
                 ))}
               </div>
             ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
                 {merchantCards.map((card) => (
                   <ShopCard key={card.outlet.id} card={card} />
                 ))}

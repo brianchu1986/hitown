@@ -203,7 +203,7 @@ export default function InquiryDetailPage() {
         </button>
       </header>
 
-      <div className="px-4 pt-4 space-y-4">
+      <div className="mx-auto w-full max-w-3xl px-4 sm:px-5 lg:px-8 pt-4 lg:pt-6 space-y-4">
         {loading ? (
           <div className="space-y-3" aria-busy="true">
             <p className="text-xs font-bold text-[#667085]">{t.states.loadingInquiry}</p>
