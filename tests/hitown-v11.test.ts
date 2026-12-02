@@ -32,6 +32,12 @@ import {
 } from "@/lib/auth-ux";
 import { getRequestsNavBadge, PRIMARY_NAV_ITEMS } from "@/lib/nav-items";
 import {
+  AUTH_EMAIL_TEMPLATE_SPECS,
+  buildAuthEmailHtml,
+  HITOWN_EMAIL_BRAND,
+  renderAuthEmailPreview,
+} from "@/lib/auth-email-templates";
+import {
   buildAuthoritativeGamificationSnapshot,
   computeEligibleMissions,
   computeExplorerLevelProgress,
@@ -3571,5 +3577,73 @@ describe("HT-M11.1 — Authentication UX, Profile Editing & Responsive Desktop S
       assert.ok(a.magicLinkHintCaptchaExpired.length > 0);
       assert.ok(a.magicLinkHintCaptchaError.length > 0);
     }
+  });
+});
+
+describe("HT-M11.2 — Branded Hi!Town Authentication Email Templates", () => {
+  it("matches checked-in HTML templates with exact Supabase placeholders, branding, and inline-CSS safety", () => {
+    assert.equal(AUTH_EMAIL_TEMPLATE_SPECS.length, 6);
+
+    const expectedSubjects: Record<string, string> = {
+      magic_link: "Sign in to Hi!Town",
+      otp_verification: "Your Hi!Town verification code",
+      confirm_signup: "Confirm your Hi!Town account",
+      invite_user: "You're invited to Hi!Town",
+      reset_password: "Reset your Hi!Town password",
+      change_email: "Confirm your new Hi!Town email",
+    };
+
+    const templatesDir = path.join(process.cwd(), "supabase", "templates", "auth");
+
+    for (const spec of AUTH_EMAIL_TEMPLATE_SPECS) {
+      assert.equal(spec.subject, expectedSubjects[spec.id]);
+      const builtHtml = buildAuthEmailHtml(spec);
+      const diskPath = path.join(templatesDir, spec.fileName);
+      assert.equal(fs.existsSync(diskPath), true, `Missing template file ${spec.fileName}`);
+      const diskHtml = fs.readFileSync(diskPath, "utf8");
+      assert.equal(diskHtml, builtHtml, `Template file ${spec.fileName} drifted from builder`);
+
+      // Lightweight HTML (far below Gmail's 102 KB clipping limit)
+      assert.ok(Buffer.byteLength(diskHtml, "utf8") < 16_384);
+
+      // Required public HTTPS logo with alt + explicit dimensions, brand & tagline
+      assert.ok(diskHtml.includes(`src="${HITOWN_EMAIL_BRAND.logoUrl}"`));
+      assert.ok(diskHtml.includes('alt="Hi!Town"'));
+      assert.ok(diskHtml.includes(`width="${HITOWN_EMAIL_BRAND.logoWidth}"`));
+      assert.ok(diskHtml.includes(`height="${HITOWN_EMAIL_BRAND.logoHeight}"`));
+      assert.ok(diskHtml.includes("Shop Local. Live Local."));
+      assert.ok(diskHtml.includes("#FF6500"));
+      assert.ok(diskHtml.includes("#003D2B"));
+      assert.ok(diskHtml.includes("#FFC400"));
+      assert.ok(diskHtml.includes("#FFF7E8"));
+      assert.ok(diskHtml.includes("#FFFFFF"));
+
+      // Plain-language security notice advising recipient to ignore if unrequested
+      assert.ok(diskHtml.toLowerCase().includes("safely ignore this email"));
+
+      // Exact Supabase Go template placeholders with leading dot & exact casing
+      for (const placeholder of spec.requiredPlaceholders) {
+        assert.ok(
+          diskHtml.includes(placeholder),
+          `${spec.fileName} missing exact placeholder ${placeholder}`
+        );
+      }
+
+      // No scripts or external CSS stylesheets (email-client safe)
+      assert.equal(/<script\b/i.test(diskHtml), false);
+      assert.equal(/<link\b[^>]*stylesheet/i.test(diskHtml), false);
+
+      // Preview substitution resolves all placeholders cleanly
+      const previewHtml = renderAuthEmailPreview(diskHtml);
+      assert.equal(previewHtml.includes("{{ ."), false);
+      assert.ok(previewHtml.includes("https://hitown-pwa.brianchu1986.workers.dev"));
+    }
+
+    // Verify apply script and operator README exist
+    assert.equal(
+      fs.existsSync(path.join(process.cwd(), "scripts", "apply-supabase-auth-emails.mjs")),
+      true
+    );
+    assert.equal(fs.existsSync(path.join(templatesDir, "README.md")), true);
   });
 });

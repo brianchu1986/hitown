@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light" />
+  <meta name="supported-color-schemes" content="light" />
+  <title>Confirm your Hi!Town account</title>
+</head>
+<body style="margin:0;padding:0;background-color:#FFF7E8;-webkit-text-size-adjust:100%;-ms-text-size-adjust:100%;">
+  <!-- Hidden Inbox Preheader -->
+  <div style="display:none;max-height:0;overflow:hidden;opacity:0;font-size:1px;line-height:1px;color:#FFF7E8;">
+    Confirm your email address to activate your Hi!Town account.&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;
+  </div>
+
+  <!-- Outer Canvas -->
+  <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%" bgcolor="#FFF7E8" style="background-color:#FFF7E8;">
+    <tr>
+      <td align="center" style="padding:28px 14px 36px 14px;">
+        <!-- Single-Column Card Container -->
+        <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%" style="max-width:560px;background-color:#FFFFFF;border-radius:20px;border:1px solid #E6DEC8;overflow:hidden;">
+          <!-- Top Brand Accent Bar -->
+          <tr>
+            <td height="6" bgcolor="#FF6500" style="height:6px;line-height:6px;font-size:0;background-color:#FF6500;">&nbsp;</td>
+          </tr>
+
+          <!-- Brand Logo & Tagline Header -->
+          <tr>
+            <td style="padding:26px 28px 18px 28px;border-bottom:1px solid #F1ECE0;">
+              <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%">
+                <tr>
+                  <td align="left" valign="middle">
+                    <a href="{{ .SiteURL }}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;display:inline-block;">
+                      <img src="https://hitown-pwa.brianchu1986.workers.dev/images/logo.png" alt="Hi!Town" width="132" height="44" style="display:block;border:0;outline:none;text-decoration:none;width:132px;height:44px;" />
+                    </a>
+                    <p style="margin:6px 0 0 0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:12px;font-weight:700;line-height:16px;color:#003D2B;letter-spacing:0.2px;">
+                      Shop Local. Live Local.
+                    </p>
+                  </td>
+                  <td align="right" valign="top" style="padding-left:12px;">
+                    <span style="display:inline-block;padding:5px 10px;border-radius:999px;background-color:#FFC400;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:10px;font-weight:800;line-height:12px;letter-spacing:0.6px;color:#003D2B;white-space:nowrap;">
+                      CONFIRM ACCOUNT
+                    </span>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+
+          <!-- Main Body -->
+          <tr>
+            <td style="padding:26px 28px 12px 28px;">
+              <h1 style="margin:0 0 12px 0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:22px;font-weight:800;line-height:28px;color:#003D2B;">
+                Confirm your Hi!Town account
+              </h1>
+              <p style="margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:15px;font-weight:400;line-height:24px;color:#202520;">
+                Welcome to <strong>Hi!Town</strong>! Please confirm that <strong>{{ .Email }}</strong> is your email address to activate your account, sync your favourites, and unlock Explorer XP across Malaysia.
+              </p>
+              <!-- Primary CTA Button -->
+              <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%" style="margin:24px 0 20px 0;">
+                <tr>
+                  <td align="left">
+                    <table role="presentation" border="0" cellpadding="0" cellspacing="0">
+                      <tr>
+                        <td align="center" bgcolor="#FF6500" style="border-radius:12px;background-color:#FF6500;">
+                          <a href="{{ .ConfirmationURL }}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:14px 28px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:15px;font-weight:700;line-height:20px;color:#FFFFFF;text-decoration:none;border-radius:12px;">
+                            Confirm My Account
+                          </a>
+                        </td>
+                      </tr>
+                    </table>
+                  </td>
+                </tr>
+              </table>
+              <!-- One-Time Verification Code -->
+              <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%" style="margin:0 0 20px 0;background-color:#FFF7E8;border:1px solid #E6DEC8;border-radius:14px;">
+                <tr>
+                  <td style="padding:16px 18px;">
+                    <p style="margin:0 0 8px 0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:12px;font-weight:700;line-height:18px;color:#003D2B;">
+                      Or enter this confirmation code if prompted:
+                    </p>
+                    <p style="margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,'Liberation Mono',monospace;font-size:28px;font-weight:800;letter-spacing:6px;line-height:34px;color:#003D2B;">
+                      {{ .Token }}
+                    </p>
+                  </td>
+                </tr>
+              </table>
+              <!-- Fallback Plain Link -->
+              <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%" style="margin:0 0 20px 0;">
+                <tr>
+                  <td style="padding:14px 16px;background-color:#FAF8F3;border:1px solid #E6DEC8;border-radius:12px;">
+                    <p style="margin:0 0 6px 0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:12px;font-weight:600;line-height:18px;color:#556070;">
+                      Button not working? Copy and paste this confirmation link into your browser:
+                    </p>
+                    <p style="margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:12px;line-height:18px;word-break:break-all;">
+                      <a href="{{ .ConfirmationURL }}" target="_blank" rel="noopener noreferrer" style="color:#FF6500;text-decoration:underline;word-break:break-all;">{{ .ConfirmationURL }}</a>
+                    </p>
+                  </td>
+                </tr>
+              </table>
+              <!-- Security Notice -->
+              <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%" style="margin:4px 0 0 0;border-top:1px solid #F1ECE0;">
+                <tr>
+                  <td style="padding:16px 0 8px 0;">
+                    <p style="margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:12px;line-height:19px;color:#556070;">
+                      You received this email because a new Hi!Town account was created with <strong>{{ .Email }}</strong>. If you didn&#8217;t sign up for Hi!Town, you can safely ignore this email and no account will be activated.
+                    </p>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+
+          <!-- Minimal Trust Footer -->
+          <tr>
+            <td bgcolor="#003D2B" style="padding:16px 28px;background-color:#003D2B;">
+              <p style="margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:12px;font-weight:700;line-height:18px;color:#FFFFFF;">
+                Hi!Town &middot; <span style="color:#FFC400;">Shop Local. Live Local.</span>
+              </p>
+              <p style="margin:4px 0 0 0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:11px;line-height:16px;color:#E8F3EC;">
+                This is an automated account security message from Hi!Town. Visit <a href="{{ .SiteURL }}" target="_blank" rel="noopener noreferrer" style="color:#FFC400;text-decoration:underline;">{{ .SiteURL }}</a>.
+              </p>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>
