@@ -2479,4 +2479,253 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
     );
     assert.equal(remainingB.rows[0].cnt, "0");
   });
+
+  it("applies 202612050002 HT-AI01C: atomic token/cost reservations, anti-replay, failed/timeout/aborted totals & deletion-safe global caps", async () => {
+    const mig02 = fs.readFileSync(
+      path.join(process.cwd(), "supabase/migrations/202612050002_ai_atomic_budget_reservations.sql"),
+      "utf8"
+    );
+    await db.exec(mig02);
+
+    const userA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa11";
+    const userB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb22";
+    const userC = "cccccccc-cccc-4ccc-8ccc-cccccccccc33";
+
+    await db.exec(`
+      insert into auth.users (id) values
+        ('${userA}'),
+        ('${userB}'),
+        ('${userC}')
+      on conflict (id) do nothing;
+      insert into public.consumer_profiles (id, email, is_anonymous) values
+        ('${userA}', 'ht-ai01c-a@example.my', false),
+        ('${userB}', 'ht-ai01c-b@example.my', false),
+        ('${userC}', 'ht-ai01c-c@example.my', false)
+      on conflict (id) do nothing;
+    `);
+
+    const t0 = "2026-12-06T08:00:00Z";
+    const tExpired = "2026-12-06T08:02:00Z"; // 120s later (> 45s lease)
+
+    // 1. Atomic pre-flight token & cost reservation blocks concurrent overrun BEFORE provider call
+    const resA1 = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_reserve_ai_discovery_usage(
+         'req_c_a1', $1, 'deepseek', 'deepseek-chat',
+         10, 20, 1, 5000, 0.500000, 45, $2::timestamptz, 3000, 0.300000
+       ) as res`,
+      [userA, t0]
+    );
+    assert.equal(resA1.rows[0].res.allowed, true);
+    assert.equal(resA1.rows[0].res.reserved_tokens, 3000);
+    assert.equal(Number(resA1.rows[0].res.global_daily_tokens), 3000);
+
+    // Concurrent User B requesting 2500 tokens (3000 + 2500 > 5000) -> denied GLOBAL_TOKEN_LIMIT
+    const resBTokenRace = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_reserve_ai_discovery_usage(
+         'req_c_b_tok', $1, 'deepseek', 'deepseek-chat',
+         10, 20, 1, 5000, 0.500000, 45, $2::timestamptz, 2500, 0.100000
+       ) as res`,
+      [userB, t0]
+    );
+    assert.equal(resBTokenRace.rows[0].res.allowed, false);
+    assert.equal(resBTokenRace.rows[0].res.reason, "GLOBAL_TOKEN_LIMIT");
+
+    // Concurrent User B requesting $0.25 (0.30 + 0.25 > 0.50) -> denied GLOBAL_SPEND_CAP
+    const resBSpendRace = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_reserve_ai_discovery_usage(
+         'req_c_b_spend', $1, 'deepseek', 'deepseek-chat',
+         10, 20, 1, 5000, 0.500000, 45, $2::timestamptz, 1500, 0.250000
+       ) as res`,
+      [userB, t0]
+    );
+    assert.equal(resBSpendRace.rows[0].res.allowed, false);
+    assert.equal(resBSpendRace.rows[0].res.reason, "GLOBAL_SPEND_CAP");
+
+    // 2. Reconcile User A to actual 1000 tokens / $0.10 -> releases 3000/$0.30 hold and records actuals
+    const recA1 = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_reconcile_ai_discovery_usage(
+         'req_c_a1', $1, 'completed', 800, 200, 0.100000, 2, 1100, $2::timestamptz
+       ) as res`,
+      [userA, t0]
+    );
+    assert.equal(recA1.rows[0].res.reconciled, true);
+    assert.equal(Number(recA1.rows[0].res.released_reserved_tokens), 3000);
+
+    // Replaying finalized request_id is BLOCKED (never allowed: true!)
+    const replayFinalized = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_reserve_ai_discovery_usage(
+         'req_c_a1', $1, 'deepseek', 'deepseek-chat',
+         10, 20, 1, 5000, 0.500000, 45, $2::timestamptz, 500, 0.050000
+       ) as res`,
+      [userA, t0]
+    );
+    assert.equal(replayFinalized.rows[0].res.allowed, false);
+    assert.equal(replayFinalized.rows[0].res.reason, "REQUEST_REPLAY_BLOCKED");
+
+    // 3. Failed, timeout, and aborted reconciliations accurately update global daily totals
+    await db.query(
+      `select public.hitown_reserve_ai_discovery_usage(
+         'req_c_a_fail', $1, 'deepseek', 'deepseek-chat',
+         10, 20, 1, 5000, 0.500000, 45, $2::timestamptz, 1000, 0.100000
+       )`,
+      [userA, t0]
+    );
+    await db.query(
+      `select public.hitown_reconcile_ai_discovery_usage(
+         'req_c_a_fail', $1, 'failed', 500, 100, 0.080000, 1, 900, $2::timestamptz
+       )`,
+      [userA, t0]
+    );
+    await db.query(
+      `select public.hitown_reserve_ai_discovery_usage(
+         'req_c_a_timeout', $1, 'deepseek', 'deepseek-chat',
+         10, 20, 1, 5000, 0.500000, 45, $2::timestamptz, 1000, 0.100000
+       )`,
+      [userA, t0]
+    );
+    await db.query(
+      `select public.hitown_reconcile_ai_discovery_usage(
+         'req_c_a_timeout', $1, 'timeout', 700, 0, 0.070000, 1, 30000, $2::timestamptz
+       )`,
+      [userA, t0]
+    );
+    await db.query(
+      `select public.hitown_reserve_ai_discovery_usage(
+         'req_c_b_abort', $1, 'deepseek', 'deepseek-chat',
+         10, 20, 1, 5000, 0.500000, 45, $2::timestamptz, 1000, 0.100000
+       )`,
+      [userB, t0]
+    );
+    await db.query(
+      `select public.hitown_reconcile_ai_discovery_usage(
+         'req_c_b_abort', $1, 'aborted', 400, 0, 0.050000, 0, 450, $2::timestamptz
+       )`,
+      [userB, t0]
+    );
+    // Duplicate reconcile does not double-count
+    await db.query(
+      `select public.hitown_reconcile_ai_discovery_usage(
+         'req_c_b_abort', $1, 'aborted', 9999, 9999, 9.99, 9, 9999, $2::timestamptz
+       )`,
+      [userB, t0]
+    );
+
+    // 4. Abandoned reservation releases reserved hold after lease expiry AND blocks replay
+    const resBAbandon = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_reserve_ai_discovery_usage(
+         'req_c_b_abandon', $1, 'deepseek', 'deepseek-chat',
+         10, 20, 1, 5000, 0.500000, 45, $2::timestamptz, 2000, 0.150000
+       ) as res`,
+      [userB, t0]
+    );
+    assert.equal(resBAbandon.rows[0].res.allowed, true);
+
+    // After lease expires, replaying 'req_c_b_abandon' reaps it and returns REQUEST_REPLAY_BLOCKED
+    const replayAbandoned = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_reserve_ai_discovery_usage(
+         'req_c_b_abandon', $1, 'deepseek', 'deepseek-chat',
+         10, 20, 1, 5000, 0.500000, 45, $2::timestamptz, 500, 0.050000
+       ) as res`,
+      [userB, tExpired]
+    );
+    assert.equal(replayAbandoned.rows[0].res.allowed, false);
+    assert.equal(replayAbandoned.rows[0].res.reason, "REQUEST_REPLAY_BLOCKED");
+
+    // Verify daily totals reflect exact actuals (1000+600+700+400 = 2700 tokens, $0.30 spend) and 0 reserved
+    const totalsBeforeDel = await db.query<{
+      requests_count: number;
+      reserved_tokens: string;
+      actual_tokens: string;
+      actual_cost_usd: string;
+      completed_count: number;
+      failed_count: number;
+      timeout_count: number;
+      aborted_count: number;
+      abandoned_count: number;
+    }>(`select * from public.ai_discovery_daily_totals where usage_date = '2026-12-06'`);
+    assert.equal(totalsBeforeDel.rows[0].requests_count, 5);
+    assert.equal(Number(totalsBeforeDel.rows[0].reserved_tokens), 0);
+    assert.equal(Number(totalsBeforeDel.rows[0].actual_tokens), 2700);
+    assert.equal(Number(totalsBeforeDel.rows[0].actual_cost_usd), 0.3);
+    assert.equal(totalsBeforeDel.rows[0].completed_count, 1);
+    assert.equal(totalsBeforeDel.rows[0].failed_count, 1);
+    assert.equal(totalsBeforeDel.rows[0].timeout_count, 1);
+    assert.equal(totalsBeforeDel.rows[0].aborted_count, 1);
+    assert.equal(totalsBeforeDel.rows[0].abandoned_count, 1);
+
+    // Give User B an active in-flight reservation right before deleting BOTH User A and User B
+    const resBInFlight = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_reserve_ai_discovery_usage(
+         'req_c_b_inflight_del', $1, 'deepseek', 'deepseek-chat',
+         10, 20, 1, 5000, 0.500000, 45, $2::timestamptz, 1200, 0.120000
+       ) as res`,
+      [userB, tExpired]
+    );
+    assert.equal(resBInFlight.rows[0].res.allowed, true);
+
+    // 5. Deletion-safe spend accounting: delete User A via RPC and User B via auth.users
+    await db.query(`select public.hitown_delete_consumer_account($1)`, [userA]);
+    await db.query(`delete from auth.users where id = $1`, [userB]);
+
+    // Personal usage rows are 100% removed
+    const personalRemaining = await db.query<{ cnt: string }>(
+      `select count(*)::text as cnt from public.ai_discovery_usage where user_id in ($1, $2)`,
+      [userA, userB]
+    );
+    assert.equal(personalRemaining.rows[0].cnt, "0");
+
+    // Global daily totals STILL preserve requests_count=6, actual_tokens=2700, actual_cost_usd=0.30,
+    // while releasing User B's deleted in-flight reserved hold cleanly (reserved_tokens=0)!
+    const totalsAfterDel = await db.query<{
+      requests_count: number;
+      reserved_tokens: string;
+      reserved_cost_usd: string;
+      actual_tokens: string;
+      actual_cost_usd: string;
+    }>(`select * from public.ai_discovery_daily_totals where usage_date = '2026-12-06'`);
+    assert.equal(totalsAfterDel.rows[0].requests_count, 6);
+    assert.equal(Number(totalsAfterDel.rows[0].reserved_tokens), 0);
+    assert.equal(Number(totalsAfterDel.rows[0].reserved_cost_usd), 0);
+    assert.equal(Number(totalsAfterDel.rows[0].actual_tokens), 2700);
+    assert.equal(Number(totalsAfterDel.rows[0].actual_cost_usd), 0.3);
+
+    // User C CANNOT bypass the daily token cap (2700 + 2500 > 5000) or spend cap ($0.30 + $0.25 > $0.50)
+    // even though User A & User B deleted their accounts!
+    const resCBlockedTok = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_reserve_ai_discovery_usage(
+         'req_c_c_tok', $1, 'deepseek', 'deepseek-chat',
+         10, 20, 1, 5000, 0.500000, 45, $2::timestamptz, 2500, 0.100000
+       ) as res`,
+      [userC, tExpired]
+    );
+    assert.equal(resCBlockedTok.rows[0].res.allowed, false);
+    assert.equal(resCBlockedTok.rows[0].res.reason, "GLOBAL_TOKEN_LIMIT");
+
+    const resCBlockedSpend = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_reserve_ai_discovery_usage(
+         'req_c_c_spend', $1, 'deepseek', 'deepseek-chat',
+         10, 20, 1, 5000, 0.500000, 45, $2::timestamptz, 500, 0.250000
+       ) as res`,
+      [userC, tExpired]
+    );
+    assert.equal(resCBlockedSpend.rows[0].res.allowed, false);
+    assert.equal(resCBlockedSpend.rows[0].res.reason, "GLOBAL_SPEND_CAP");
+
+    // 6. Strict RLS lockdown on public.ai_discovery_daily_totals (anon & authenticated denied)
+    await db.transaction(async (tx) => {
+      await tx.exec(`set local role anon;`);
+      await assert.rejects(() => tx.query(`select * from public.ai_discovery_daily_totals`));
+      await tx.rollback();
+    });
+    await db.transaction(async (tx) => {
+      await tx.exec(`
+        set local role authenticated;
+        select set_config('request.jwt.claim.sub', '${userC}', true);
+      `);
+      await assert.rejects(() => tx.query(`select * from public.ai_discovery_daily_totals`));
+      await tx.rollback();
+    });
+
+    await db.query(`delete from auth.users where id = $1`, [userC]);
+  });
 });

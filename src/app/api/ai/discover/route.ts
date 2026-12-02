@@ -1,6 +1,5 @@
-import { NextRequest, NextResponse } from "next/server";
-import { handleAiDiscoverRequest } from "@/lib/ai/discover-handler";
-import { isAiFeatureEnabled } from "@/lib/ai/usage-controls";
+import { NextRequest } from "next/server";
+import { handleAiDiscoverRequest, handleAiStatusRequest } from "@/lib/ai/discover-handler";
 
 export async function POST(request: NextRequest) {
   return handleAiDiscoverRequest(request);
@@ -8,12 +7,9 @@ export async function POST(request: NextRequest) {
 
 /**
  * Lightweight status probe so client UI can distinguish `HITOWN_AI_ENABLED=false`
- * cleanly without calling any paid AI provider or leaking secrets.
+ * (and server-enforced controlled test-account access) cleanly without calling
+ * any paid AI provider or leaking allowlists/secrets.
  */
-export async function GET() {
-  const enabled = isAiFeatureEnabled(process.env);
-  return NextResponse.json(
-    { enabled },
-    { status: 200, headers: { "Cache-Control": "no-store" } }
-  );
+export async function GET(request: NextRequest) {
+  return handleAiStatusRequest(request);
 }

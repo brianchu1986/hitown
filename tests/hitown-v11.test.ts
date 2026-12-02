@@ -58,12 +58,15 @@ import {
 import { runHiTownDiscoveryAgent } from "@/lib/ai/discovery-agent";
 import {
   estimateAiCostUsd,
+  estimatePreFlightAiBudget,
+  hasConfiguredAiTestAllowlist,
   isAiFeatureEnabled,
+  isUserAllowedForControlledAiTest,
   redactAiLogString,
   resolveAiUsageLimits,
   type AiUsageStore,
 } from "@/lib/ai/usage-controls";
-import { handleAiDiscoverRequest } from "@/lib/ai/discover-handler";
+import { handleAiDiscoverRequest, handleAiStatusRequest } from "@/lib/ai/discover-handler";
 import { SEED_CATEGORIES } from "@/data/batu-pahat-seed";
 import type { Model, ModelRequest, ModelResponse } from "@openai/agents";
 import {
@@ -4862,5 +4865,357 @@ describe("HT-M01C Authoritative Nationwide Marketplace Configuration", () => {
     assert.equal(observedUpgradeIfNoneMatch, undefined);
     assert.equal(upgraded.schema_version, 2);
     assert.equal(savedSchemaVersion, 2);
+  });
+});
+
+describe("HT-AI01C — Atomic AI Budget Reservations, In-Flight Accounting & Controlled DeepSeek Activation", () => {
+  const buildSimpleCatalogRepo = (): AiCatalogRepository => ({
+    getMarketplaceConfig: async () => ({
+      schema_version: 2,
+      config_version: "cfg_ht_ai01c",
+      source: "niaga_live",
+      authoritative: true,
+      is_expired: false,
+      etag: '"ai01c"',
+      updated_at: "2026-12-06T00:00:00Z",
+      last_validated_at: "2026-12-06T00:00:00Z",
+      states: MALAYSIA_STATES,
+      towns: BASELINE_MALAYSIA_TOWNS.slice(0, 3),
+      categories: DEFAULT_MARKETPLACE_CATEGORIES,
+      all_categories: DEFAULT_MARKETPLACE_CATEGORIES,
+      free_plan_offer: null,
+      compatibility: null,
+    }),
+    getCatalogData: async () => ({
+      states: MALAYSIA_STATES,
+      towns: BASELINE_MALAYSIA_TOWNS.slice(0, 3),
+      categories: DEFAULT_MARKETPLACE_CATEGORIES,
+      townStatus: "active",
+      configVersion: "cfg_ht_ai01c",
+      configSource: "niaga_live",
+      freePlanOffer: null,
+      compatibility: null,
+      collections: [],
+      merchantCards: [],
+      products: [],
+      source: "live",
+      liveSyncError: undefined,
+    }),
+    getOutletCatalog: async () => null,
+  });
+
+  it("reserves bounded pre-flight tokens/cost, blocks duplicate/replayed requests, and reconciles timeout/abort input tokens", async () => {
+    const limits = resolveAiUsageLimits({});
+    const pre = estimatePreFlightAiBudget({
+      provider: "deepseek",
+      model: "deepseek-chat",
+      limits,
+      promptChars: 120,
+      historyChars: 300,
+    });
+    assert.ok(pre.reservedTokens > 0 && pre.reservedTokens <= limits.maxRequestTotalTokens);
+    assert.ok(pre.reservedCostUsd > 0);
+
+    // 1. Handler passes pre-flight reservedTokens & reservedCostUsd + honors Idempotency-Key
+    let capturedReserve: Parameters<AiUsageStore["reserve"]>[0] | null = null;
+    const reconciled: Array<Parameters<AiUsageStore["reconcile"]>[0]> = [];
+    const seenIds = new Set<string>();
+    const store: AiUsageStore = {
+      reserve: async (p) => {
+        capturedReserve = p;
+        if (seenIds.has(p.requestId)) {
+          return {
+            allowed: false,
+            duplicate: true,
+            reason: "REQUEST_REPLAY_BLOCKED",
+            retryAfterSeconds: 1,
+          };
+        }
+        seenIds.add(p.requestId);
+        return {
+          allowed: true,
+          duplicate: false,
+          requestId: p.requestId,
+          reservedTokens: p.reservedTokens,
+          reservedCostUsd: p.reservedCostUsd,
+        };
+      },
+      reconcile: async (rec) => {
+        reconciled.push(rec);
+      },
+    };
+
+    const okModel: Model = {
+      async getResponse(): Promise<ModelResponse> {
+        return {
+          usage: { requests: 1, inputTokens: 320, outputTokens: 80, totalTokens: 400 } as never,
+          output: [
+            {
+              type: "message",
+              role: "assistant",
+              status: "completed",
+              content: [
+                {
+                  type: "output_text",
+                  text: JSON.stringify({
+                    reply: "No matching items found right now in Batu Pahat.",
+                    merchants: [],
+                    products: [],
+                    budget_summary: null,
+                    follow_up_suggestions: [],
+                    data_notes: [],
+                  }),
+                },
+              ],
+            } as never,
+          ],
+        };
+      },
+      async *getStreamedResponse() {
+        throw new Error("unused");
+      },
+    };
+
+    const makeAuth = (id = "33333333-3333-4333-8333-333333333333", email = "qa-ai@hitown.my") => async () => ({
+      user: { id, email, is_anonymous: false } as never,
+      accessToken: "jwt-token-1234567890abcdef",
+      userClient: {} as never,
+    });
+
+    const req1 = new Request("https://hitown.my/api/ai/discover", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Idempotency-Key": "req_idemp_001",
+      },
+      body: JSON.stringify({ prompt: "Find kopi in Batu Pahat", townId: "batu_pahat", locale: "en" }),
+    });
+    const res1 = await handleAiDiscoverRequest(req1, {
+      env: { HITOWN_AI_ENABLED: "true", DEEPSEEK_API_KEY: "sk-test" },
+      authenticate: makeAuth(),
+      usageStore: store,
+      agentOptions: {
+        repository: buildSimpleCatalogRepo(),
+        modelOverride: { provider: "deepseek", modelName: "deepseek-chat", model: okModel },
+      },
+    });
+    assert.equal(res1.status, 200);
+    assert.ok(capturedReserve !== null);
+    assert.equal((capturedReserve as Parameters<AiUsageStore["reserve"]>[0]).requestId, "ai_req_idemp_001");
+    assert.ok(((capturedReserve as Parameters<AiUsageStore["reserve"]>[0]).reservedTokens ?? 0) > 0);
+    assert.ok(((capturedReserve as Parameters<AiUsageStore["reserve"]>[0]).reservedCostUsd ?? 0) > 0);
+    assert.equal(reconciled[0].status, "completed");
+
+    // 2. Replaying same Idempotency-Key returns 409 REQUEST_REPLAY_BLOCKED without calling model
+    let replayModelCalled = false;
+    const replayRes = await handleAiDiscoverRequest(
+      new Request("https://hitown.my/api/ai/discover", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": "req_idemp_001",
+        },
+        body: JSON.stringify({ prompt: "Find kopi in Batu Pahat", townId: "batu_pahat", locale: "en" }),
+      }),
+      {
+        env: { HITOWN_AI_ENABLED: "true", DEEPSEEK_API_KEY: "sk-test" },
+        authenticate: makeAuth(),
+        usageStore: store,
+        agentOptions: {
+          repository: buildSimpleCatalogRepo(),
+          modelOverride: {
+            provider: "deepseek",
+            modelName: "deepseek-chat",
+            model: {
+              async getResponse() {
+                replayModelCalled = true;
+                throw new Error("should not be called");
+              },
+              async *getStreamedResponse() {
+                throw new Error("unused");
+              },
+            },
+          },
+        },
+      }
+    );
+    assert.equal(replayRes.status, 409);
+    assert.equal((await replayRes.json()).error.code, "REQUEST_REPLAY_BLOCKED");
+    assert.equal(replayModelCalled, false);
+
+    // 3. Duplicate in-flight reservation (allowed: true, duplicate: true) also refuses double provider call
+    const dupInFlightRes = await handleAiDiscoverRequest(
+      new Request("https://hitown.my/api/ai/discover", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: "Find kopi", townId: "batu_pahat", locale: "en" }),
+      }),
+      {
+        env: { HITOWN_AI_ENABLED: "true", DEEPSEEK_API_KEY: "sk-test" },
+        authenticate: makeAuth(),
+        usageStore: {
+          reserve: async (p) => ({ allowed: true, duplicate: true, requestId: p.requestId }),
+          reconcile: async () => {},
+        },
+      }
+    );
+    assert.equal(dupInFlightRes.status, 409);
+
+    // 4. Timeout during turn 1 records conservative estimated input tokens & cost (never $0)
+    const timeoutModel: Model = {
+      async getResponse(): Promise<ModelResponse> {
+        const err = new Error("Request timed out");
+        err.name = "ModelTimeoutError";
+        throw err;
+      },
+      async *getStreamedResponse() {
+        throw new Error("unused");
+      },
+    };
+    const timeoutRes = await handleAiDiscoverRequest(
+      new Request("https://hitown.my/api/ai/discover", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: "Recommend breakfast", townId: "batu_pahat", locale: "en" }),
+      }),
+      {
+        env: { HITOWN_AI_ENABLED: "true", DEEPSEEK_API_KEY: "sk-test" },
+        authenticate: makeAuth(),
+        usageStore: store,
+        agentOptions: {
+          repository: buildSimpleCatalogRepo(),
+          modelOverride: { provider: "deepseek", modelName: "deepseek-chat", model: timeoutModel },
+        },
+      }
+    );
+    assert.equal(timeoutRes.status, 504);
+    assert.equal(reconciled[1].status, "timeout");
+    assert.ok(reconciled[1].inputTokens > 0);
+    assert.ok(reconciled[1].estimatedCostUsd > 0);
+  });
+
+  it("enforces controlled DeepSeek test-account allowlist while keeping HITOWN_AI_ENABLED=false publicly", async () => {
+    const controlledEnv = {
+      HITOWN_AI_ENABLED: "false",
+      AI_PROVIDER: "deepseek",
+      DEEPSEEK_API_KEY: "sk-deepseek-controlled-test",
+      AI_TEST_ACCOUNT_EMAILS: "QA-Tester@hitown.my, ops@hitown.my",
+      AI_TEST_ACCOUNT_USER_IDS: "55555555-5555-4555-8555-555555555555",
+    };
+
+    assert.equal(isAiFeatureEnabled(controlledEnv), false);
+    assert.equal(hasConfiguredAiTestAllowlist(controlledEnv), true);
+    assert.equal(
+      isUserAllowedForControlledAiTest(
+        { id: "11111111-1111-4111-8111-111111111111", email: "qa-tester@hitown.my", is_anonymous: false },
+        controlledEnv
+      ),
+      true
+    );
+    assert.equal(
+      isUserAllowedForControlledAiTest(
+        { id: "55555555-5555-4555-8555-555555555555", email: "by-id@example.my", is_anonymous: false },
+        controlledEnv
+      ),
+      true
+    );
+    // Anonymous or non-allowlisted registered user -> denied!
+    assert.equal(
+      isUserAllowedForControlledAiTest(
+        { id: "55555555-5555-4555-8555-555555555555", email: null, is_anonymous: true },
+        controlledEnv
+      ),
+      false
+    );
+    assert.equal(
+      isUserAllowedForControlledAiTest(
+        { id: "99999999-9999-4999-8999-999999999999", email: "public@example.my", is_anonymous: false },
+        controlledEnv
+      ),
+      false
+    );
+
+    // GET /api/ai/discover stays { enabled: false } for guests & regular registered users,
+    // and returns { enabled: true, mode: "controlled_test" } ONLY for verified allowlisted users
+    const guestStatus = await handleAiStatusRequest(new Request("https://hitown.my/api/ai/discover"), {
+      env: controlledEnv,
+      authenticate: async () => null,
+    });
+    assert.deepEqual(await guestStatus.json(), { enabled: false });
+
+    const regularStatus = await handleAiStatusRequest(new Request("https://hitown.my/api/ai/discover"), {
+      env: controlledEnv,
+      authenticate: async () => ({
+        user: { id: "99999999-9999-4999-8999-999999999999", email: "public@example.my", is_anonymous: false } as never,
+        accessToken: "reg-jwt",
+        userClient: {} as never,
+      }),
+    });
+    assert.deepEqual(await regularStatus.json(), { enabled: false });
+
+    const testerStatus = await handleAiStatusRequest(new Request("https://hitown.my/api/ai/discover"), {
+      env: controlledEnv,
+      authenticate: async () => ({
+        user: { id: "11111111-1111-4111-8111-111111111111", email: "qa-tester@hitown.my", is_anonymous: false } as never,
+        accessToken: "tester-jwt",
+        userClient: {} as never,
+      }),
+    });
+    assert.deepEqual(await testerStatus.json(), { enabled: true, mode: "controlled_test" });
+
+    // POST /api/ai/discover denies regular registered users with 503 AI_DISABLED
+    const regularPost = await handleAiDiscoverRequest(
+      new Request("https://hitown.my/api/ai/discover", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: "Find kopi", townId: "batu_pahat", locale: "en" }),
+      }),
+      {
+        env: controlledEnv,
+        authenticate: async () => ({
+          user: { id: "99999999-9999-4999-8999-999999999999", email: "public@example.my", is_anonymous: false } as never,
+          accessToken: "reg-jwt",
+          userClient: {} as never,
+        }),
+      }
+    );
+    assert.equal(regularPost.status, 503);
+    assert.equal((await regularPost.json()).error.code, "AI_DISABLED");
+
+    // POST /api/ai/discover allows allowlisted test account through to DeepSeek (and still fails closed
+    // with zero silent OpenAI fallback if DEEPSEEK_API_KEY is missing!)
+    const missingDeepSeekRes = await handleAiDiscoverRequest(
+      new Request("https://hitown.my/api/ai/discover", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: "Find kopi", townId: "batu_pahat", locale: "en" }),
+      }),
+      {
+        env: {
+          ...controlledEnv,
+          DEEPSEEK_API_KEY: "",
+          OPENAI_API_KEY: "sk-openai-must-not-be-used",
+        },
+        authenticate: async () => ({
+          user: { id: "11111111-1111-4111-8111-111111111111", email: "qa-tester@hitown.my", is_anonymous: false } as never,
+          accessToken: "tester-jwt",
+          userClient: {} as never,
+        }),
+      }
+    );
+    assert.equal(missingDeepSeekRes.status, 503);
+    const missingBody = await missingDeepSeekRes.json();
+    assert.equal(missingBody.error.code, "AI_NOT_CONFIGURED");
+    assert.equal(missingBody.error.provider, "deepseek");
+
+    // Verify wrangler.jsonc & .env.example preserve mandatory HT-M01C & HT-AI01C invariants
+    const wranglerText = fs.readFileSync(path.join(process.cwd(), "wrangler.jsonc"), "utf8");
+    assert.ok(wranglerText.includes('"HITOWN_REQUIRE_AUTHORITATIVE_CONFIG": "true"'));
+    assert.ok(wranglerText.includes('"HITOWN_WEBHOOKS_ENABLED": "false"'));
+    assert.ok(wranglerText.includes('"HITOWN_AI_ENABLED": "false"'));
+
+    const envExample = fs.readFileSync(path.join(process.cwd(), ".env.example"), "utf8");
+    assert.ok(envExample.includes("AI_TEST_ACCOUNT_EMAILS="));
+    assert.ok(envExample.includes("AI_TEST_ACCOUNT_USER_IDS="));
   });
 });

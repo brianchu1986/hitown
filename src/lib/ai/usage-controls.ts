@@ -37,6 +37,8 @@ export interface AiUsageLimitsConfig {
 
 export interface AiUsageEnvLike extends AiProviderEnvLike {
   HITOWN_AI_ENABLED?: string;
+  AI_TEST_ACCOUNT_EMAILS?: string;
+  AI_TEST_ACCOUNT_USER_IDS?: string;
   AI_USER_DAILY_LIMIT?: string;
   AI_GLOBAL_DAILY_LIMIT?: string;
   AI_USER_CONCURRENCY_LIMIT?: string;
@@ -54,6 +56,108 @@ export interface AiUsageEnvLike extends AiProviderEnvLike {
  */
 export function isAiFeatureEnabled(env: AiUsageEnvLike = process.env): boolean {
   return (env.HITOWN_AI_ENABLED || "").trim().toLowerCase() === "true";
+}
+
+function parseCsvSet(raw: string | undefined): Set<string> {
+  if (!raw || !raw.trim()) return new Set();
+  return new Set(
+    raw
+      .split(",")
+      .map((entry) => entry.trim().toLowerCase())
+      .filter((entry) => entry.length > 0)
+  );
+}
+
+/**
+ * Parses strictly server-side controlled-testing allowlists (`AI_TEST_ACCOUNT_EMAILS`
+ * and `AI_TEST_ACCOUNT_USER_IDS`). Empty by default; never exposed to clients.
+ */
+export function parseAiTestAllowlist(env: AiUsageEnvLike = process.env): {
+  emails: Set<string>;
+  userIds: Set<string>;
+} {
+  return {
+    emails: parseCsvSet(env.AI_TEST_ACCOUNT_EMAILS),
+    userIds: parseCsvSet(env.AI_TEST_ACCOUNT_USER_IDS),
+  };
+}
+
+export function hasConfiguredAiTestAllowlist(env: AiUsageEnvLike = process.env): boolean {
+  const { emails, userIds } = parseAiTestAllowlist(env);
+  return emails.size > 0 || userIds.size > 0;
+}
+
+/**
+ * Checks whether an authenticated, verified, non-anonymous Supabase user is explicitly
+ * allowlisted for controlled AI verification while `HITOWN_AI_ENABLED="false"`.
+ */
+export function isUserAllowedForControlledAiTest(
+  user: { id?: string | null; email?: string | null; is_anonymous?: boolean | null } | null | undefined,
+  env: AiUsageEnvLike = process.env
+): boolean {
+  if (!user || user.is_anonymous === true || !user.email) return false;
+  const { emails, userIds } = parseAiTestAllowlist(env);
+  if (emails.size === 0 && userIds.size === 0) return false;
+
+  const normalizedEmail = user.email.trim().toLowerCase();
+  const normalizedId = (user.id || "").trim().toLowerCase();
+  return (
+    (normalizedEmail.length > 0 && emails.has(normalizedEmail)) ||
+    (normalizedId.length > 0 && userIds.has(normalizedId))
+  );
+}
+
+export interface PreFlightAiBudgetEstimate {
+  reservedInputTokens: number;
+  reservedOutputTokens: number;
+  reservedTokens: number;
+  reservedCostUsd: number;
+}
+
+/**
+ * Computes a bounded, conservative pre-flight token & USD cost reservation before
+ * invoking DeepSeek/OpenAI so concurrent cross-isolate requests can NEVER exceed
+ * daily global token or daily spend caps.
+ */
+export function estimatePreFlightAiBudget(params: {
+  provider: AiProviderName;
+  model: string;
+  limits: AiUsageLimitsConfig;
+  promptChars: number;
+  historyChars?: number;
+}): PreFlightAiBudgetEstimate {
+  const safePromptChars = Math.max(0, Math.min(2_000, Math.floor(params.promptChars || 0)));
+  const safeHistoryChars = Math.max(
+    0,
+    Math.min(params.limits.maxInputContextChars, Math.floor(params.historyChars || 0))
+  );
+  // Conservative char-to-token conversion (~3 chars/token for mixed EN/BM/ZH) plus
+  // system instructions, tool schemas, and tool-result overhead across up to 2 turns.
+  const userContextTokens = Math.ceil((safePromptChars + safeHistoryChars) / 3);
+  const reservedOutputTokens = Math.max(
+    128,
+    Math.min(params.limits.maxOutputTokens, params.limits.maxRequestTotalTokens)
+  );
+  const rawInputTokens = 1_400 + userContextTokens * 2;
+  const maxAllowedInput = Math.max(0, params.limits.maxRequestTotalTokens - reservedOutputTokens);
+  const reservedInputTokens = Math.max(256, Math.min(maxAllowedInput, rawInputTokens));
+  const reservedTokens = Math.min(
+    params.limits.maxRequestTotalTokens,
+    reservedInputTokens + reservedOutputTokens
+  );
+  const reservedCostUsd = estimateAiCostUsd({
+    provider: params.provider,
+    model: params.model,
+    inputTokens: reservedInputTokens,
+    outputTokens: reservedOutputTokens,
+  });
+
+  return {
+    reservedInputTokens,
+    reservedOutputTokens,
+    reservedTokens,
+    reservedCostUsd,
+  };
 }
 
 function clampInt(raw: string | undefined, fallback: number, min: number, max: number): number {
@@ -158,7 +262,8 @@ export type AiQuotaDenialReason =
   | "USER_DAILY_LIMIT"
   | "GLOBAL_DAILY_LIMIT"
   | "GLOBAL_TOKEN_LIMIT"
-  | "GLOBAL_SPEND_CAP";
+  | "GLOBAL_SPEND_CAP"
+  | "REQUEST_REPLAY_BLOCKED";
 
 export type AiTerminalUsageStatus = "completed" | "failed" | "timeout" | "aborted";
 
@@ -167,11 +272,14 @@ export type AiReservationOutcome =
       allowed: true;
       duplicate: boolean;
       requestId: string;
+      reservedTokens?: number;
+      reservedCostUsd?: number;
     }
   | {
       allowed: false;
       reason: AiQuotaDenialReason;
       retryAfterSeconds: number;
+      duplicate?: boolean;
     };
 
 export interface AiUsageStore {
@@ -181,6 +289,8 @@ export interface AiUsageStore {
     provider: AiProviderName;
     model: string;
     limits: AiUsageLimitsConfig;
+    reservedTokens?: number;
+    reservedCostUsd?: number;
   }) => Promise<AiReservationOutcome>;
   reconcile: (params: {
     requestId: string;
@@ -215,6 +325,8 @@ export function createSupabaseAiUsageStore(serviceClient: SupabaseClient): AiUsa
         p_global_daily_token_limit: params.limits.globalDailyTokenLimit,
         p_global_daily_spend_cap_usd: params.limits.globalDailySpendCapUsd,
         p_lease_seconds: params.limits.leaseSeconds,
+        p_reserved_tokens: Math.max(0, Math.floor(params.reservedTokens ?? 0)),
+        p_reserved_cost_usd: Math.max(0, Number((params.reservedCostUsd ?? 0).toFixed(6))),
       });
 
       if (error || !data || typeof data !== "object") {
@@ -229,6 +341,12 @@ export function createSupabaseAiUsageStore(serviceClient: SupabaseClient): AiUsa
           allowed: true,
           duplicate: row.duplicate === true,
           requestId: typeof row.request_id === "string" ? row.request_id : params.requestId,
+          reservedTokens:
+            typeof row.reserved_tokens === "number" ? row.reserved_tokens : params.reservedTokens,
+          reservedCostUsd:
+            typeof row.reserved_cost_usd === "number"
+              ? row.reserved_cost_usd
+              : params.reservedCostUsd,
         };
       }
 
@@ -239,6 +357,7 @@ export function createSupabaseAiUsageStore(serviceClient: SupabaseClient): AiUsa
         "GLOBAL_DAILY_LIMIT",
         "GLOBAL_TOKEN_LIMIT",
         "GLOBAL_SPEND_CAP",
+        "REQUEST_REPLAY_BLOCKED",
       ]);
       const reason: AiQuotaDenialReason = validReasons.has(reasonRaw as AiQuotaDenialReason)
         ? (reasonRaw as AiQuotaDenialReason)
@@ -248,7 +367,12 @@ export function createSupabaseAiUsageStore(serviceClient: SupabaseClient): AiUsa
           ? Math.max(1, Math.floor(row.retry_after_seconds))
           : 60;
 
-      return { allowed: false, reason, retryAfterSeconds };
+      return {
+        allowed: false,
+        reason,
+        retryAfterSeconds,
+        duplicate: row.duplicate === true,
+      };
     },
 
     async reconcile(params): Promise<void> {

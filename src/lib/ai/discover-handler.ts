@@ -10,7 +10,10 @@ import { AiProviderConfigError, resolveAiProviderConfig } from "@/lib/ai/provide
 import {
   AiQuotaStoreUnavailableError,
   createSupabaseAiUsageStore,
+  estimatePreFlightAiBudget,
+  hasConfiguredAiTestAllowlist,
   isAiFeatureEnabled,
+  isUserAllowedForControlledAiTest,
   redactAiLogString,
   resolveAiUsageLimits,
   type AiQuotaDenialReason,
@@ -65,27 +68,92 @@ function errorJson(
 }
 
 function mapQuotaDenialMessage(reason: AiQuotaDenialReason): {
-  code: "CONCURRENCY_LIMIT" | "QUOTA_EXCEEDED";
+  status: number;
+  code: "CONCURRENCY_LIMIT" | "QUOTA_EXCEEDED" | "REQUEST_REPLAY_BLOCKED";
   message: string;
 } {
+  if (reason === "REQUEST_REPLAY_BLOCKED") {
+    return {
+      status: 409,
+      code: "REQUEST_REPLAY_BLOCKED",
+      message: "This AI discovery request ID has already been processed. Please send a new question.",
+    };
+  }
   if (reason === "USER_CONCURRENCY_LIMIT") {
     return {
+      status: 429,
       code: "CONCURRENCY_LIMIT",
       message: "You already have an active Hi!Town AI search in progress. Please wait a moment.",
     };
   }
   if (reason === "USER_DAILY_LIMIT") {
     return {
+      status: 429,
       code: "QUOTA_EXCEEDED",
       message:
         "You have reached today's Hi!Town AI discovery limit. You can continue browsing all shops in Explore.",
     };
   }
   return {
+    status: 429,
     code: "QUOTA_EXCEEDED",
     message:
       "Hi!Town AI has reached today's usage limit. Please check back tomorrow or browse all shops in Explore.",
   };
+}
+
+const VALID_CLIENT_REQUEST_ID_RE = /^[A-Za-z0-9_-]{8,80}$/;
+
+function resolveDiscoveryRequestId(request: Request): string {
+  const raw =
+    request.headers.get("Idempotency-Key")?.trim() ||
+    request.headers.get("X-Request-Id")?.trim() ||
+    "";
+  if (raw && VALID_CLIENT_REQUEST_ID_RE.test(raw)) {
+    return `ai_${raw}`;
+  }
+  return `ai_${crypto.randomUUID()}`;
+}
+
+export interface HandleAiStatusDeps {
+  env?: AiUsageEnvLike;
+  authenticate?: typeof authenticateConsumerRequest;
+}
+
+/**
+ * Server-side status probe for `GET /api/ai/discover`.
+ * - Returns `{ enabled: true, mode: "public" }` when `HITOWN_AI_ENABLED="true"`.
+ * - When `HITOWN_AI_ENABLED="false"` and a server-side controlled test allowlist is configured,
+ *   returns `{ enabled: true, mode: "controlled_test" }` ONLY for verified allowlisted registered
+ *   users; returns `{ enabled: false }` for everyone else without disclosing the allowlist.
+ */
+export async function handleAiStatusRequest(
+  request: Request,
+  deps?: HandleAiStatusDeps
+): Promise<Response> {
+  const env = deps?.env ?? process.env;
+  if (isAiFeatureEnabled(env)) {
+    return Response.json(
+      { enabled: true, mode: "public" },
+      { status: 200, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  if (hasConfiguredAiTestAllowlist(env)) {
+    const authFn = deps?.authenticate ?? authenticateConsumerRequest;
+    const auth = await authFn(request).catch(() => null);
+    if (auth && isUserAllowedForControlledAiTest(auth.user, env)) {
+      return Response.json(
+        { enabled: true, mode: "controlled_test" },
+        { status: 200, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+  }
+
+  return Response.json(
+    { enabled: false },
+    { status: 200, headers: { "Cache-Control": "no-store" } }
+  );
 }
 
 export interface HandleAiDiscoverDeps {
@@ -112,8 +180,11 @@ export async function handleAiDiscoverRequest(
 ): Promise<Response> {
   const env = deps?.env ?? process.env;
 
+  const publicEnabled = isAiFeatureEnabled(env);
+  const controlledTestConfigured = !publicEnabled && hasConfiguredAiTestAllowlist(env);
+
   // 1. Server-side feature flag gate (defaults false even if API key is provisioned)
-  if (!isAiFeatureEnabled(env)) {
+  if (!publicEnabled && !controlledTestConfigured) {
     return errorJson(503, {
       code: "AI_DISABLED",
       message:
@@ -125,19 +196,33 @@ export async function handleAiDiscoverRequest(
   // 2. Registered customer authentication (never trust client-supplied user IDs)
   const authFn = deps?.authenticate ?? authenticateConsumerRequest;
   const auth = await authFn(request);
-  if (!auth) {
-    return errorJson(401, {
-      code: "AUTH_REQUIRED",
-      message: "Please sign in with a registered Hi!Town account to use Hi!Town AI discovery.",
-      retryable: false,
-    });
-  }
-  if (auth.user.is_anonymous === true || !auth.user.email) {
-    return errorJson(403, {
-      code: "ANONYMOUS_NOT_ALLOWED",
-      message: "A registered email account is required to use Hi!Town AI discovery.",
-      retryable: false,
-    });
+
+  // When HITOWN_AI_ENABLED is false and controlled test allowlist is active,
+  // non-allowlisted callers receive 503 AI_DISABLED so general public traffic stays off.
+  if (!publicEnabled) {
+    if (!auth || !isUserAllowedForControlledAiTest(auth.user, env)) {
+      return errorJson(503, {
+        code: "AI_DISABLED",
+        message:
+          "Hi!Town AI discovery is currently turned off. You can browse all local shops and menus in Explore.",
+        retryable: false,
+      });
+    }
+  } else {
+    if (!auth) {
+      return errorJson(401, {
+        code: "AUTH_REQUIRED",
+        message: "Please sign in with a registered Hi!Town account to use Hi!Town AI discovery.",
+        retryable: false,
+      });
+    }
+    if (auth.user.is_anonymous === true || !auth.user.email) {
+      return errorJson(403, {
+        code: "ANONYMOUS_NOT_ALLOWED",
+        message: "A registered email account is required to use Hi!Town AI discovery.",
+        retryable: false,
+      });
+    }
   }
   const userId = auth.user.id;
 
@@ -226,7 +311,19 @@ export async function handleAiDiscoverRequest(
     });
   }
 
-  const requestId = `ai_${crypto.randomUUID()}`;
+  const requestId = resolveDiscoveryRequestId(request);
+  const historyChars = (parsed.data.history ?? []).reduce(
+    (sum, turn) => sum + turn.content.length,
+    0
+  );
+  const preFlightBudget = estimatePreFlightAiBudget({
+    provider: providerName,
+    model: modelName,
+    limits,
+    promptChars: parsed.data.prompt.length,
+    historyChars,
+  });
+
   let reserved = false;
   try {
     const reservation = await usageStore.reserve({
@@ -235,20 +332,37 @@ export async function handleAiDiscoverRequest(
       provider: providerName,
       model: modelName,
       limits,
+      reservedTokens: preFlightBudget.reservedTokens,
+      reservedCostUsd: preFlightBudget.reservedCostUsd,
     });
 
     if (!reservation.allowed) {
       const mapped = mapQuotaDenialMessage(reservation.reason);
       return errorJson(
-        429,
+        mapped.status,
         {
           code: mapped.code,
           message: mapped.message,
           retryable: reservation.reason === "USER_CONCURRENCY_LIMIT",
-          retryAfterSeconds: reservation.retryAfterSeconds,
+          retryAfterSeconds:
+            mapped.status === 429 ? reservation.retryAfterSeconds : undefined,
           limitReason: reservation.reason,
         },
-        { "Retry-After": String(reservation.retryAfterSeconds) }
+        mapped.status === 429
+          ? { "Retry-After": String(reservation.retryAfterSeconds) }
+          : undefined
+      );
+    }
+    if (reservation.duplicate) {
+      return errorJson(
+        409,
+        {
+          code: "CONCURRENCY_LIMIT",
+          message: "This AI discovery request is already in progress. Please wait a moment.",
+          retryable: true,
+          limitReason: "DUPLICATE_IN_FLIGHT_REQUEST",
+        },
+        { "Retry-After": "3" }
       );
     }
     reserved = true;

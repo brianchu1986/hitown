@@ -154,37 +154,72 @@ function buildConversationPrompt(request: AiDiscoveryRequest, maxChars: number):
   return joined.slice(joined.length - maxChars);
 }
 
+function estimateModelRequestInputTokens(req: ModelRequest): number {
+  try {
+    const serialized = JSON.stringify({
+      systemInstructions: req.systemInstructions ?? "",
+      input: req.input ?? "",
+    });
+    return Math.max(128, Math.ceil(serialized.length / 4));
+  } catch {
+    return 512;
+  }
+}
+
 /**
  * Wraps an `@openai/agents` Model to meter exact input/output tokens across all turns
- * (even when a run later errors, times out, or aborts) and enforce a hard per-request
- * total token budget.
+ * (even when a run later errors, times out, or aborts), track conservative input token
+ * estimates for in-flight turns interrupted by timeout/abort, and enforce a hard
+ * per-request total token budget.
  */
 function createMeteredModel(
   inner: Model,
   maxRequestTotalTokens: number
 ): {
   model: Model;
-  getTokens: () => { inputTokens: number; outputTokens: number; totalTokens: number };
+  getTokens: (options?: { includeUnmeteredInFlight?: boolean }) => {
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+  };
 } {
   let inputTokens = 0;
   let outputTokens = 0;
+  let inFlightEstimatedInputTokens = 0;
 
   const metered: Model = {
     async getResponse(req: ModelRequest): Promise<ModelResponse> {
       if (inputTokens + outputTokens >= maxRequestTotalTokens) {
         throw new Error("REQUEST_TOKEN_BUDGET_EXCEEDED");
       }
-      const res = await inner.getResponse(req);
-      const usage = res.usage as
-        | { inputTokens?: number; outputTokens?: number; totalTokens?: number }
-        | undefined;
-      if (usage) {
-        const turnIn = Math.max(0, Math.floor(usage.inputTokens ?? 0));
-        const turnOut = Math.max(0, Math.floor(usage.outputTokens ?? 0));
-        inputTokens += turnIn;
-        outputTokens += turnOut;
+      const estimatedTurnInput = estimateModelRequestInputTokens(req);
+      inFlightEstimatedInputTokens = estimatedTurnInput;
+      try {
+        const res = await inner.getResponse(req);
+        const usage = res.usage as
+          | { inputTokens?: number; outputTokens?: number; totalTokens?: number }
+          | undefined;
+        if (usage) {
+          const turnIn = Math.max(0, Math.floor(usage.inputTokens ?? 0));
+          const turnOut = Math.max(0, Math.floor(usage.outputTokens ?? 0));
+          inputTokens += turnIn;
+          outputTokens += turnOut;
+        }
+        inFlightEstimatedInputTokens = 0;
+        return res;
+      } catch (err) {
+        // Capture provider usage if attached directly to an SDK error
+        const errUsage =
+          err && typeof err === "object" && "usage" in err
+            ? ((err as { usage?: { inputTokens?: number; outputTokens?: number } }).usage ?? null)
+            : null;
+        if (errUsage) {
+          inputTokens += Math.max(0, Math.floor(errUsage.inputTokens ?? 0));
+          outputTokens += Math.max(0, Math.floor(errUsage.outputTokens ?? 0));
+          inFlightEstimatedInputTokens = 0;
+        }
+        throw err;
       }
-      return res;
     },
     getStreamedResponse(req: ModelRequest) {
       return inner.getStreamedResponse(req);
@@ -193,11 +228,21 @@ function createMeteredModel(
 
   return {
     model: metered,
-    getTokens: () => ({
-      inputTokens,
-      outputTokens,
-      totalTokens: inputTokens + outputTokens,
-    }),
+    getTokens: (options) => {
+      const extraIn =
+        options?.includeUnmeteredInFlight && inFlightEstimatedInputTokens > 0
+          ? Math.min(
+              Math.max(0, maxRequestTotalTokens - (inputTokens + outputTokens)),
+              inFlightEstimatedInputTokens
+            )
+          : 0;
+      const totalIn = inputTokens + extraIn;
+      return {
+        inputTokens: totalIn,
+        outputTokens,
+        totalTokens: totalIn + outputTokens,
+      };
+    },
   };
 }
 
@@ -293,8 +338,8 @@ export async function runHiTownDiscoveryAgentWithUsage(
     }
   }
 
-  const snapshotUsage = (): AiExecutionUsageMetrics => {
-    const tokens = metered.getTokens();
+  const snapshotUsage = (includeUnmeteredInFlight = false): AiExecutionUsageMetrics => {
+    const tokens = metered.getTokens({ includeUnmeteredInFlight });
     return {
       provider: resolvedModel.provider,
       model: resolvedModel.modelName,
@@ -345,7 +390,6 @@ export async function runHiTownDiscoveryAgentWithUsage(
       usage: snapshotUsage(),
     };
   } catch (err) {
-    const usage = snapshotUsage();
     const isCallerAborted = Boolean(options?.signal?.aborted) && !timedOut;
     const isTimeout =
       timedOut ||
@@ -357,6 +401,10 @@ export async function runHiTownDiscoveryAgentWithUsage(
       : isCallerAborted || (err instanceof Error && err.name === "AbortError")
       ? "aborted"
       : "failed";
+
+    // On timeout or abort while a provider turn was already in flight, account for
+    // conservative estimated input tokens so interrupted upstream calls are never $0.
+    const usage = snapshotUsage(terminalStatus === "timeout" || terminalStatus === "aborted");
 
     throw new AiAgentExecutionError(
       err instanceof Error ? err.message : "AI discovery run failed",

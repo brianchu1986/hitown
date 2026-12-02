@@ -70,21 +70,37 @@ export function AskHiTownAi({
   const abortRef = useRef<AbortController | null>(null);
   const lastSubmittedRef = useRef<{ prompt: string; budget: number | null } | null>(null);
 
-  // Check server-side HITOWN_AI_ENABLED status without triggering any paid model calls
+  // Check server-side HITOWN_AI_ENABLED (and optional server-enforced controlled test-account
+  // access for registered users) without triggering any paid model calls
   useEffect(() => {
     let active = true;
-    fetch("/api/ai/discover", { method: "GET", cache: "no-store" })
-      .then((res) => (res.ok ? res.json() : { enabled: false }))
-      .then((data: { enabled?: boolean }) => {
+    (async () => {
+      try {
+        const headers: Record<string, string> = {};
+        if (isRegisteredUser) {
+          const supabaseMod = await import("@/lib/supabase/client");
+          const supabase = supabaseMod.getSupabaseBrowserClient();
+          const sessionRes = supabase ? await supabase.auth.getSession() : null;
+          const accessToken = sessionRes?.data?.session?.access_token;
+          if (accessToken) {
+            headers.Authorization = `Bearer ${accessToken}`;
+          }
+        }
+        const res = await fetch("/api/ai/discover", {
+          method: "GET",
+          cache: "no-store",
+          headers,
+        });
+        const data = (res.ok ? await res.json() : { enabled: false }) as { enabled?: boolean };
         if (active) setAiEnabled(data?.enabled === true);
-      })
-      .catch(() => {
+      } catch {
         if (active) setAiEnabled(false);
-      });
+      }
+    })();
     return () => {
       active = false;
     };
-  }, []);
+  }, [isRegisteredUser, authUser?.id]);
 
   // Clean up any in-flight request on unmount
   useEffect(() => {

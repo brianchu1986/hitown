@@ -101,7 +101,8 @@ export type AiDiscoveryErrorCode =
   | "AI_NOT_CONFIGURED"
   | "AI_PROVIDER_ERROR"
   | "AI_TIMEOUT"
-  | "REQUEST_ABORTED";
+  | "REQUEST_ABORTED"
+  | "REQUEST_REPLAY_BLOCKED";
 
 export interface AiDiscoveryErrorResponse {
   ok: false;
