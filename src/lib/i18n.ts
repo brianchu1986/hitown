@@ -516,6 +516,36 @@ export interface Dictionary {
     noEligibleMissionsNote: string;
     nonFinancialFootnote: string;
   };
+  aiDiscovery: {
+    badge: string;
+    title: string;
+    subtitle: (townName: string) => string;
+    exploreToggleOpen: string;
+    exploreToggleClose: string;
+    inputPlaceholder: string;
+    sendCta: string;
+    cancelCta: string;
+    loadingText: string;
+    newChatCta: string;
+    budgetLabel: string;
+    budgetAny: string;
+    budgetUnderRm: (rm: number) => string;
+    suggestedTitle: string;
+    suggestedPrompts: readonly string[];
+    merchantsHeading: string;
+    productsHeading: string;
+    viewShopCta: string;
+    viewItemCta: string;
+    estimatedBudgetBadge: string;
+    estimatedTotalLabel: (totalFormatted: string, budgetRm: number) => string;
+    followUpTitle: string;
+    groundedFootnote: string;
+    errorUnavailableTitle: string;
+    errorUnavailableBody: string;
+    retryCta: string;
+    browseExploreCta: string;
+    cancelledNotice: string;
+  };
   deliveryStates: Record<DeliveryState, { label: string; description: string }>;
   merchantStatuses: Record<MerchantInquiryStatus, { label: string; description: string }>;
   errors: Record<NiagaErrorCode, string>;
@@ -1169,6 +1199,45 @@ const en: Dictionary = {
     viewAllMissionsCta: "View missions & passport",
     noEligibleMissionsNote: "New missions unlock automatically as more local shops publish in this town.",
     nonFinancialFootnote: "Explorer XP & badges celebrate local discovery and carry no monetary value.",
+  },
+  aiDiscovery: {
+    badge: "Hi!Town AI",
+    title: "Ask Hi!Town AI",
+    subtitle: (townName) =>
+      `Tell me what you're craving or your budget in ${townName} — grounded in real Hi!Town listings.`,
+    exploreToggleOpen: "Ask Hi!Town AI",
+    exploreToggleClose: "Hide AI",
+    inputPlaceholder: "e.g. Find breakfast below RM15, or chicken rice nearby...",
+    sendCta: "Ask",
+    cancelCta: "Cancel",
+    loadingText: "Checking live Hi!Town shops & menus...",
+    newChatCta: "New chat",
+    budgetLabel: "Budget:",
+    budgetAny: "Any",
+    budgetUnderRm: (rm) => `≤ RM${rm}`,
+    suggestedTitle: "Try asking",
+    suggestedPrompts: [
+      "Find breakfast below RM15",
+      "Where can I eat chicken rice nearby?",
+      "Find food for a family of four with RM50",
+      "Recommend something different from my usual favourites",
+    ],
+    merchantsHeading: "Recommended shops",
+    productsHeading: "Recommended items",
+    viewShopCta: "View shop",
+    viewItemCta: "View menu",
+    estimatedBudgetBadge: "Estimated Budget",
+    estimatedTotalLabel: (totalFormatted, budgetRm) =>
+      `Est. ${totalFormatted} within RM${budgetRm} budget`,
+    followUpTitle: "Follow up",
+    groundedFootnote:
+      "Recommendations use verified Hi!Town catalog data. Final availability & delivery fees are confirmed by merchants.",
+    errorUnavailableTitle: "Hi!Town AI is temporarily unavailable",
+    errorUnavailableBody:
+      "You can retry in a moment or browse all local shops and menus directly in Explore.",
+    retryCta: "Try again",
+    browseExploreCta: "Browse Explore",
+    cancelledNotice: "Request cancelled.",
   },
   deliveryStates: {
     pending_delivery: {
@@ -1919,6 +1988,45 @@ const bm: Dictionary = {
     noEligibleMissionsNote: "Misi baharu akan tersedia secara automatik apabila lebih banyak kedai diterbitkan di bandar ini.",
     nonFinancialFootnote: "XP & lencana Peneroka meraikan penemuan lokal dan tidak mempunyai nilai kewangan.",
   },
+  aiDiscovery: {
+    badge: "Hi!Town AI",
+    title: "Tanya Hi!Town AI",
+    subtitle: (townName) =>
+      `Beritahu selera atau bajet anda di ${townName} — disokong katalog sebenar Hi!Town.`,
+    exploreToggleOpen: "Tanya Hi!Town AI",
+    exploreToggleClose: "Tutup AI",
+    inputPlaceholder: "cth. Sarapan bawah RM15, atau kedai kopi yang masih buka...",
+    sendCta: "Tanya",
+    cancelCta: "Batal",
+    loadingText: "Menyemak kedai & menu sebenar Hi!Town...",
+    newChatCta: "Sembang baharu",
+    budgetLabel: "Bajet:",
+    budgetAny: "Semua",
+    budgetUnderRm: (rm) => `≤ RM${rm}`,
+    suggestedTitle: "Cuba tanya",
+    suggestedPrompts: [
+      "Cari sarapan bawah RM15",
+      "Ada kedai kopi yang masih buka?",
+      "Cadangkan makanan untuk 4 orang dengan RM50",
+      "Cadangkan sesuatu yang berbeza daripada kegemaran biasa saya",
+    ],
+    merchantsHeading: "Kedai dicadangkan",
+    productsHeading: "Menu dicadangkan",
+    viewShopCta: "Lihat kedai",
+    viewItemCta: "Lihat menu",
+    estimatedBudgetBadge: "Anggaran Bajet",
+    estimatedTotalLabel: (totalFormatted, budgetRm) =>
+      `Anggaran ${totalFormatted} dalam bajet RM${budgetRm}`,
+    followUpTitle: "Soalan susulan",
+    groundedFootnote:
+      "Cadangan berasaskan data katalog Hi!Town yang disahkan. Ketersediaan & caj penghantaran disahkan oleh peniaga.",
+    errorUnavailableTitle: "Hi!Town AI tidak tersedia buat sementara waktu",
+    errorUnavailableBody:
+      "Anda boleh cuba sebentar lagi atau teroka semua kedai dan menu tempatan di halaman Teroka.",
+    retryCta: "Cuba lagi",
+    browseExploreCta: "Buka Teroka",
+    cancelledNotice: "Permintaan dibatalkan.",
+  },
   deliveryStates: {
     pending_delivery: {
       label: "Menghantar permintaan anda…",
@@ -2635,6 +2743,44 @@ const zh: Dictionary = {
     viewAllMissionsCta: "查看任务与小镇护照",
     noEligibleMissionsNote: "随着本镇更多商家上线，新的探索任务将自动开放。",
     nonFinancialFootnote: "探索经验与徽章仅用于记录本地探索乐趣，不具备任何现金或货币价值。",
+  },
+  aiDiscovery: {
+    badge: "Hi!Town AI",
+    title: "问问 Hi!Town AI",
+    subtitle: (townName) =>
+      `告诉我你在${townName}想吃什么或预算多少 —— 基于 Hi!Town 真实商家目录推荐。`,
+    exploreToggleOpen: "问问 Hi!Town AI",
+    exploreToggleClose: "收起 AI",
+    inputPlaceholder: "例如：RM15以内的早餐、附近鸡饭，或现在还开着的咖啡店...",
+    sendCta: "发送",
+    cancelCta: "取消",
+    loadingText: "正在查询 Hi!Town 实时商家与菜单...",
+    newChatCta: "新对话",
+    budgetLabel: "预算：",
+    budgetAny: "不限",
+    budgetUnderRm: (rm) => `≤ RM${rm}`,
+    suggestedTitle: "试试这样问",
+    suggestedPrompts: [
+      "找 RM15 以内的早餐",
+      "附近哪里有好吃的鸡饭？",
+      "RM50 适合一家四口的餐点推荐",
+      "推荐一些和我平常收藏不一样的新选择",
+    ],
+    merchantsHeading: "推荐商家",
+    productsHeading: "推荐餐点与商品",
+    viewShopCta: "进入店铺",
+    viewItemCta: "查看菜单",
+    estimatedBudgetBadge: "预估预算",
+    estimatedTotalLabel: (totalFormatted, budgetRm) =>
+      `预估 ${totalFormatted}（预算 RM${budgetRm} 内）`,
+    followUpTitle: "继续追问",
+    groundedFootnote:
+      "推荐结果仅基于 Hi!Town 已核实的真实目录数据，实际库存与外送费以商家确认为准。",
+    errorUnavailableTitle: "Hi!Town AI 暂时不可用",
+    errorUnavailableBody: "请稍后重试，或直接前往“发现”页面浏览所有本地商家与菜单。",
+    retryCta: "重试",
+    browseExploreCta: "浏览发现页",
+    cancelledNotice: "已取消本次查询。",
   },
   deliveryStates: {
     pending_delivery: {

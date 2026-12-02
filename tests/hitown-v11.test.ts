@@ -38,6 +38,27 @@ import {
   renderAuthEmailPreview,
 } from "@/lib/auth-email-templates";
 import {
+  AiProviderConfigError,
+  DEFAULT_DEEPSEEK_BASE_URL,
+  DEFAULT_DEEPSEEK_MODEL,
+  DEFAULT_OPENAI_MODEL,
+  resolveAiProviderConfig,
+} from "@/lib/ai/provider";
+import {
+  createDiscoveryTools,
+  createObservedCatalogContext,
+  expandMultilingualSearchTerms,
+  resolveTownQuery,
+  type AiCatalogRepository,
+} from "@/lib/ai/tools";
+import {
+  groundDiscoveryResponse,
+  parseAgentStructuredOutput,
+} from "@/lib/ai/grounding";
+import { runHiTownDiscoveryAgent } from "@/lib/ai/discovery-agent";
+import { SEED_CATEGORIES } from "@/data/batu-pahat-seed";
+import type { Model, ModelRequest, ModelResponse } from "@openai/agents";
+import {
   buildAuthoritativeGamificationSnapshot,
   computeEligibleMissions,
   computeExplorerLevelProgress,
@@ -3645,5 +3666,361 @@ describe("HT-M11.2 — Branded Hi!Town Authentication Email Templates", () => {
       true
     );
     assert.equal(fs.existsSync(path.join(templatesDir, "README.md")), true);
+  });
+});
+
+describe("HT-AI01 — Hi!Town AI Local Discovery (OpenAI Agents SDK & DeepSeek)", () => {
+  const buildMockRepo = (): AiCatalogRepository => {
+    const merchantCards = SEED_OUTLETS.map((outlet) => {
+      const merchant = SEED_MERCHANTS.find((m) => m.id === outlet.merchant_id)!;
+      const outletProds = SEED_PRODUCTS.filter((p) => p.outlet_id === outlet.id && p.is_available);
+      return {
+        merchant,
+        outlet,
+        category: SEED_CATEGORIES.find((c) => c.id === merchant.category_id),
+        product_count: outletProds.length,
+        highlight_price_sen: outletProds.length
+          ? Math.min(...outletProds.map((p) => p.price_sen))
+          : 0,
+      };
+    });
+
+    const products = SEED_PRODUCTS.map((p) => {
+      const outlet = SEED_OUTLETS.find((o) => o.id === p.outlet_id)!;
+      const merchant = SEED_MERCHANTS.find((m) => m.id === p.merchant_id)!;
+      return {
+        ...p,
+        merchant_name: merchant.merchant_name,
+        outlet_name: outlet.outlet_name,
+        area_label: outlet.area_label,
+        fulfillment_modes: outlet.fulfillment_modes,
+        is_open: outlet.is_open,
+        accepting_inquiries: outlet.accepting_inquiries,
+        catalog_version: outlet.catalog_version,
+      };
+    });
+
+    return {
+      getMarketplaceConfig: async () => ({
+        config_version: "test_v1",
+        source: "baseline_fallback",
+        authoritative: false,
+        etag: null,
+        updated_at: "2026-12-02T00:00:00Z",
+        last_validated_at: "2026-12-02T00:00:00Z",
+        states: MALAYSIA_STATES,
+        towns: BASELINE_MALAYSIA_TOWNS,
+        categories: DEFAULT_MARKETPLACE_CATEGORIES,
+        freePlanOffer: null,
+      }),
+      getCatalogData: async (filters) => {
+        const townId = normalizeTownId(filters?.townId || "batu_pahat");
+        const town = BASELINE_MALAYSIA_TOWNS.find((t) => normalizeTownId(t.id) === townId);
+        const townStatus = town?.status ?? "coming_soon";
+        return {
+          states: MALAYSIA_STATES,
+          towns: BASELINE_MALAYSIA_TOWNS,
+          categories: DEFAULT_MARKETPLACE_CATEGORIES,
+          townStatus,
+          configVersion: "test_v1",
+          configSource: "baseline_fallback",
+          freePlanOffer: null,
+          collections: [],
+          merchantCards: townStatus === "active" ? merchantCards : [],
+          products: townStatus === "active" ? products : [],
+          source: "seed" as const,
+          liveSyncError: undefined,
+        };
+      },
+      getOutletCatalog: async (merchantId, outletId) => {
+        const merchant = SEED_MERCHANTS.find((m) => m.id === merchantId || m.slug === merchantId);
+        if (!merchant) return null;
+        const outlet =
+          SEED_OUTLETS.find(
+            (o) => o.merchant_id === merchant.id && (!outletId || o.id === outletId)
+          ) ?? null;
+        if (!outlet) return null;
+        return {
+          merchant,
+          outlet,
+          category: SEED_CATEGORIES.find((c) => c.id === merchant.category_id),
+          outlets: [outlet],
+          products: SEED_PRODUCTS.filter((p) => p.outlet_id === outlet.id),
+          towns: BASELINE_MALAYSIA_TOWNS,
+          categories: DEFAULT_MARKETPLACE_CATEGORIES,
+          source: "seed" as const,
+        };
+      },
+    };
+  };
+
+  it("selects DeepSeek by default, supports OpenAI explicitly, and NEVER silently fails over", () => {
+    const deepseekCfg = resolveAiProviderConfig({
+      DEEPSEEK_API_KEY: "sk-deepseek-test",
+      OPENAI_API_KEY: "sk-openai-unused",
+    });
+    assert.equal(deepseekCfg.provider, "deepseek");
+    assert.equal(deepseekCfg.baseURL, DEFAULT_DEEPSEEK_BASE_URL);
+    assert.equal(deepseekCfg.modelName, DEFAULT_DEEPSEEK_MODEL);
+    assert.equal(deepseekCfg.apiKey, "sk-deepseek-test");
+
+    // CRITICAL: Missing DEEPSEEK_API_KEY must throw even when OPENAI_API_KEY is present
+    assert.throws(
+      () =>
+        resolveAiProviderConfig({
+          AI_PROVIDER: "deepseek",
+          DEEPSEEK_API_KEY: "",
+          OPENAI_API_KEY: "sk-openai-present-must-not-be-used",
+        }),
+      (err: unknown) =>
+        err instanceof AiProviderConfigError &&
+        err.code === "AI_NOT_CONFIGURED" &&
+        err.provider === "deepseek"
+    );
+
+    // Explicit OpenAI selection
+    const openaiCfg = resolveAiProviderConfig({
+      AI_PROVIDER: "openai",
+      OPENAI_API_KEY: "sk-openai-test",
+      AI_MAX_TURNS: "99",
+      AI_REQUEST_TIMEOUT_MS: "1000",
+    });
+    assert.equal(openaiCfg.provider, "openai");
+    assert.equal(openaiCfg.modelName, DEFAULT_OPENAI_MODEL);
+    assert.equal(openaiCfg.maxTurns, 6); // clamped
+    assert.equal(openaiCfg.timeoutMs, 5_000); // clamped
+
+    // Missing OPENAI_API_KEY throws when OpenAI selected, never falls back to DeepSeek
+    assert.throws(
+      () =>
+        resolveAiProviderConfig({
+          AI_PROVIDER: "openai",
+          DEEPSEEK_API_KEY: "sk-deepseek-present-must-not-be-used",
+        }),
+      (err: unknown) =>
+        err instanceof AiProviderConfigError &&
+        err.code === "AI_NOT_CONFIGURED" &&
+        err.provider === "openai"
+    );
+
+    // Unsupported provider rejected explicitly
+    assert.throws(
+      () => resolveAiProviderConfig({ AI_PROVIDER: "anthropic", DEEPSEEK_API_KEY: "x" }),
+      (err: unknown) => err instanceof AiProviderConfigError && err.code === "INVALID_PROVIDER"
+    );
+  });
+
+  it("resolves multilingual Malaysian towns & synonyms and strictly grounds catalog recommendations", async () => {
+    const yongPeng = resolveTownQuery("永平", BASELINE_MALAYSIA_TOWNS, "batu_pahat");
+    assert.equal(yongPeng?.id, "yong_peng");
+    const bp = resolveTownQuery("峇株巴辖", BASELINE_MALAYSIA_TOWNS, "muar");
+    assert.equal(bp?.id, "batu_pahat");
+
+    const chickenTerms = expandMultilingualSearchTerms("Where can I eat chicken rice?");
+    assert.ok(chickenTerms.includes("nasi ayam"));
+    assert.ok(chickenTerms.includes("鸡饭"));
+
+    const breakfastTerms = expandMultilingualSearchTerms("帮我找早餐");
+    assert.ok(breakfastTerms.includes("breakfast"));
+    assert.ok(breakfastTerms.includes("sarapan"));
+
+    const repo = buildMockRepo();
+    const observed = createObservedCatalogContext();
+    const tools = createDiscoveryTools({
+      defaultTownId: "batu_pahat",
+      repository: repo,
+      observed,
+    });
+    const searchProductsTool = tools.find((t) => t.name === "search_products")!;
+    const getTownTool = tools.find((t) => t.name === "get_town_information")!;
+
+    // Invoke search_products with RM15 cap
+    const prodJson = JSON.parse(
+      String(
+        await searchProductsTool.invoke(
+          {} as never,
+          JSON.stringify({ town_id: "batu_pahat", query: "kopi", budget_max_rm: 15, limit: 5 })
+        )
+      )
+    );
+    assert.equal(prodJson.town_id, "batu_pahat");
+    assert.ok(prodJson.products.length > 0);
+    for (const p of prodJson.products) {
+      assert.ok(p.price_sen <= 1500, "Every returned product must respect RM15 budget");
+    }
+
+    // Invoke get_town_information for Yong Peng (Coming Soon)
+    const yongPengInfo = JSON.parse(
+      String(await getTownTool.invoke({} as never, JSON.stringify({ town_query: "永平" })))
+    );
+    assert.equal(yongPengInfo.requested_town.id, "yong_peng");
+    assert.equal(yongPengInfo.requested_town.status, "coming_soon");
+
+    // Grounding guard must drop fabricated IDs and re-hydrate verified items from backend records
+    const firstObservedProd = Array.from(observed.productsById.values())[0];
+    const firstObservedCard = Array.from(observed.merchantsByOutletKey.values())[0];
+    const parsed = parseAgentStructuredOutput(
+      "```json\n" +
+        JSON.stringify({
+          reply: "Here are verified kopi picks under RM15 in Batu Pahat.",
+          merchants: [
+            { merchant_id: firstObservedCard.merchant.id, outlet_id: firstObservedCard.outlet.id, reason: "Great local kopi" },
+            { merchant_id: "fabricated_fake_shop_999", reason: "Hallucinated shop" },
+          ],
+          products: [
+            { product_id: firstObservedProd.id, reason: "Classic kopi under RM15" },
+            { product_id: "fabricated_fake_item_999", reason: "Hallucinated dish" },
+          ],
+          budget_summary: { budget_rm: 15, party_size: 1, note: "Single breakfast budget" },
+          follow_up_suggestions: ["Show bakery options too"],
+        }) +
+        "\n```"
+    );
+
+    const grounded = groundDiscoveryResponse({
+      raw: parsed,
+      observed,
+      provider: "deepseek",
+      model: "deepseek-chat",
+      requestedTownId: "batu_pahat",
+      locale: "en",
+      budgetMaxRm: 15,
+    });
+
+    assert.equal(grounded.grounded, true);
+    assert.equal(grounded.merchants.length, 1);
+    assert.equal(grounded.merchants[0].merchant_id, firstObservedCard.merchant.id);
+    assert.equal(grounded.products.length, 1);
+    assert.equal(grounded.products[0].product_id, firstObservedProd.id);
+    assert.equal(grounded.products[0].price_sen, firstObservedProd.price_sen);
+    assert.equal(grounded.budget_summary?.is_estimate, true);
+    assert.equal(grounded.budget_summary?.estimated_total_sen, firstObservedProd.price_sen);
+    assert.ok(grounded.budget_summary?.note.includes("not a confirmed merchant quote"));
+  });
+
+  it("runs HiTownDiscoveryAgent through @openai/agents Runner with tool execution, follow-ups, and grounding", async () => {
+    const repo = buildMockRepo();
+    const targetProd = SEED_PRODUCTS.find((p) => p.is_available && p.price_sen <= 1500)!;
+    let callCount = 0;
+
+    // Deterministic fake Model implementing the official @openai/agents Model interface
+    const fakeModel: Model = {
+      async getResponse(_req: ModelRequest): Promise<ModelResponse> {
+        callCount += 1;
+        if (callCount === 1) {
+          return {
+            usage: { requests: 1, inputTokens: 100, outputTokens: 40, totalTokens: 140 } as never,
+            output: [
+              {
+                type: "function_call",
+                callId: "call_search_1",
+                name: "search_products",
+                arguments: JSON.stringify({
+                  town_id: "batu_pahat",
+                  budget_max_rm: 15,
+                  exclude_product_ids: ["excluded_fav_id"],
+                  limit: 6,
+                }),
+              } as never,
+            ],
+          };
+        }
+        return {
+          usage: { requests: 1, inputTokens: 200, outputTokens: 80, totalTokens: 280 } as never,
+          output: [
+            {
+              type: "message",
+              role: "assistant",
+              status: "completed",
+              content: [
+                {
+                  type: "output_text",
+                  text: JSON.stringify({
+                    reply: "Ini cadangan sarapan bawah RM15 di Batu Pahat.",
+                    merchants: [{ merchant_id: targetProd.merchant_id, outlet_id: targetProd.outlet_id, reason: "Kedai popular" }],
+                    products: [
+                      { product_id: targetProd.id, reason: "Dalam bajet RM15" },
+                      { product_id: "hallucinated_item_xyz", reason: "Must be stripped" },
+                    ],
+                    budget_summary: { budget_rm: 15, party_size: 1, note: "Pilihan sarapan" },
+                    follow_up_suggestions: ["Ada pilihan minuman panas?"],
+                  }),
+                },
+              ],
+            } as never,
+          ],
+        };
+      },
+      async *getStreamedResponse() {
+        throw new Error("Streaming not used in HT-AI01");
+      },
+    };
+
+    const result = await runHiTownDiscoveryAgent(
+      {
+        prompt: "Cari sarapan bawah RM15 yang lain daripada kegemaran saya",
+        townId: "batu_pahat",
+        locale: "bm",
+        budgetMaxRm: 15,
+        history: [
+          { role: "user", content: "Hi!" },
+          { role: "assistant", content: "Hai! Apa yang anda ingin cari hari ini?" },
+        ],
+        personalizationContext: { favouriteProductIds: ["excluded_fav_id"] },
+      },
+      {
+        repository: repo,
+        modelOverride: {
+          provider: "deepseek",
+          modelName: "deepseek-chat",
+          model: fakeModel,
+          maxTurns: 4,
+        },
+      }
+    );
+
+    assert.equal(callCount, 2);
+    assert.equal(result.ok, true);
+    assert.equal(result.provider, "deepseek");
+    assert.ok(result.tools_used.includes("search_products"));
+    assert.equal(result.products.length, 1);
+    assert.equal(result.products[0].product_id, targetProd.id);
+    assert.equal(result.merchants.length, 1);
+    assert.equal(result.follow_up_suggestions[0], "Ada pilihan minuman panas?");
+  });
+
+  it("preserves EN/BM/ZH i18n parity, env documentation, and HT-AI02 voice hook without rendering a mic button", () => {
+    for (const locale of ["en", "bm", "zh"] as const) {
+      const ai = DICTIONARIES[locale].aiDiscovery;
+      assert.ok(ai.title.length > 0);
+      assert.ok(ai.subtitle("Batu Pahat").includes("Batu Pahat"));
+      assert.ok(ai.suggestedPrompts.length >= 3);
+      assert.ok(ai.budgetUnderRm(15).includes("15"));
+      assert.ok(ai.estimatedTotalLabel("RM 12.00", 15).includes("RM 12.00"));
+      assert.ok(ai.groundedFootnote.length > 0);
+      assert.ok(ai.errorUnavailableTitle.length > 0);
+    }
+
+    const envExample = fs.readFileSync(path.join(process.cwd(), ".env.example"), "utf8");
+    for (const key of [
+      "AI_PROVIDER=",
+      "DEEPSEEK_API_KEY=",
+      "DEEPSEEK_BASE_URL=",
+      "DEEPSEEK_MODEL=",
+      "OPENAI_API_KEY=",
+      "OPENAI_MODEL=",
+    ]) {
+      assert.ok(envExample.includes(key), `.env.example missing ${key}`);
+    }
+
+    const uiSrc = fs.readFileSync(
+      path.join(process.cwd(), "src", "components", "AskHiTownAi.tsx"),
+      "utf8"
+    );
+    assert.ok(uiSrc.includes("AbortController"));
+    assert.ok(uiSrc.includes("voiceAdapter"));
+    assert.equal(/\bMic\b|lucide.*Mic/i.test(uiSrc), false, "Must not render nonfunctional microphone button in HT-AI01");
+    assert.equal(uiSrc.includes("DEEPSEEK_API_KEY"), false);
+    assert.equal(uiSrc.includes("OPENAI_API_KEY"), false);
   });
 });

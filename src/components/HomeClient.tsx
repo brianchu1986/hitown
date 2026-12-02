@@ -19,6 +19,7 @@ import {
   WifiOff,
 } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
+import { AskHiTownAi } from "@/components/AskHiTownAi";
 import { CategoryIcon } from "@/components/CategoryIcon";
 import { CustomizationModal } from "@/components/CustomizationModal";
 import { ExplorerMissionsCard } from "@/components/ExplorerMissionsCard";
@@ -368,9 +369,23 @@ export function HomeClient({
         </section>
 
         {!isTownActive ? (
-          <TownStatusCard town={activeTown} />
+          <>
+            <TownStatusCard town={activeTown} />
+            <AskHiTownAi
+              activeTownId={activeTown.id}
+              activeTownName={activeTownName}
+              variant="home"
+            />
+          </>
         ) : (
           <>
+            {/* Ask Hi!Town AI Local Discovery Assistant */}
+            <AskHiTownAi
+              activeTownId={activeTown.id}
+              activeTownName={activeTownName}
+              variant="home"
+            />
+
             {/* Dynamic Responsive Marketplace Category Strip (single-row swipe on mobile -> keeps live cards above the fold; clean grid on tablet/desktop) */}
             <section>
               <div className="flex items-center justify-between mb-2">

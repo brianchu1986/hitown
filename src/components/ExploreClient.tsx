@@ -16,6 +16,7 @@ import {
   X,
 } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
+import { AskHiTownAi } from "@/components/AskHiTownAi";
 import { CategoryIcon } from "@/components/CategoryIcon";
 import { CustomizationModal } from "@/components/CustomizationModal";
 import { FloatingRequestBar } from "@/components/FloatingRequestBar";
@@ -296,9 +297,23 @@ export function ExploreClient({
         </div>
 
         {!isTownActive ? (
-          <TownStatusCard town={activeTown} />
+          <>
+            <TownStatusCard town={activeTown} />
+            <AskHiTownAi
+              activeTownId={activeTown.id}
+              activeTownName={activeTownName}
+              variant="explore"
+            />
+          </>
         ) : (
           <>
+            {/* Ask Hi!Town AI collapsible discovery bar on Explore */}
+            <AskHiTownAi
+              activeTownId={activeTown.id}
+              activeTownName={activeTownName}
+              variant="explore"
+            />
+
             {/* Search & Products/Shops Toggle (side-by-side on desktop) */}
             <div className="flex flex-col md:flex-row md:items-center gap-3">
               {/* Search box */}
