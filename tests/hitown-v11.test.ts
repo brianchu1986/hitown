@@ -2576,15 +2576,24 @@ describe("HT-M10 Customer Identity, Offline Sync Queue & Gamification", () => {
     assert.equal(r3.allowed, false);
     assert.ok(r3.retryAfterSeconds >= 1);
 
-    // Full EN/BM/ZH translation parity for all HT-M10 account/sync/gamification keys
+    // Full EN/BM/ZH translation parity for all HT-M10 / HT-M10E account/sync/gamification keys
     for (const locale of ["en", "bm", "zh"] as const) {
       const a = DICTIONARIES[locale].account;
       assert.ok(a.cardTitle.length > 0);
       assert.ok(a.guestBadge.length > 0);
       assert.ok(a.signedInBadge.length > 0);
       assert.ok(a.signedInSubtitle("user@test.my").includes("user@test.my"));
+      assert.ok(a.syncSaved.length > 0);
+      assert.ok(a.syncSaving.length > 0);
       assert.ok(a.syncOffline(2).includes("2"));
-      assert.ok(a.syncPending(3).includes("3"));
+      assert.ok(a.syncRetryRequired.length > 0);
+      assert.ok(a.syncRetryCta.length > 0);
+      assert.ok(a.guestLocalPill.length > 0);
+      assert.ok(a.guestPreviewBadge.length > 0);
+      assert.ok(a.guestPreviewTitle.length > 0);
+      assert.ok(a.guestPreviewBody.length > 0);
+      assert.ok(a.guestPreviewCta.length > 0);
+      assert.ok(a.guestPreviewMilestonesHint.length > 0);
       assert.ok(a.levelLabel(2).includes("2"));
       assert.ok(a.xpLabel(120).includes("120"));
       assert.ok(a.deleteAccountConfirmTitle.length > 0);
@@ -2927,15 +2936,168 @@ describe("HT-M10C Turnstile Verification, Bounded Rate Limits & Legacy Isolation
       assert.ok(a.errorCaptchaExpired.length > 0);
       assert.ok(a.errorCaptchaFailed.length > 0);
       assert.ok(a.retryCaptchaCta.length > 0);
-      assert.ok(a.enableGuestSyncCta.length > 0);
-      assert.ok(a.enableGuestSyncConfirmCta.length > 0);
-      assert.ok(a.enableGuestSyncTitle.length > 0);
-      assert.ok(a.enableGuestSyncBody.length > 0);
-      assert.ok(a.guestRecoveryWarning.length > 0);
-      assert.ok(a.guestSyncSuccessNotice.length > 0);
-      assert.ok(a.guestSyncOfflineError.length > 0);
-      assert.ok(a.guestSyncUnavailableError.length > 0);
-      assert.ok(a.guestSyncRateLimitedError.length > 0);
+      assert.ok(a.syncSaved.length > 0);
+      assert.ok(a.syncSaving.length > 0);
+      assert.ok(a.syncRetryRequired.length > 0);
+      assert.ok(a.guestPreviewTitle.length > 0);
     }
+  });
+});
+
+describe("HT-M10E Mandatory Authenticated Synchronization & Simplified Guest Experience", () => {
+  it("contains zero anonymous sign-in triggers, guest cloud sync buttons, or anon_signin CAPTCHA widgets in src/", () => {
+    const collectFiles = (dir: string): string[] => {
+      const entries = fs.readdirSync(dir, { withFileTypes: true });
+      const results: string[] = [];
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) results.push(...collectFiles(full));
+        else if (entry.name.endsWith(".ts") || entry.name.endsWith(".tsx")) results.push(full);
+      }
+      return results;
+    };
+
+    const srcFiles = collectFiles(path.join(process.cwd(), "src"));
+    for (const file of srcFiles) {
+      const content = fs.readFileSync(file, "utf8");
+      assert.equal(
+        content.includes("signInAnonymously"),
+        false,
+        `${file} must NOT invoke signInAnonymously`
+      );
+      assert.equal(
+        content.includes("enableGuestCloudSync"),
+        false,
+        `${file} must NOT expose enableGuestCloudSync`
+      );
+      assert.equal(
+        content.includes("anon_signin"),
+        false,
+        `${file} must NOT render anon_signin CAPTCHA`
+      );
+    }
+
+    // Verify AppProvider hooks foregrounding + reconnect auto-sync for authenticated customers
+    const appProviderSrc = fs.readFileSync(
+      path.join(process.cwd(), "src/components/AppProvider.tsx"),
+      "utf8"
+    );
+    assert.ok(appProviderSrc.includes('document.addEventListener("visibilitychange"'));
+    assert.ok(appProviderSrc.includes('window.addEventListener("focus"'));
+    assert.ok(appProviderSrc.includes('window.addEventListener("online"'));
+    assert.ok(appProviderSrc.includes("includeCart: !data.cart"));
+  });
+
+  it("imports guest favourites/prefs/cart safely on sign-in without overwriting an existing cloud cart or granting retroactive XP", async () => {
+    const realMerchant = SEED_MERCHANTS[0];
+    const realOutlet = SEED_OUTLETS.find((o) => o.merchant_id === realMerchant.id)!;
+    const realProduct = SEED_PRODUCTS.find((p) => p.outlet_id === realOutlet.id)!;
+
+    let guestState = createEmptyPersonalizationState();
+    guestState = toggleFavouriteMerchantInState(guestState, {
+      merchant_id: realMerchant.id,
+      outlet_id: realOutlet.id,
+      town_id: "batu_pahat",
+    }).next;
+    guestState = toggleFavouriteProductInState(guestState, {
+      item_id: realProduct.id,
+      merchant_id: realMerchant.id,
+      outlet_id: realOutlet.id,
+      town_id: "batu_pahat",
+    }).next;
+    guestState = recordVisitedOutletInState(guestState, {
+      merchant_id: realMerchant.id,
+      outlet_id: realOutlet.id,
+      town_id: "batu_pahat",
+    }).next;
+    guestState.legacy_visited_outlet_ids = ["legacy_out_99"];
+
+    const guestCart = {
+      merchant_id: realMerchant.id,
+      merchant_name: realMerchant.merchant_name,
+      outlet_id: realOutlet.id,
+      outlet_name: realOutlet.outlet_name,
+      town_id: "batu_pahat",
+      catalog_version: "v1",
+      fulfillment_modes: realOutlet.fulfillment_modes,
+      delivery_fee_type: realOutlet.delivery_fee_type,
+      delivery_note: realOutlet.delivery_note,
+      contact_channels: realOutlet.contact_channels,
+      items: [
+        {
+          cart_line_id: "l1",
+          product_id: realProduct.id,
+          product_name: realProduct.name,
+          unit_price_sen: realProduct.price_sen,
+          extra_choice_surcharge_sen: 0,
+          quantity: 1,
+          selected_options: [],
+        },
+      ],
+    };
+
+    // Case 1: Returning account already has a cloud cart -> includeCart: false skips cart_upsert
+    const opsExistingCloudCart = buildGuestUpgradeSyncOperations({
+      personalization: guestState,
+      profile: createDefaultConsumerProfile("batu_pahat", "bm"),
+      cart: guestCart,
+      includeCart: false,
+      expectedCartRevision: 3,
+    });
+    assert.equal(opsExistingCloudCart.some((op) => op.op_type === "cart_upsert"), false);
+    assert.equal(opsExistingCloudCart.some((op) => op.op_type === "recent_outlet_add"), false);
+    assert.equal(opsExistingCloudCart.some((op) => op.op_type === "recent_product_add"), false);
+    const importedFavOps = opsExistingCloudCart.filter(
+      (op) => op.op_type === "fav_merchant_add" || op.op_type === "fav_product_add"
+    );
+    assert.equal(importedFavOps.length, 2);
+    assert.equal(
+      importedFavOps.every((op) => op.payload?.from_guest_import === true),
+      true,
+      "All imported guest favourites must be tagged from_guest_import: true"
+    );
+
+    // Case 2: New account has no cloud cart -> imports cart with expected_revision
+    const opsNewAccount = buildGuestUpgradeSyncOperations({
+      personalization: guestState,
+      profile: createDefaultConsumerProfile("batu_pahat", "bm"),
+      cart: guestCart,
+      includeCart: true,
+      expectedCartRevision: 0,
+    });
+    const cartOp = opsNewAccount.find((op) => op.op_type === "cart_upsert");
+    assert.ok(cartOp);
+    assert.equal(cartOp?.payload?.expected_revision, 0);
+
+    // Server-side verification MUST grant ZERO verified XP/reward events for from_guest_import ops
+    const verifiedFromGuest = await verifyMarketplaceExplorationEvents(opsNewAccount, {
+      getTownCatalog: async () => ({
+        merchantCards: [
+          {
+            merchant: realMerchant,
+            outlet: realOutlet,
+            product_count: 1,
+            highlight_price_sen: realProduct.price_sen,
+          },
+        ],
+        products: [
+          {
+            ...realProduct,
+            merchant_name: realMerchant.merchant_name,
+            outlet_name: realOutlet.outlet_name,
+            area_label: realOutlet.area_label,
+            fulfillment_modes: realOutlet.fulfillment_modes,
+            is_open: true,
+            accepting_inquiries: true,
+            catalog_version: "v1",
+          },
+        ],
+      }),
+    });
+    assert.equal(
+      verifiedFromGuest.length,
+      0,
+      "Untrusted historical guest localStorage imports must NEVER produce verified game rewards"
+    );
   });
 });

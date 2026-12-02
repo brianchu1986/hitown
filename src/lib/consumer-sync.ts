@@ -33,7 +33,7 @@ export const ANON_AUTH_MAX_ATTEMPTS_PER_WINDOW = 3;
 export const ANON_AUTH_WINDOW_MS = 30 * 60 * 1000; // 30 minutes
 export const ANON_AUTH_DISABLED_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
 
-export type ConsumerAuthMode = "guest_local" | "guest_anonymous" | "authenticated";
+export type ConsumerAuthMode = "guest_local" | "authenticated";
 
 export type ConsumerSyncStatus =
   | "idle"
@@ -555,16 +555,24 @@ export function clearPendingSyncQueue(
 }
 
 /**
- * Converts local-only guest data into explicit operation-based sync items
- * when a purely local guest signs into or creates a cloud account for the
- * first time. Deliberately NEVER emits operations for `legacy_visited_outlet_ids`,
- * `explorer_by_town`, or `unlocked_milestones` — all gamification progression is
- * strictly server-authoritative after verifying real marketplace entities.
+ * Converts eligible local-only guest data into explicit operation-based sync items
+ * when a guest registers or signs in to a customer account.
+ *
+ * Security & progression integrity:
+ * - Imports ONLY eligible favourites, town/locale preferences, and (when cloud has
+ *   no existing cart) the guest's local cart.
+ * - Marks imported operations with `from_guest_import: true` so the server NEVER
+ *   grants retroactive verified XP, achievements, or Town Passport stamps for
+ *   untrusted historical `localStorage` activity.
+ * - Deliberately NEVER imports `legacy_visited_outlet_ids`, `explorer_by_town`,
+ *   or `unlocked_milestones`.
  */
 export function buildGuestUpgradeSyncOperations(params: {
   personalization: PersonalizationStateV1;
   profile: ConsumerProfileState;
   cart: RequestCart | null;
+  includeCart?: boolean;
+  expectedCartRevision?: number;
 }): PendingSyncOperation[] {
   const ops: PendingSyncOperation[] = [];
   const now = new Date().toISOString();
@@ -590,6 +598,7 @@ export function buildGuestUpgradeSyncOperations(params: {
         merchant_id: m.merchant_id,
         outlet_id: m.outlet_id,
         town_id: m.town_id,
+        from_guest_import: true,
         ...(m.label_hint ? { label_hint: m.label_hint } : {}),
       },
     });
@@ -605,47 +614,23 @@ export function buildGuestUpgradeSyncOperations(params: {
         merchant_id: p.merchant_id,
         outlet_id: p.outlet_id,
         town_id: p.town_id,
+        from_guest_import: true,
         ...(p.label_hint ? { label_hint: p.label_hint } : {}),
       },
     });
   }
 
-  for (const o of params.personalization.recent_outlets) {
-    ops.push({
-      operation_id: createSyncOperationId(),
-      op_type: "recent_outlet_add",
-      client_timestamp: o.viewed_at || now,
-      payload: {
-        merchant_id: o.merchant_id,
-        outlet_id: o.outlet_id,
-        town_id: o.town_id,
-        ...(o.category_id ? { category_id: o.category_id } : {}),
-      },
-    });
-  }
-
-  for (const p of params.personalization.recent_products) {
-    ops.push({
-      operation_id: createSyncOperationId(),
-      op_type: "recent_product_add",
-      client_timestamp: p.viewed_at || now,
-      payload: {
-        item_id: p.item_id,
-        merchant_id: p.merchant_id,
-        outlet_id: p.outlet_id,
-        town_id: p.town_id,
-        ...(p.category_id ? { category_id: p.category_id } : {}),
-      },
-    });
-  }
-
-  if (params.cart && params.cart.items.length > 0) {
+  const shouldIncludeCart = params.includeCart !== false;
+  if (shouldIncludeCart && params.cart && params.cart.items.length > 0) {
     ops.push({
       operation_id: createSyncOperationId(),
       op_type: "cart_upsert",
       client_timestamp: now,
       payload: {
         cart: params.cart,
+        ...(typeof params.expectedCartRevision === "number"
+          ? { expected_revision: params.expectedCartRevision }
+          : {}),
       },
     });
   }

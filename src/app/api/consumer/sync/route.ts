@@ -667,6 +667,7 @@ export async function POST(request: NextRequest) {
         merchant_id: merchantId,
         outlet_id: outletId,
         town_id: tv.townId,
+        ...(rawPayload.from_guest_import === true ? { from_guest_import: true } : {}),
         ...(typeof rawPayload.label_hint === "string" && rawPayload.label_hint.trim()
           ? { label_hint: rawPayload.label_hint.trim().slice(0, 180) }
           : {}),
@@ -696,6 +697,7 @@ export async function POST(request: NextRequest) {
         merchant_id: merchantId,
         outlet_id: outletId,
         town_id: tv.townId,
+        ...(rawPayload.from_guest_import === true ? { from_guest_import: true } : {}),
         ...(typeof rawPayload.label_hint === "string" && rawPayload.label_hint.trim()
           ? { label_hint: rawPayload.label_hint.trim().slice(0, 180) }
           : {}),

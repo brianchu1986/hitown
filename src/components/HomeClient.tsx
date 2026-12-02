@@ -83,6 +83,7 @@ export function HomeClient({
     fetchLiveTownCatalog,
     openTownPicker,
     personalization,
+    authUser,
     addItemToCart,
   } = useApp();
 
@@ -232,8 +233,13 @@ export function HomeClient({
     townProducts,
   ]);
 
+  const isSignedIn = Boolean(authUser);
+
   const explorerSummary = useMemo(
-    () => computeExplorerSummary(personalization, activeTown.id, effectiveTowns, 5),
+    () =>
+      computeExplorerSummary(personalization, activeTown.id, effectiveTowns, 5, {
+        authoritativeOnly: true,
+      }),
     [personalization, activeTown.id, effectiveTowns]
   );
 
@@ -415,51 +421,80 @@ export function HomeClient({
               </div>
             </section>
 
-            {/* Non-Financial Local Explorer & Town Passport Card */}
-            <Link
-              href="/me#town-passport"
-              className="block rounded-3xl bg-[#003D2B] p-4 text-white shadow-[0_10px_28px_rgba(0,61,43,0.18)] relative overflow-hidden active:scale-[0.99] transition-transform"
-            >
-              <div className="absolute -right-6 -top-6 h-24 w-24 rounded-full bg-[#FFC400]/15" />
-              <div className="relative flex items-start gap-3">
-                <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-[#FFC400] text-[#003D2B] shadow-xs">
-                  <Award className="h-6 w-6" strokeWidth={2.5} />
-                </div>
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-extrabold uppercase tracking-wider text-[#FFC400] truncate">
-                      {activeTownName} · {t.personalization.localExplorerTitle}
-                    </span>
-                    <span className="shrink-0 rounded-full bg-white/15 px-2 py-0.5 text-[11px] font-extrabold text-white">
-                      {explorerCount}/{explorerGoal}
-                    </span>
+            {/* Local Explorer & Town Passport Card (Authenticated) OR Clean Preview (Guest) */}
+            {isSignedIn ? (
+              <Link
+                href="/me#town-passport"
+                className="block rounded-3xl bg-[#003D2B] p-4 text-white shadow-[0_10px_28px_rgba(0,61,43,0.18)] relative overflow-hidden active:scale-[0.99] transition-transform"
+              >
+                <div className="absolute -right-6 -top-6 h-24 w-24 rounded-full bg-[#FFC400]/15" />
+                <div className="relative flex items-start gap-3">
+                  <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-[#FFC400] text-[#003D2B] shadow-xs">
+                    <Award className="h-6 w-6" strokeWidth={2.5} />
                   </div>
-                  <p className="mt-0.5 text-sm font-extrabold text-white">
-                    {explorerCount >= explorerGoal
-                      ? t.home.explorerCompleted
-                      : t.home.explorerProgressLabel(explorerCount, explorerGoal)}
-                  </p>
-                  <p className="mt-0.5 text-[11px] text-[#E8F3EC]/85">
-                    {t.personalization.townPassportTitle}:{" "}
-                    {t.personalization.townPassportStats(
-                      explorerSummary.townVisitedOutlets,
-                      explorerSummary.townViewedItems
-                    )}
-                    {explorerSummary.unlockedMilestones.length > 0
-                      ? ` · ${explorerSummary.unlockedMilestones.length} ${t.personalization.milestonesTitle}`
-                      : ""}
-                  </p>
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-extrabold uppercase tracking-wider text-[#FFC400] truncate">
+                        {activeTownName} · {t.personalization.localExplorerTitle}
+                      </span>
+                      <span className="shrink-0 rounded-full bg-white/15 px-2 py-0.5 text-[11px] font-extrabold text-white">
+                        {explorerCount}/{explorerGoal}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-sm font-extrabold text-white">
+                      {explorerCount >= explorerGoal
+                        ? t.home.explorerCompleted
+                        : t.home.explorerProgressLabel(explorerCount, explorerGoal)}
+                    </p>
+                    <p className="mt-0.5 text-[11px] text-[#E8F3EC]/85">
+                      {t.personalization.townPassportTitle}:{" "}
+                      {t.personalization.townPassportStats(
+                        explorerSummary.townVisitedOutlets,
+                        explorerSummary.townViewedItems
+                      )}
+                      {explorerSummary.unlockedMilestones.length > 0
+                        ? ` · ${explorerSummary.unlockedMilestones.length} ${t.personalization.milestonesTitle}`
+                        : ""}
+                    </p>
 
-                  {/* Sunshine Yellow Progress Bar */}
-                  <div className="mt-3 h-2.5 w-full overflow-hidden rounded-full bg-white/15">
-                    <div
-                      className="h-full rounded-full bg-[#FFC400] transition-all duration-500"
-                      style={{ width: `${Math.max(10, explorerPct)}%` }}
-                    />
+                    {/* Sunshine Yellow Progress Bar */}
+                    <div className="mt-3 h-2.5 w-full overflow-hidden rounded-full bg-white/15">
+                      <div
+                        className="h-full rounded-full bg-[#FFC400] transition-all duration-500"
+                        style={{ width: `${Math.max(10, explorerPct)}%` }}
+                      />
+                    </div>
                   </div>
                 </div>
-              </div>
-            </Link>
+              </Link>
+            ) : (
+              <Link
+                href="/me#account"
+                className="block rounded-3xl bg-[#003D2B] p-4 text-white shadow-[0_10px_28px_rgba(0,61,43,0.18)] relative overflow-hidden active:scale-[0.99] transition-transform"
+              >
+                <div className="absolute -right-6 -top-6 h-24 w-24 rounded-full bg-[#FFC400]/15" />
+                <div className="relative flex items-start gap-3">
+                  <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-[#FFC400] text-[#003D2B] shadow-xs">
+                    <Award className="h-6 w-6" strokeWidth={2.5} />
+                  </div>
+                  <div className="flex-1 min-w-0">
+                    <span className="inline-block rounded-full bg-white/15 px-2.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wider text-[#FFC400]">
+                      {activeTownName} · {t.account.guestPreviewBadge}
+                    </span>
+                    <p className="mt-1 text-sm font-extrabold text-white">
+                      {t.account.guestPreviewTitle}
+                    </p>
+                    <p className="mt-0.5 text-[11px] text-[#E8F3EC]/85 leading-relaxed">
+                      {t.account.guestPreviewBody}
+                    </p>
+                    <span className="mt-2.5 inline-flex items-center gap-1.5 rounded-xl bg-[#FFC400] px-3 py-1.5 text-[11px] font-extrabold text-[#003D2B]">
+                      <span>{t.account.guestPreviewCta}</span>
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </span>
+                  </div>
+                </div>
+              </Link>
+            )}
 
             {/* Personalized Section 1: Your Favourites (omitted when empty) */}
             {(personalizedSections.yourFavourites.merchants.length > 0 ||

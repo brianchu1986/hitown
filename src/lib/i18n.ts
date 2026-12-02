@@ -418,20 +418,16 @@ export interface Dictionary {
   account: {
     cardTitle: string;
     guestBadge: string;
-    guestSyncedBadge: string;
     signedInBadge: string;
     guestSubtitle: string;
-    guestSyncedSubtitle: string;
     signedInSubtitle: (email: string) => string;
-    syncSynced: string;
-    syncSyncing: string;
+    syncSaved: string;
+    syncSaving: string;
     syncOffline: (pending: number) => string;
-    syncPending: (pending: number) => string;
-    syncLocalOnly: string;
-    syncError: string;
-    syncNowCta: string;
+    syncRetryRequired: string;
+    syncRetryCta: string;
+    guestLocalPill: string;
     openAuthCta: string;
-    upgradeGuestCta: string;
     closeAuthCta: string;
     tabSignIn: string;
     tabSignUp: string;
@@ -444,13 +440,11 @@ export interface Dictionary {
     displayNamePlaceholder: string;
     signInCta: string;
     signUpCta: string;
-    upgradeAccountCta: string;
     magicLinkCta: string;
     forgotPasswordCta: string;
     resetPasswordSent: string;
     magicLinkSent: string;
     signUpConfirmSent: string;
-    upgradeConfirmSent: string;
     signedInToast: string;
     signedOutToast: string;
     profileSavedToast: string;
@@ -477,21 +471,17 @@ export interface Dictionary {
     levelLabel: (level: number) => string;
     xpLabel: (xp: number) => string;
     levelNames: Record<number, string>;
+    guestPreviewBadge: string;
+    guestPreviewTitle: string;
+    guestPreviewBody: string;
+    guestPreviewCta: string;
+    guestPreviewMilestonesHint: string;
     errorInvalidEmail: string;
     errorShortPassword: string;
     errorCaptchaRequired: string;
     errorCaptchaExpired: string;
     errorCaptchaFailed: string;
     retryCaptchaCta: string;
-    enableGuestSyncCta: string;
-    enableGuestSyncConfirmCta: string;
-    enableGuestSyncTitle: string;
-    enableGuestSyncBody: string;
-    guestRecoveryWarning: string;
-    guestSyncSuccessNotice: string;
-    guestSyncOfflineError: string;
-    guestSyncUnavailableError: string;
-    guestSyncRateLimitedError: string;
     errorGeneric: string;
     lastSyncedLabel: (time: string) => string;
   };
@@ -1044,20 +1034,16 @@ const en: Dictionary = {
   account: {
     cardTitle: "Account & Cloud Sync",
     guestBadge: "Guest",
-    guestSyncedBadge: "Guest · Synced",
     signedInBadge: "Signed In",
-    guestSubtitle: "Browsing freely on this device. Sign in anytime to back up favourites, Town Passport & cart.",
-    guestSyncedSubtitle: "Your guest activity is backed up in the cloud. Add an email anytime to keep it across devices.",
-    signedInSubtitle: (email) => `Synced as ${email}`,
-    syncSynced: "Synced",
-    syncSyncing: "Syncing…",
+    guestSubtitle: "Browse freely, save local favourites, and send inquiries. Sign in to sync across devices and unlock Explorer XP & Town Passport.",
+    signedInSubtitle: (email) => `Auto-synced as ${email}`,
+    syncSaved: "Saved",
+    syncSaving: "Saving…",
     syncOffline: (pending) => (pending > 0 ? `Offline · ${pending} pending` : "Offline"),
-    syncPending: (pending) => `Pending sync (${pending})`,
-    syncLocalOnly: "Local only",
-    syncError: "Sync paused",
-    syncNowCta: "Sync now",
+    syncRetryRequired: "Retry required",
+    syncRetryCta: "Retry sync",
+    guestLocalPill: "Local device",
     openAuthCta: "Sign in / Create account",
-    upgradeGuestCta: "Save to email account",
     closeAuthCta: "Close",
     tabSignIn: "Sign In",
     tabSignUp: "Create Account",
@@ -1070,14 +1056,12 @@ const en: Dictionary = {
     displayNamePlaceholder: "e.g. Mei Ling / Amir",
     signInCta: "Sign in with Email",
     signUpCta: "Create Free Account",
-    upgradeAccountCta: "Upgrade Guest Account",
     magicLinkCta: "Send Magic Sign-In Link",
     forgotPasswordCta: "Forgot password?",
     resetPasswordSent: "Password reset email sent. Check your inbox to set a new password.",
     magicLinkSent: "Magic sign-in link sent! Check your email inbox on this device.",
     signUpConfirmSent: "Verification email sent! Confirm your email link to finish signing in.",
-    upgradeConfirmSent: "Verification email sent! Confirm your email to complete upgrading your guest account.",
-    signedInToast: "Signed in & syncing your Hi!Town data",
+    signedInToast: "Signed in — syncing your Hi!Town account automatically",
     signedOutToast: "Signed out — you can keep browsing as a guest",
     profileSavedToast: "Profile & preferences saved",
     authConfirmedNotice: "Email link confirmed — your session is active.",
@@ -1090,7 +1074,7 @@ const en: Dictionary = {
     signOutCta: "Sign out",
     switchAccountHint: "To switch accounts, sign out first—your next sign-in loads cleanly without mixing saved items.",
     notifPrefsTitle: "Notification Preferences",
-    notifPrefsSubtitle: "Choose which updates you want when notifications launch (saved to your profile; Web Push is not active yet).",
+    notifPrefsSubtitle: "Choose which updates you want when notifications launch (automatically saved to your account; Web Push is not active yet).",
     notifInquiryUpdates: "Inquiry status updates",
     notifLocalDeals: "Local town deals & highlights",
     notifTownLaunches: "New Malaysian town launches",
@@ -1110,23 +1094,19 @@ const en: Dictionary = {
       5: "Malaysia Trailblazer",
       6: "Hi!Town Legend",
     },
+    guestPreviewBadge: "Explorer Preview",
+    guestPreviewTitle: "Unlock Explorer XP, Achievements & Town Passport",
+    guestPreviewBody: "Register a free Hi!Town account to earn verified XP, collect Town Passport stamps across Malaysia, and sync your favourites automatically.",
+    guestPreviewCta: "Register / Sign in to unlock",
+    guestPreviewMilestonesHint: "Preview milestones below — sign in to start earning verified progress.",
     errorInvalidEmail: "Please enter a valid email address.",
     errorShortPassword: "Please use a password with at least 8 characters.",
     errorCaptchaRequired: "Please complete the quick security verification first.",
     errorCaptchaExpired: "Security verification expired. Please complete it again.",
     errorCaptchaFailed: "Security verification could not load. Check your connection and retry.",
     retryCaptchaCta: "Retry",
-    enableGuestSyncCta: "Enable Cloud Sync",
-    enableGuestSyncConfirmCta: "Start Guest Cloud Sync",
-    enableGuestSyncTitle: "Sync as Guest without an email",
-    enableGuestSyncBody: "Back up your saved shops, cart, preferences, and verified Explorer progress to the cloud right now.",
-    guestRecoveryWarning: "Guest cloud sync is tied to this browser. Clearing browser storage/data may prevent recovery unless you upgrade to a verified email account.",
-    guestSyncSuccessNotice: "Guest cloud sync is active and your saved Hi!Town data is synced.",
-    guestSyncOfflineError: "You're offline. Your items stay saved on this device and can sync once you're back online.",
-    guestSyncUnavailableError: "Guest cloud sync is not enabled on this server yet. Sign in with email to sync across devices.",
-    guestSyncRateLimitedError: "Too many sync activation attempts. Please wait a few minutes or sign in with email.",
     errorGeneric: "Could not complete request right now. Please try again.",
-    lastSyncedLabel: (time) => `Last synced ${time}`,
+    lastSyncedLabel: (time) => `Last saved ${time}`,
   },
   deliveryStates: {
     pending_delivery: {
@@ -1772,20 +1752,16 @@ const bm: Dictionary = {
   account: {
     cardTitle: "Akaun & Segerak Awan",
     guestBadge: "Tetamu",
-    guestSyncedBadge: "Tetamu · Disegerak",
     signedInBadge: "Log Masuk",
-    guestSubtitle: "Melayari bebas pada peranti ini. Log masuk bila-bila masa untuk simpan kegemaran, Pasport Bandar & troli.",
-    guestSyncedSubtitle: "Aktiviti tetamu anda disandarkan di awan. Tambah e-mel bila-bila masa untuk akses merentas peranti.",
-    signedInSubtitle: (email) => `Disegerak sebagai ${email}`,
-    syncSynced: "Disegerak",
-    syncSyncing: "Menyegerak…",
+    guestSubtitle: "Layari bebas, simpan kegemaran lokal dan hantar pertanyaan. Log masuk untuk segerak merentas peranti serta buka XP Peneroka & Pasport Bandar.",
+    signedInSubtitle: (email) => `Disegerak automatik sebagai ${email}`,
+    syncSaved: "Disimpan",
+    syncSaving: "Menyimpan…",
     syncOffline: (pending) => (pending > 0 ? `Luar talian · ${pending} tertunda` : "Luar talian"),
-    syncPending: (pending) => `Segerak tertunda (${pending})`,
-    syncLocalOnly: "Lokal sahaja",
-    syncError: "Segerak dijeda",
-    syncNowCta: "Segerak sekarang",
+    syncRetryRequired: "Perlu cuba semula",
+    syncRetryCta: "Cuba segerak semula",
+    guestLocalPill: "Peranti ini",
     openAuthCta: "Log masuk / Daftar akaun",
-    upgradeGuestCta: "Simpan ke akaun e-mel",
     closeAuthCta: "Tutup",
     tabSignIn: "Log Masuk",
     tabSignUp: "Daftar Akaun",
@@ -1798,14 +1774,12 @@ const bm: Dictionary = {
     displayNamePlaceholder: "cth. Aisyah / Amir",
     signInCta: "Log Masuk dengan E-mel",
     signUpCta: "Cipta Akaun Percuma",
-    upgradeAccountCta: "Naik Taraf Akaun Tetamu",
     magicLinkCta: "Hantar Pautan Log Masuk",
     forgotPasswordCta: "Lupa kata laluan?",
     resetPasswordSent: "E-mel tetapan semula kata laluan dihantar. Semak peti masuk anda.",
     magicLinkSent: "Pautan log masuk dihantar! Semak e-mel anda pada peranti ini.",
     signUpConfirmSent: "E-mel pengesahan dihantar! Sahkan pautan e-mel untuk melengkapkan log masuk.",
-    upgradeConfirmSent: "E-mel pengesahan dihantar! Sahkan e-mel untuk melengkapkan naik taraf akaun tetamu anda.",
-    signedInToast: "Berjaya log masuk & menyegerak data Hi!Town anda",
+    signedInToast: "Berjaya log masuk — akaun Hi!Town anda disegerak secara automatik",
     signedOutToast: "Telah log keluar — anda boleh terus melayari sebagai tetamu",
     profileSavedToast: "Profil & pilihan disimpan",
     authConfirmedNotice: "Pautan e-mel disahkan — sesi anda kini aktif.",
@@ -1818,7 +1792,7 @@ const bm: Dictionary = {
     signOutCta: "Log keluar",
     switchAccountHint: "Untuk menukar akaun, log keluar dahulu — log masuk seterusnya dimuatkan dengan bersih tanpa mencampur item disimpan.",
     notifPrefsTitle: "Pilihan Notifikasi",
-    notifPrefsSubtitle: "Pilih kemas kini yang anda inginkan apabila notifikasi dilancarkan (disimpan ke profil; Web Push belum aktif).",
+    notifPrefsSubtitle: "Pilih kemas kini yang anda inginkan apabila notifikasi dilancarkan (disimpan automatik ke akaun; Web Push belum aktif).",
     notifInquiryUpdates: "Kemas kini status permintaan",
     notifLocalDeals: "Tawaran & sorotan bandar lokal",
     notifTownLaunches: "Pelancaran bandar baharu Malaysia",
@@ -1838,23 +1812,19 @@ const bm: Dictionary = {
       5: "Perintis Malaysia",
       6: "Legenda Hi!Town",
     },
+    guestPreviewBadge: "Pratonton Peneroka",
+    guestPreviewTitle: "Buka XP Peneroka, Pencapaian & Pasport Bandar",
+    guestPreviewBody: "Daftar akaun percuma Hi!Town untuk mengumpul XP disahkan, cop Pasport Bandar di seluruh Malaysia dan segerak kegemaran secara automatik.",
+    guestPreviewCta: "Daftar / Log masuk untuk buka",
+    guestPreviewMilestonesHint: "Pratonton pencapaian di bawah — log masuk untuk mula mengumpul kemajuan disahkan.",
     errorInvalidEmail: "Sila masukkan alamat e-mel yang sah.",
     errorShortPassword: "Sila guna kata laluan sekurang-kurangnya 8 aksara.",
     errorCaptchaRequired: "Sila lengkapkan pengesahan keselamatan ringkas dahulu.",
     errorCaptchaExpired: "Pengesahan keselamatan telah tamat tempoh. Sila cuba lagi.",
     errorCaptchaFailed: "Pengesahan keselamatan gagal dimuatkan. Semak sambungan anda dan cuba lagi.",
     retryCaptchaCta: "Cuba lagi",
-    enableGuestSyncCta: "Aktifkan Segerak Awan",
-    enableGuestSyncConfirmCta: "Mula Segerak Awan Tetamu",
-    enableGuestSyncTitle: "Segerak sebagai Tetamu tanpa e-mel",
-    enableGuestSyncBody: "Sandarkan kedai disimpan, troli, pilihan dan kemajuan Peneroka yang disahkan ke awan sekarang.",
-    guestRecoveryWarning: "Segerak awan tetamu terikat pada pelayar ini. Memadam data pelayar mungkin menghalang pemulihan melainkan anda menaik taraf ke akaun e-mel yang disahkan.",
-    guestSyncSuccessNotice: "Segerak awan tetamu aktif dan data Hi!Town anda telah disegerakkan.",
-    guestSyncOfflineError: "Anda sedang luar talian. Item anda kekal disimpan pada peranti ini dan boleh disegerak apabila dalam talian.",
-    guestSyncUnavailableError: "Segerak awan tetamu belum diaktifkan pada pelayan ini. Log masuk dengan e-mel untuk segerak merentas peranti.",
-    guestSyncRateLimitedError: "Terlalu banyak percubaan. Sila tunggu beberapa minit atau log masuk dengan e-mel.",
     errorGeneric: "Tidak dapat melengkapkan permintaan sekarang. Sila cuba lagi.",
-    lastSyncedLabel: (time) => `Terakhir disegerak ${time}`,
+    lastSyncedLabel: (time) => `Terakhir disimpan ${time}`,
   },
   deliveryStates: {
     pending_delivery: {
@@ -2468,20 +2438,16 @@ const zh: Dictionary = {
   account: {
     cardTitle: "账号与云端同步",
     guestBadge: "访客模式",
-    guestSyncedBadge: "访客 · 已云端同步",
     signedInBadge: "已登录",
-    guestSubtitle: "无需注册即可自由逛店。随时登录邮箱即可跨设备同步收藏、小镇护照与咨询清单。",
-    guestSyncedSubtitle: "您的访客探索进度已云端备份。随时绑定邮箱即可在其他设备无缝延续。",
-    signedInSubtitle: (email) => `已同步账号：${email}`,
-    syncSynced: "已同步",
-    syncSyncing: "正在同步…",
+    guestSubtitle: "无需注册即可自由逛店、本地收藏与提交咨询。登录账号即可跨设备自动同步并解锁探索经验与小镇护照。",
+    signedInSubtitle: (email) => `已自动同步账号：${email}`,
+    syncSaved: "已保存",
+    syncSaving: "保存中…",
     syncOffline: (pending) => (pending > 0 ? `离线 · ${pending} 项待同步` : "离线"),
-    syncPending: (pending) => `待同步 (${pending})`,
-    syncLocalOnly: "仅本机保存",
-    syncError: "同步暂缓",
-    syncNowCta: "立即同步",
+    syncRetryRequired: "需要重试",
+    syncRetryCta: "重试同步",
+    guestLocalPill: "仅本机",
     openAuthCta: "登录 / 创建账号",
-    upgradeGuestCta: "绑定邮箱保存进度",
     closeAuthCta: "收起",
     tabSignIn: "邮箱登录",
     tabSignUp: "创建账号",
@@ -2494,14 +2460,12 @@ const zh: Dictionary = {
     displayNamePlaceholder: "例如：美玲 / 陈先生",
     signInCta: "使用邮箱登录",
     signUpCta: "免费创建账号",
-    upgradeAccountCta: "升级访客账号",
     magicLinkCta: "发送免密登录链接",
     forgotPasswordCta: "忘记密码？",
     resetPasswordSent: "密码重置邮件已发送，请查收邮箱并设置新密码。",
     magicLinkSent: "免密登录链接已发送，请在本设备查收邮件点击登录。",
     signUpConfirmSent: "验证邮件已发送，请点击邮件中的确认链接完成注册登录。",
-    upgradeConfirmSent: "验证邮件已发送，确认邮箱后即可完成访客账号升级。",
-    signedInToast: "登录成功，正在同步您的 Hi!Town 数据",
+    signedInToast: "登录成功 — 您的 Hi!Town 数据将自动同步",
     signedOutToast: "已退出登录 — 您仍可作为访客继续浏览",
     profileSavedToast: "个人资料与偏好已保存",
     authConfirmedNotice: "邮箱链接验证成功，登录会话已生效。",
@@ -2514,7 +2478,7 @@ const zh: Dictionary = {
     signOutCta: "退出登录",
     switchAccountHint: "如需切换账号，请先退出登录；下次登录将独立加载对应账号数据，绝不串号。",
     notifPrefsTitle: "通知偏好设置",
-    notifPrefsSubtitle: "预设您希望接收的通知类型（仅保存至个人资料，浏览器推送通知尚未启用）。",
+    notifPrefsSubtitle: "预设您希望接收的通知类型（自动保存至您的账号；浏览器推送通知尚未启用）。",
     notifInquiryUpdates: "咨询单进度更新",
     notifLocalDeals: "本地小镇优惠与精选",
     notifTownLaunches: "马来西亚新小镇上线通知",
@@ -2534,23 +2498,19 @@ const zh: Dictionary = {
       5: "大马漫游者",
       6: "Hi!Town 传奇探索者",
     },
+    guestPreviewBadge: "探索体验预览",
+    guestPreviewTitle: "解锁探索经验、成就徽章与小镇护照",
+    guestPreviewBody: "免费注册 Hi!Town 账号，即可获得官方验证探索经验、收集全马小镇护照印章并跨设备自动同步收藏。",
+    guestPreviewCta: "注册 / 登录以解锁",
+    guestPreviewMilestonesHint: "以下为可解锁成就预览 — 登录账号后即可开始累计官方验证进度。",
     errorInvalidEmail: "请输入有效的电子邮箱地址。",
     errorShortPassword: "密码长度需至少 8 位字符。",
     errorCaptchaRequired: "请先完成安全验证后再继续。",
     errorCaptchaExpired: "安全验证已过期，请重新完成验证。",
     errorCaptchaFailed: "安全验证加载失败，请检查网络后重试。",
     retryCaptchaCta: "重试",
-    enableGuestSyncCta: "开启云端同步",
-    enableGuestSyncConfirmCta: "立即开启访客云端同步",
-    enableGuestSyncTitle: "无需邮箱即可访客云端同步",
-    enableGuestSyncBody: "立即将您的收藏店铺、咨询清单、偏好设置与已验证的探索进度备份至云端。",
-    guestRecoveryWarning: "访客云端同步仅绑定当前浏览器；若清除浏览器存储数据，未升级为已验证邮箱账号前可能无法找回。",
-    guestSyncSuccessNotice: "访客云端同步已开启，您的 Hi!Town 数据已同步。",
-    guestSyncOfflineError: "当前处于离线状态。您的数据已保存在本机，联网后可自动同步。",
-    guestSyncUnavailableError: "服务器暂未开启访客云端同步，请使用邮箱登录以跨设备同步。",
-    guestSyncRateLimitedError: "操作过于频繁，请稍候几分钟或直接使用邮箱登录。",
     errorGeneric: "暂时无法完成请求，请稍后再试。",
-    lastSyncedLabel: (time) => `上次同步 ${time}`,
+    lastSyncedLabel: (time) => `上次保存 ${time}`,
   },
   deliveryStates: {
     pending_delivery: {

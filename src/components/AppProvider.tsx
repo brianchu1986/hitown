@@ -7,18 +7,15 @@ import { TownSelectorSheet } from "@/components/TownSelectorSheet";
 import { evaluateClientCatalogFreshness } from "@/lib/catalog-freshness";
 import {
   buildGuestUpgradeSyncOperations,
-  canAttemptAnonymousAuth,
   clearLocalConsumerProfile,
   clearPendingSyncQueue,
   compactSyncQueue,
-  computeExplorerProgression,
   CONSUMER_OWNER_STORAGE_KEY,
   createDefaultConsumerProfile,
   enqueueSyncOperation,
   loadLocalConsumerProfile,
   loadPendingSyncQueue,
   mergePersonalizationStates,
-  recordAnonymousAuthAttempt,
   sanitizeNotificationPreferences,
   saveLocalConsumerProfile,
   savePendingSyncQueue,
@@ -63,7 +60,6 @@ function hasLikelySupabaseSessionCookie(): boolean {
   if (typeof document === "undefined") return false;
   return document.cookie.includes("sb-");
 }
-import { isTurnstileConfigured } from "@/lib/turnstile";
 import {
   RECENT_TOWNS_STORAGE_KEY,
   recordRecentTown,
@@ -87,6 +83,8 @@ import type {
 } from "@/types/hitown";
 
 const SSR_CONFIG_ROUTES = new Set(["/", "/explore", "/deals", "/become-a-merchant"]);
+const SYNC_RETRY_DELAYS_MS = [4_000, 12_000, 30_000] as const;
+const FOREGROUND_SYNC_COOLDOWN_MS = 15_000;
 
 const STORAGE_KEYS = {
   locale: "hitown_locale_v1",
@@ -227,23 +225,12 @@ interface AppContextValue {
     notificationPreferences?: Partial<ConsumerNotificationPreferences>;
   }) => void;
   syncNow: () => Promise<boolean>;
-  enableGuestCloudSync: (captchaToken?: string) => Promise<{
-    ok: boolean;
-    outcome:
-      | "synced"
-      | "pending_offline"
-      | "disabled"
-      | "rate_limited"
-      | "captcha_required"
-      | "error";
-    error?: string;
-  }>;
   signUpWithEmail: (params: {
     email: string;
     password: string;
     displayName?: string;
     captchaToken?: string;
-  }) => Promise<{ ok: boolean; needsEmailConfirm?: boolean; upgraded?: boolean; error?: string }>;
+  }) => Promise<{ ok: boolean; needsEmailConfirm?: boolean; error?: string }>;
   signInWithEmail: (params: {
     email: string;
     password: string;
@@ -337,16 +324,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const schemaReadyRef = useRef<boolean>(true);
   const flushingSyncRef = useRef<boolean>(false);
   const flushTimerRef = useRef<number | null>(null);
-  const anonInitInFlightRef = useRef<Promise<string | null> | null>(null);
+  const retryTimerRef = useRef<number | null>(null);
+  const syncRetryCountRef = useRef<number>(0);
+  const lastForegroundSyncMsRef = useRef<number>(0);
   const syncedUserIdRef = useRef<string | null>(null);
   const sessionEpochRef = useRef<number>(0);
   const queueOwnerRef = useRef<string>("guest");
 
   const bumpSessionEpoch = useCallback(() => {
     sessionEpochRef.current += 1;
-    if (flushTimerRef.current !== null && typeof window !== "undefined") {
-      window.clearTimeout(flushTimerRef.current);
-      flushTimerRef.current = null;
+    syncRetryCountRef.current = 0;
+    if (typeof window !== "undefined") {
+      if (flushTimerRef.current !== null) {
+        window.clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
     }
     return sessionEpochRef.current;
   }, []);
@@ -415,25 +411,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setPersonalization(loadedPersonalization);
 
       const loadedProfile = loadLocalConsumerProfile(localStorage, initialTown, initialLocale);
-      const prog = computeExplorerProgression(loadedPersonalization);
       const hydratedProfile: ConsumerProfileState = {
         ...loadedProfile,
         preferred_town_id: initialTown,
         preferred_locale: initialLocale,
-        explorer_xp: prog.xp,
-        explorer_level: prog.level,
       };
       consumerProfileRef.current = hydratedProfile;
       setConsumerProfile(hydratedProfile);
 
       const storedOwner = localStorage.getItem(CONSUMER_OWNER_STORAGE_KEY) || "guest";
       queueOwnerRef.current = storedOwner;
-      const loadedQueue = loadPendingSyncQueue(localStorage, storedOwner);
+      const loadedQueue =
+        storedOwner !== "guest" ? loadPendingSyncQueue(localStorage, storedOwner) : [];
       pendingSyncOpsRef.current = loadedQueue;
       setPendingSyncOps(loadedQueue);
       if (typeof navigator !== "undefined" && !navigator.onLine) {
         setSyncStatus("offline");
-      } else if (loadedQueue.length > 0) {
+      } else if (storedOwner !== "guest" && loadedQueue.length > 0) {
         setSyncStatus("pending");
       }
     } catch {
@@ -520,17 +514,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!hydrated) return;
     savePersonalizationState(localStorage, personalization);
-    // Only derive local preview XP/level for purely local guests; signed-in accounts strictly
-    // display server-authoritative progression returned by `/api/consumer/sync`.
-    if (!authUserRef.current) {
-      const prog = computeExplorerProgression(personalization);
-      setConsumerProfile((prev) => {
-        if (prev.explorer_xp === prog.xp && prev.explorer_level === prog.level) return prev;
-        const next = { ...prev, explorer_xp: prog.xp, explorer_level: prog.level };
-        consumerProfileRef.current = next;
-        return next;
-      });
-    }
   }, [personalization, hydrated]);
 
   useEffect(() => {
@@ -631,6 +614,42 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         return false;
       }
 
+      const scheduleBoundedRetry = () => {
+        if (typeof window === "undefined") {
+          setSyncStatus("error");
+          return;
+        }
+        const attempt = syncRetryCountRef.current;
+        if (
+          attempt >= SYNC_RETRY_DELAYS_MS.length ||
+          pendingSyncOpsRef.current.length === 0
+        ) {
+          setSyncStatus("error");
+          return;
+        }
+        const delayMs = SYNC_RETRY_DELAYS_MS[attempt];
+        syncRetryCountRef.current = attempt + 1;
+        setSyncStatus("pending");
+        if (retryTimerRef.current !== null) {
+          window.clearTimeout(retryTimerRef.current);
+        }
+        retryTimerRef.current = window.setTimeout(() => {
+          retryTimerRef.current = null;
+          if (
+            sessionEpochRef.current !== epoch ||
+            !accessTokenRef.current ||
+            (expectedUserId && authUserRef.current?.id !== expectedUserId)
+          ) {
+            return;
+          }
+          void flushSyncQueue({
+            tokenOverride: accessTokenRef.current,
+            expectedUserId: expectedUserId ?? undefined,
+            expectedEpoch: epoch,
+          });
+        }, delayMs);
+      };
+
       flushingSyncRef.current = true;
       setSyncStatus("syncing");
       try {
@@ -678,11 +697,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 applyCloudSnapshot(latest, { mergeWithLocal: false });
               }
             }
-            setSyncStatus(withoutStaleCart.length > 0 ? "pending" : "synced");
+            if (withoutStaleCart.length > 0) {
+              syncRetryCountRef.current = 0;
+              setSyncStatus("pending");
+              scheduleBoundedRetry();
+            } else {
+              syncRetryCountRef.current = 0;
+              setSyncStatus("synced");
+            }
             return false;
           }
           if (conflictBody.code === "CONSUMER_ACCOUNT_MERGED") {
-            // Stale merged anonymous session: clear local auth state so it cannot replay
             bumpSessionEpoch();
             const supabase = await loadSupabaseBrowserClient().catch(() => null);
             await supabase?.auth.signOut().catch(() => {});
@@ -694,14 +719,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             return false;
           }
           if (conflictBody.code === "OPERATION_ID_CONFLICT") {
-            // Re-mint fresh operation IDs for any still-pending ops on the next retry
             setSyncStatus("error");
             return false;
           }
         }
 
         if (!res.ok) {
-          setSyncStatus(typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "error");
+          if (typeof navigator !== "undefined" && !navigator.onLine) {
+            setSyncStatus("offline");
+          } else if (res.status >= 500 || res.status === 429) {
+            scheduleBoundedRetry();
+          } else {
+            setSyncStatus("error");
+          }
           return false;
         }
 
@@ -752,13 +782,27 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         consumerProfileRef.current = nextProfile;
         setConsumerProfile(nextProfile);
 
-        setSyncStatus(remaining.length > 0 ? "pending" : "synced");
+        syncRetryCountRef.current = 0;
+        lastForegroundSyncMsRef.current = Date.now();
+        if (retryTimerRef.current !== null && typeof window !== "undefined") {
+          window.clearTimeout(retryTimerRef.current);
+          retryTimerRef.current = null;
+        }
+
+        if (remaining.length > 0) {
+          setSyncStatus("pending");
+          scheduleBoundedRetry();
+        } else {
+          setSyncStatus("synced");
+        }
         return true;
       } catch {
         if (sessionEpochRef.current === epoch) {
-          setSyncStatus(
-            typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "error"
-          );
+          if (typeof navigator !== "undefined" && !navigator.onLine) {
+            setSyncStatus("offline");
+          } else {
+            scheduleBoundedRetry();
+          }
         }
         return false;
       } finally {
@@ -768,183 +812,61 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [applyCloudSnapshot, bumpSessionEpoch]
   );
 
-  const lastAnonAuthErrorRef = useRef<{
-    reason: "disabled" | "rate_limited" | "captcha_required" | "offline" | "error";
-    message?: string;
-  } | null>(null);
-
-  // Lazy anonymous Supabase Auth sign-in (ONLY when a real human triggers a syncable action
-  // or explicitly enables Guest Cloud Sync; NEVER on passive page loads, bots/crawlers, when
-  // Turnstile requires a fresh human token that hasn't been provided yet, or when disabled).
-  const ensureLazyAnonymousSession = useCallback(
-    async (
-      captchaToken?: string,
-      options?: { explicitUserAction?: boolean }
-    ): Promise<string | null> => {
-      lastAnonAuthErrorRef.current = null;
-      if (accessTokenRef.current) return accessTokenRef.current;
-      if (typeof window === "undefined" || (typeof navigator !== "undefined" && !navigator.onLine)) {
-        lastAnonAuthErrorRef.current = { reason: "offline" };
-        return null;
-      }
-      if (!schemaReadyRef.current) {
-        lastAnonAuthErrorRef.current = { reason: "disabled" };
-        return null;
-      }
-
-      // When Cloudflare Turnstile is configured, NEVER fire an anonymous sign-in without a
-      // fresh single-use captchaToken (prevents burning Supabase Auth CAPTCHA/rate-limit quotas).
-      if (isTurnstileConfigured() && !captchaToken) {
-        lastAnonAuthErrorRef.current = { reason: "captcha_required" };
-        return null;
-      }
-
-      const guard = canAttemptAnonymousAuth(window.localStorage, {
-        userAgent: typeof navigator !== "undefined" ? navigator.userAgent : null,
-      });
-      if (!guard.allowed) {
-        // Explicit user tap on "Enable Cloud Sync" may retry if provider_disabled backoff was cached earlier,
-        // while still strictly honoring bot & rate-limit guards.
-        if (!(options?.explicitUserAction && guard.reason === "provider_disabled")) {
-          lastAnonAuthErrorRef.current = {
-            reason: guard.reason === "rate_limited" ? "rate_limited" : "disabled",
-          };
-          return null;
-        }
-      }
-
-      const supabase = await loadSupabaseBrowserClient();
-      if (!supabase) {
-        lastAnonAuthErrorRef.current = { reason: "error" };
-        return null;
-      }
-
-      if (anonInitInFlightRef.current) {
-        return anonInitInFlightRef.current;
-      }
-
-      const epoch = sessionEpochRef.current;
-      const promise = (async () => {
-        try {
-          const { data, error } = await supabase.auth.signInAnonymously(
-            captchaToken ? { options: { captchaToken } } : undefined
-          );
-          if (sessionEpochRef.current !== epoch) {
-            return null;
-          }
-          if (error || !data.session?.access_token || !data.user) {
-            const msg = (error?.message || "").toLowerCase();
-            const code = (error as { code?: string } | null)?.code || "";
-            const disabled =
-              code === "anonymous_provider_disabled" ||
-              msg.includes("anonymous sign-ins are disabled");
-            const captchaErr = msg.includes("captcha") || code.includes("captcha");
-            const rateErr =
-              code === "over_request_rate_limit" ||
-              msg.includes("rate limit") ||
-              (error as { status?: number } | null)?.status === 429;
-            recordAnonymousAuthAttempt(window.localStorage, { providerDisabled: disabled });
-            lastAnonAuthErrorRef.current = {
-              reason: disabled
-                ? "disabled"
-                : captchaErr
-                ? "captcha_required"
-                : rateErr
-                ? "rate_limited"
-                : "error",
-              message: error?.message,
-            };
-            return null;
-          }
-          recordAnonymousAuthAttempt(window.localStorage);
-          accessTokenRef.current = data.session.access_token;
-          const nextUser = {
-            id: data.user.id,
-            email: data.user.email ?? null,
-            isAnonymous: Boolean(data.user.is_anonymous),
-          };
-          authUserRef.current = nextUser;
-          setAuthUser(nextUser);
-          syncedUserIdRef.current = nextUser.id;
-          // Convert eligible local guest data (excluding legacy localStorage history) + pending guest queue
-          // into this new anonymous user's isolated operation queue.
-          const guestUpgradeOps = buildGuestUpgradeSyncOperations({
-            personalization: personalizationRef.current,
-            profile: consumerProfileRef.current,
-            cart: cartRef.current,
-          });
-          const mergedOps = compactSyncQueue([
-            ...guestUpgradeOps,
-            ...pendingSyncOpsRef.current,
-          ]);
-          clearPendingSyncQueue(window.localStorage, "guest");
-          queueOwnerRef.current = nextUser.id;
-          pendingSyncOpsRef.current = mergedOps;
-          setPendingSyncOps(mergedOps);
-          savePendingSyncQueue(window.localStorage, mergedOps, nextUser.id);
-          try {
-            window.localStorage.setItem(CONSUMER_OWNER_STORAGE_KEY, nextUser.id);
-          } catch {}
-          return data.session.access_token;
-        } catch {
-          recordAnonymousAuthAttempt(window.localStorage);
-          lastAnonAuthErrorRef.current = { reason: "error" };
-          return null;
-        } finally {
-          anonInitInFlightRef.current = null;
-        }
-      })();
-
-      anonInitInFlightRef.current = promise;
-      return promise;
-    },
-    []
-  );
-
-  const scheduleSyncFlush = useCallback(
-    (triggerLazyAnon = true) => {
-      if (typeof window === "undefined") return;
-      if (typeof navigator !== "undefined" && !navigator.onLine) {
-        setSyncStatus("offline");
-        return;
-      }
-      if (!schemaReadyRef.current) {
+  // Automatic debounced flush strictly for logged-in customers (guests stay purely local).
+  const scheduleSyncFlush = useCallback(() => {
+    if (typeof window === "undefined") return;
+    if (!accessTokenRef.current) {
+      setSyncStatus(
+        typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "local_only"
+      );
+      return;
+    }
+    if (typeof navigator !== "undefined" && !navigator.onLine) {
+      setSyncStatus("offline");
+      return;
+    }
+    if (!schemaReadyRef.current) {
+      setSyncStatus("local_only");
+      return;
+    }
+    const epoch = sessionEpochRef.current;
+    const scheduledUserId = authUserRef.current?.id ?? null;
+    if (flushTimerRef.current !== null) {
+      window.clearTimeout(flushTimerRef.current);
+    }
+    flushTimerRef.current = window.setTimeout(() => {
+      flushTimerRef.current = null;
+      if (sessionEpochRef.current !== epoch) return;
+      const token = accessTokenRef.current;
+      if (token) {
+        void flushSyncQueue({
+          tokenOverride: token,
+          expectedUserId: scheduledUserId ?? undefined,
+          expectedEpoch: epoch,
+        });
+      } else {
         setSyncStatus("local_only");
+      }
+    }, 900);
+  }, [flushSyncQueue]);
+
+  // Queue sync mutations ONLY for authenticated sessions (guests browse & save locally,
+  // and eligible favourites/prefs/cart are imported cleanly on sign-in with zero retroactive XP).
+  const queueSyncOp = useCallback(
+    (opType: PendingSyncOpType, payload?: Record<string, unknown>) => {
+      if (!accessTokenRef.current) {
+        if (typeof navigator !== "undefined" && !navigator.onLine) {
+          setSyncStatus("offline");
+        } else {
+          setSyncStatus("local_only");
+        }
         return;
       }
-      const epoch = sessionEpochRef.current;
-      const scheduledUserId = authUserRef.current?.id ?? null;
-      if (flushTimerRef.current !== null) {
-        window.clearTimeout(flushTimerRef.current);
+      syncRetryCountRef.current = 0;
+      if (retryTimerRef.current !== null && typeof window !== "undefined") {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
       }
-      flushTimerRef.current = window.setTimeout(() => {
-        flushTimerRef.current = null;
-        if (sessionEpochRef.current !== epoch) return;
-        void (async () => {
-          let token = accessTokenRef.current;
-          let targetUserId = scheduledUserId;
-          if (!token && triggerLazyAnon) {
-            token = await ensureLazyAnonymousSession();
-            targetUserId = authUserRef.current?.id ?? null;
-          }
-          if (sessionEpochRef.current !== epoch) return;
-          if (token) {
-            await flushSyncQueue({
-              tokenOverride: token,
-              expectedUserId: targetUserId ?? undefined,
-              expectedEpoch: epoch,
-            });
-          } else {
-            setSyncStatus("local_only");
-          }
-        })();
-      }, 900);
-    },
-    [ensureLazyAnonymousSession, flushSyncQueue]
-  );
-
-  const queueSyncOp = useCallback(
-    (opType: PendingSyncOpType, payload?: Record<string, unknown>, triggerLazyAnon = true) => {
       const next = enqueueSyncOperation(pendingSyncOpsRef.current, {
         op_type: opType,
         payload,
@@ -953,15 +875,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setPendingSyncOps(next);
       if (typeof navigator !== "undefined" && !navigator.onLine) {
         setSyncStatus("offline");
-      } else if (accessTokenRef.current) {
+      } else {
         setSyncStatus("pending");
       }
-      scheduleSyncFlush(triggerLazyAnon);
+      scheduleSyncFlush();
     },
     [scheduleSyncFlush]
   );
 
-  // Pull & reconcile cloud snapshot for an authenticated/anonymous session
+  // Pull & reconcile cloud snapshot for an authenticated customer session
   const hydrateCloudSession = useCallback(
     async (
       user: { id: string; email: string | null; isAnonymous: boolean },
@@ -969,6 +891,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       options?: { forceMergeLocal?: boolean }
     ) => {
       if (typeof navigator !== "undefined" && !navigator.onLine) {
+        const ownOfflineQueue = loadPendingSyncQueue(window.localStorage, user.id);
+        queueOwnerRef.current = user.id;
+        pendingSyncOpsRef.current = ownOfflineQueue;
+        setPendingSyncOps(ownOfflineQueue);
         setSyncStatus("offline");
         return;
       }
@@ -980,39 +906,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           prevOwner = localStorage.getItem(CONSUMER_OWNER_STORAGE_KEY);
         } catch { }
 
-        // Strict per-identity queue isolation:
-        // - Load THIS user's own previously unsynchronized offline queue (if any).
-        // - Only import guest-local items when the previous active cache belonged to `"guest"`
-        //   (or `forceMergeLocal` on guest-to-account upgrade) — NEVER import Account A's
-        //   pending operations into Account B!
-        const ownSavedQueue = loadPendingSyncQueue(window.localStorage, user.id);
-        const isPureGuestUpgrade =
-          (!prevOwner || prevOwner === "guest" || Boolean(options?.forceMergeLocal)) &&
-          prevOwner !== user.id;
-
-        const guestQueue = isPureGuestUpgrade
-          ? loadPendingSyncQueue(window.localStorage, "guest")
-          : [];
-        const guestUpgradeOps = isPureGuestUpgrade
-          ? buildGuestUpgradeSyncOperations({
-              personalization: personalizationRef.current,
-              profile: consumerProfileRef.current,
-              cart: cartRef.current,
-            })
-          : [];
-
-        const combinedOps = compactSyncQueue([
-          ...ownSavedQueue,
-          ...guestUpgradeOps,
-          ...guestQueue,
-        ]);
-
-        // Switch active queue owner to `user.id` BEFORE saving so User A's separate key is untouched
-        queueOwnerRef.current = user.id;
-        pendingSyncOpsRef.current = combinedOps;
-        setPendingSyncOps(combinedOps);
-        savePendingSyncQueue(window.localStorage, combinedOps, user.id);
-
+        // Fetch authoritative cloud snapshot FIRST so guest cart import never overwrites
+        // an existing account's cloud cart and uses the current cart_revision.
         const res = await fetch("/api/consumer/sync", {
           headers: { Authorization: `Bearer ${accessToken}` },
         });
@@ -1048,6 +943,36 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
 
         schemaReadyRef.current = true;
+        lastForegroundSyncMsRef.current = Date.now();
+
+        // Strict per-identity queue isolation:
+        // - Load THIS user's own previously unsynchronized offline queue (if any).
+        // - Only import guest-local items when the previous active cache belonged strictly to `"guest"`
+        //   (or `forceMergeLocal` on fresh registration) — NEVER import Account A's cached data into Account B,
+        //   NEVER overwrite an existing cloud cart, and NEVER grant retroactive verified XP!
+        const ownSavedQueue = loadPendingSyncQueue(window.localStorage, user.id);
+        const isPureGuestUpgrade =
+          (!prevOwner || prevOwner === "guest" || Boolean(options?.forceMergeLocal)) &&
+          prevOwner !== user.id;
+
+        const guestUpgradeOps = isPureGuestUpgrade
+          ? buildGuestUpgradeSyncOperations({
+              personalization: personalizationRef.current,
+              profile: consumerProfileRef.current,
+              cart: cartRef.current,
+              includeCart: !data.cart,
+              expectedCartRevision: data.profile.cart_revision,
+            })
+          : [];
+
+        const combinedOps = compactSyncQueue([...ownSavedQueue, ...guestUpgradeOps]);
+
+        // Switch active queue owner to `user.id` BEFORE saving so other users' keys stay isolated
+        queueOwnerRef.current = user.id;
+        pendingSyncOpsRef.current = combinedOps;
+        setPendingSyncOps(combinedOps);
+        savePendingSyncQueue(window.localStorage, combinedOps, user.id);
+
         applyCloudSnapshot(data, { mergeWithLocal: combinedOps.length > 0 });
 
         if (combinedOps.length > 0) {
@@ -1059,7 +984,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           if (ok && isPureGuestUpgrade) {
             clearPendingSyncQueue(window.localStorage, "guest");
           }
-          // Reload final authoritative cloud snapshot after flushing guest upgrade ops
+          // Reload final authoritative cloud snapshot after flushing guest upgrade / offline ops
           if (ok && sessionEpochRef.current === epoch && authUserRef.current?.id === user.id) {
             const postRes = await fetch("/api/consumer/sync", {
               headers: { Authorization: `Bearer ${accessToken}` },
@@ -1089,14 +1014,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [applyCloudSnapshot, bumpSessionEpoch, flushSyncQueue]
   );
 
-  // Restore existing Supabase Auth session (dynamically loads Supabase client ONLY when an auth
-  // cookie, callback code, or /me route is active — keeping guest initial JS bundle lean!)
+  // Restore existing authenticated Supabase session + automatic foreground/reconnect sync
+  // (dynamically loads Supabase client ONLY when an auth cookie, stored account owner,
+  // callback code, or /me route is active — keeping guest initial JS bundle lean!)
   useEffect(() => {
     if (!hydrated || typeof window === "undefined") return;
     const params = new URLSearchParams(window.location.search);
     const hasCallbackParams = Boolean(params.get("code") || params.get("auth") === "recovery");
+    let hasAuthenticatedOwnerHint = false;
+    try {
+      const owner = window.localStorage.getItem(CONSUMER_OWNER_STORAGE_KEY);
+      hasAuthenticatedOwnerHint = Boolean(owner && owner !== "guest");
+    } catch { }
     const shouldBootstrapAuth =
-      hasCallbackParams || hasLikelySupabaseSessionCookie() || pathname === "/me";
+      hasCallbackParams ||
+      hasLikelySupabaseSessionCookie() ||
+      hasAuthenticatedOwnerHint ||
+      pathname === "/me";
 
     if (!shouldBootstrapAuth) {
       setAuthReady(true);
@@ -1105,6 +1039,53 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
     let active = true;
     let unsubscribe: (() => void) | null = null;
+
+    const triggerForegroundOrReconnectSync = (bypassCooldown: boolean) => {
+      const token = accessTokenRef.current;
+      const user = authUserRef.current;
+      if (!token || !user || !schemaReadyRef.current) return;
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        setSyncStatus("offline");
+        return;
+      }
+      if (pendingSyncOpsRef.current.length > 0) {
+        syncRetryCountRef.current = 0;
+        void flushSyncQueue({
+          tokenOverride: token,
+          expectedUserId: user.id,
+          expectedEpoch: sessionEpochRef.current,
+        });
+        return;
+      }
+      const now = Date.now();
+      if (!bypassCooldown && now - lastForegroundSyncMsRef.current < FOREGROUND_SYNC_COOLDOWN_MS) {
+        return;
+      }
+      lastForegroundSyncMsRef.current = now;
+      const epoch = sessionEpochRef.current;
+      void (async () => {
+        try {
+          const res = await fetch("/api/consumer/sync", {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (
+            !res.ok ||
+            sessionEpochRef.current !== epoch ||
+            authUserRef.current?.id !== user.id
+          ) {
+            return;
+          }
+          const latest = (await res.json()) as ConsumerCloudSnapshot | { schema_ready: false };
+          if (!latest || latest.schema_ready === false) return;
+          if (pendingSyncOpsRef.current.length === 0) {
+            applyCloudSnapshot(latest, { mergeWithLocal: false });
+            setSyncStatus("synced");
+          }
+        } catch {
+          // Keep current synced state quietly on transient foreground refresh failure
+        }
+      })();
+    };
 
     const initSession = async () => {
       try {
@@ -1119,11 +1100,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           if (event === "PASSWORD_RECOVERY") {
             setIsPasswordRecovery(true);
           }
-          if (session?.user && session.access_token) {
+          if (session?.user && session.access_token && !session.user.is_anonymous) {
             const nextUser = {
               id: session.user.id,
               email: session.user.email ?? null,
-              isAnonymous: Boolean(session.user.is_anonymous),
+              isAnonymous: false,
             };
             const userChanged = authUserRef.current?.id !== nextUser.id;
             if (userChanged) {
@@ -1164,12 +1145,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         const { data } = await supabase.auth.getSession();
         if (!active) return;
         const session = data.session;
-        if (session?.user && session.access_token) {
+        if (session?.user && session.access_token && !session.user.is_anonymous) {
           accessTokenRef.current = session.access_token;
           const nextUser = {
             id: session.user.id,
             email: session.user.email ?? null,
-            isAnonymous: Boolean(session.user.is_anonymous),
+            isAnonymous: false,
           };
           authUserRef.current = nextUser;
           setAuthUser(nextUser);
@@ -1188,10 +1169,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     void initSession();
 
     const onOnline = () => {
-      if (accessTokenRef.current && pendingSyncOpsRef.current.length > 0) {
-        void flushSyncQueue({ tokenOverride: accessTokenRef.current });
-      } else if (accessTokenRef.current && schemaReadyRef.current) {
-        setSyncStatus("synced");
+      if (accessTokenRef.current) {
+        triggerForegroundOrReconnectSync(true);
       } else {
         setSyncStatus("local_only");
       }
@@ -1201,16 +1180,30 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setSyncStatus("offline");
     };
 
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        triggerForegroundOrReconnectSync(false);
+      }
+    };
+
+    const onFocus = () => {
+      triggerForegroundOrReconnectSync(false);
+    };
+
     window.addEventListener("online", onOnline);
     window.addEventListener("offline", onOffline);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("focus", onFocus);
 
     return () => {
       active = false;
       unsubscribe?.();
       window.removeEventListener("online", onOnline);
       window.removeEventListener("offline", onOffline);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("focus", onFocus);
     };
-  }, [hydrated, pathname, bumpSessionEpoch, hydrateCloudSession, flushSyncQueue]);
+  }, [hydrated, pathname, applyCloudSnapshot, bumpSessionEpoch, hydrateCloudSession, flushSyncQueue]);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -1223,9 +1216,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }, 2400);
   }, []);
 
-  // Announce newly unlocked discovery milestones deterministically (React 18/19 safe, never on hydration)
+  // Announce newly unlocked discovery milestones ONLY for authenticated customers
+  // (guests preview gamification without awarding official milestones).
   useEffect(() => {
-    if (!hydrated) return;
+    if (!hydrated || !authUser) return;
     if (seenMilestonesRef.current === null) {
       seenMilestonesRef.current = new Set(personalization.unlocked_milestones);
       return;
@@ -1244,7 +1238,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         showToast(dict.milestoneUnlockedToast(milestone.title));
       }
     }
-  }, [hydrated, personalization.unlocked_milestones, locale, showToast]);
+  }, [hydrated, authUser, personalization.unlocked_milestones, locale, showToast]);
 
   const setLocale = useCallback(
     (next: Locale) => {
@@ -1255,7 +1249,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         consumerProfileRef.current = updated;
         return updated;
       });
-      queueSyncOp("profile_update", { preferred_locale: next }, false);
+      queueSyncOp("profile_update", { preferred_locale: next });
     },
     [queueSyncOp]
   );
@@ -1279,8 +1273,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       });
       queueSyncOp(
         "profile_update",
-        { preferred_town_id: normalized, recent_town_ids: nextRecents },
-        false
+        { preferred_town_id: normalized, recent_town_ids: nextRecents }
       );
     },
     [queueSyncOp]
@@ -1546,8 +1539,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         {
           cart: nextCart,
           expected_revision: consumerProfileRef.current.cart_revision,
-        },
-        true
+        }
       );
     },
     [queueSyncOp]
@@ -1607,8 +1599,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setCart(null);
         queueSyncOp(
           "cart_clear",
-          { expected_revision: consumerProfileRef.current.cart_revision },
-          false
+          { expected_revision: consumerProfileRef.current.cart_revision }
         );
         return;
       }
@@ -1620,8 +1611,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         {
           cart: nextCart,
           expected_revision: consumerProfileRef.current.cart_revision,
-        },
-        false
+        }
       );
     },
     [queueSyncOp]
@@ -1637,8 +1627,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setCart(null);
         queueSyncOp(
           "cart_clear",
-          { expected_revision: consumerProfileRef.current.cart_revision },
-          false
+          { expected_revision: consumerProfileRef.current.cart_revision }
         );
         return;
       }
@@ -1650,8 +1639,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         {
           cart: nextCart,
           expected_revision: consumerProfileRef.current.cart_revision,
-        },
-        false
+        }
       );
     },
     [queueSyncOp]
@@ -1662,8 +1650,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setCart(null);
     queueSyncOp(
       "cart_clear",
-      { expected_revision: consumerProfileRef.current.cart_revision },
-      false
+      { expected_revision: consumerProfileRef.current.cart_revision }
     );
   }, [queueSyncOp]);
 
@@ -1715,7 +1702,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         personalizationRef.current = res.next;
         return res.next;
       });
-      // Queue for sync without triggering lazy anonymous sign-in on passive page visits
       queueSyncOp(
         "recent_outlet_add",
         {
@@ -1723,8 +1709,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           outlet_id: outletId,
           town_id: targetTown,
           ...(meta?.categoryId ? { category_id: meta.categoryId } : {}),
-        },
-        false
+        }
       );
     },
     [townId, queueSyncOp]
@@ -1757,8 +1742,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           outlet_id: entry.outletId,
           town_id: entry.townId,
           ...(entry.categoryId ? { category_id: entry.categoryId } : {}),
-        },
-        false
+        }
       );
     },
     [queueSyncOp]
@@ -1805,11 +1789,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           outlet_id: entry.outletId,
           town_id: entry.townId,
           ...(entry.labelHint ? { label_hint: entry.labelHint } : {}),
-        },
-        true
+        }
       );
 
-      if (!res.newlyUnlocked) {
+      if (!authUserRef.current || !res.newlyUnlocked) {
         const dict = DICTIONARIES[locale].personalization;
         showToast(res.saved ? dict.savedToFavourites : dict.removedFromFavourites);
       }
@@ -1844,11 +1827,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           outlet_id: entry.outletId,
           town_id: entry.townId,
           ...(entry.labelHint ? { label_hint: entry.labelHint } : {}),
-        },
-        true
+        }
       );
 
-      if (!res.newlyUnlocked) {
+      if (!authUserRef.current || !res.newlyUnlocked) {
         const dict = DICTIONARIES[locale].personalization;
         showToast(res.saved ? dict.savedToFavourites : dict.removedFromFavourites);
       }
@@ -1863,7 +1845,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       personalizationRef.current = next;
       return next;
     });
-    queueSyncOp("clear_history", undefined, false);
+    queueSyncOp("clear_history");
   }, [queueSyncOp]);
 
   const clearPersonalizationData = useCallback(() => {
@@ -1875,7 +1857,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       clearPersonalizationStorage(window.localStorage);
     }
     if (accessTokenRef.current) {
-      queueSyncOp("clear_personalization", undefined, false);
+      queueSyncOp("clear_personalization");
     } else {
       pendingSyncOpsRef.current = [];
       setPendingSyncOps([]);
@@ -1913,89 +1895,31 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setConsumerProfile(nextProfile);
 
       if (patch.notificationPreferences) {
-        queueSyncOp("notification_prefs_update", { ...nextNotif }, true);
+        queueSyncOp("notification_prefs_update", { ...nextNotif });
       } else {
-        queueSyncOp("profile_update", { display_name: nextProfile.display_name }, true);
+        queueSyncOp("profile_update", { display_name: nextProfile.display_name });
       }
       showToast(DICTIONARIES[locale].account.profileSavedToast);
     },
     [locale, queueSyncOp, showToast]
   );
 
+  // Error-recovery retry action strictly for logged-in customers (normal sync is automatic).
   const syncNow = useCallback(async (): Promise<boolean> => {
-    let token = accessTokenRef.current;
-    if (!token) {
-      token = await ensureLazyAnonymousSession();
-    }
+    const token = accessTokenRef.current;
     if (!token) {
       setSyncStatus(
         typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "local_only"
       );
       return false;
     }
-    return flushSyncQueue({ tokenOverride: token, forceEvenIfEmpty: true });
-  }, [ensureLazyAnonymousSession, flushSyncQueue]);
-
-  const enableGuestCloudSync = useCallback(
-    async (
-      captchaToken?: string
-    ): Promise<{
-      ok: boolean;
-      outcome:
-        | "synced"
-        | "pending_offline"
-        | "disabled"
-        | "rate_limited"
-        | "captcha_required"
-        | "error";
-      error?: string;
-    }> => {
-      const a = DICTIONARIES[locale].account;
-      if (typeof navigator !== "undefined" && !navigator.onLine) {
-        setSyncStatus("offline");
-        return { ok: false, outcome: "pending_offline", error: a.guestSyncOfflineError };
-      }
-      if (isTurnstileConfigured() && !captchaToken) {
-        return { ok: false, outcome: "captcha_required", error: a.errorCaptchaRequired };
-      }
-
-      const token = await ensureLazyAnonymousSession(captchaToken, { explicitUserAction: true });
-      if (!token) {
-        const err = lastAnonAuthErrorRef.current;
-        if (err?.reason === "offline") {
-          return { ok: false, outcome: "pending_offline", error: a.guestSyncOfflineError };
-        }
-        if (err?.reason === "captcha_required") {
-          return {
-            ok: false,
-            outcome: "captcha_required",
-            error: err.message || a.errorCaptchaRequired,
-          };
-        }
-        if (err?.reason === "rate_limited") {
-          return { ok: false, outcome: "rate_limited", error: a.guestSyncRateLimitedError };
-        }
-        if (err?.reason === "disabled") {
-          return { ok: false, outcome: "disabled", error: a.guestSyncUnavailableError };
-        }
-        return { ok: false, outcome: "error", error: err?.message || a.errorGeneric };
-      }
-
-      const flushed = await flushSyncQueue({
-        tokenOverride: token,
-        expectedUserId: authUserRef.current?.id ?? undefined,
-        forceEvenIfEmpty: true,
-      });
-      if (!flushed) {
-        if (typeof navigator !== "undefined" && !navigator.onLine) {
-          return { ok: false, outcome: "pending_offline", error: a.guestSyncOfflineError };
-        }
-        return { ok: false, outcome: "error", error: a.errorGeneric };
-      }
-      return { ok: true, outcome: "synced" };
-    },
-    [ensureLazyAnonymousSession, flushSyncQueue, locale]
-  );
+    syncRetryCountRef.current = 0;
+    if (pendingSyncOpsRef.current.length === 0 && authUserRef.current) {
+      await hydrateCloudSession(authUserRef.current, token);
+      return true;
+    }
+    return flushSyncQueue({ tokenOverride: token, forceEvenIfEmpty: false });
+  }, [flushSyncQueue, hydrateCloudSession]);
 
   const signUpWithEmail = useCallback(
     async (params: {
@@ -2003,7 +1927,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       password: string;
       displayName?: string;
       captchaToken?: string;
-    }): Promise<{ ok: boolean; needsEmailConfirm?: boolean; upgraded?: boolean; error?: string }> => {
+    }): Promise<{ ok: boolean; needsEmailConfirm?: boolean; error?: string }> => {
       const supabase = await loadSupabaseBrowserClient();
       if (!supabase) {
         return { ok: false, error: DICTIONARIES[locale].account.errorGeneric };
@@ -2012,39 +1936,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const cleanName = params.displayName?.trim().slice(0, 80) || undefined;
       const emailRedirectTo =
         typeof window !== "undefined" ? `${window.location.origin}/auth/callback` : undefined;
-
-      // Guest-to-permanent upgrade: if currently in an anonymous Supabase session, upgrade in-place
-      // preserving exact auth.uid() and all synced favourites, Town Passport stamps & cart!
-      if (authUserRef.current?.isAnonymous && accessTokenRef.current) {
-        const { data, error } = await supabase.auth.updateUser(
-          {
-            email: cleanEmail,
-            password: params.password,
-            ...(cleanName ? { data: { display_name: cleanName } } : {}),
-          },
-          emailRedirectTo ? { emailRedirectTo } : undefined
-        );
-        if (error) {
-          return { ok: false, error: error.message };
-        }
-        if (cleanName) {
-          setConsumerProfile((prev) => {
-            const next = { ...prev, display_name: cleanName, email: cleanEmail };
-            consumerProfileRef.current = next;
-            return next;
-          });
-        }
-        const confirmedNow = Boolean(data.user && !data.user.is_anonymous && data.user.email_confirmed_at);
-        if (confirmedNow && data.user) {
-          const nextUser = { id: data.user.id, email: cleanEmail, isAnonymous: false };
-          authUserRef.current = nextUser;
-          setAuthUser(nextUser);
-          await flushSyncQueue({ forceEvenIfEmpty: true });
-          showToast(DICTIONARIES[locale].account.signedInToast);
-          return { ok: true, upgraded: true, needsEmailConfirm: false };
-        }
-        return { ok: true, upgraded: true, needsEmailConfirm: true };
-      }
 
       const { data, error } = await supabase.auth.signUp({
         email: cleanEmail,
@@ -2082,7 +1973,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
       return { ok: true, needsEmailConfirm: true };
     },
-    [bumpSessionEpoch, flushSyncQueue, hydrateCloudSession, locale, showToast]
+    [bumpSessionEpoch, hydrateCloudSession, locale, showToast]
   );
 
   const signInWithEmail = useCallback(
@@ -2095,12 +1986,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (!supabase) {
         return { ok: false, error: DICTIONARIES[locale].account.errorGeneric };
       }
-      const prevAnonToken =
-        authUserRef.current?.isAnonymous && accessTokenRef.current
-          ? accessTokenRef.current
-          : null;
-      const prevAnonUserId =
-        authUserRef.current?.isAnonymous ? authUserRef.current.id : null;
 
       const { data, error } = await supabase.auth.signInWithPassword({
         email: params.email.trim().toLowerCase(),
@@ -2121,33 +2006,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       authUserRef.current = nextUser;
       setAuthUser(nextUser);
 
-      // If upgrading/signing in from an active anonymous session, merge server-side atomically.
-      // Check outcome explicitly: if the server merge fails or source token expired, fall back
-      // to merging unsent local guest operations without falsely claiming merge succeeded.
-      let mergeSucceeded = false;
-      if (prevAnonToken) {
-        try {
-          const mergeRes = await fetch("/api/consumer/merge", {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${data.session.access_token}`,
-            },
-            body: JSON.stringify({ source_access_token: prevAnonToken }),
-          });
-          mergeSucceeded = mergeRes.ok;
-          if (mergeSucceeded && prevAnonUserId && typeof window !== "undefined") {
-            clearPendingSyncQueue(window.localStorage, prevAnonUserId);
-          }
-        } catch {
-          mergeSucceeded = false;
-        }
-      }
-
       syncedUserIdRef.current = nextUser.id;
-      await hydrateCloudSession(nextUser, data.session.access_token, {
-        forceMergeLocal: Boolean(prevAnonToken && !mergeSucceeded),
-      });
+      await hydrateCloudSession(nextUser, data.session.access_token);
       showToast(DICTIONARIES[locale].account.signedInToast);
       return { ok: true };
     },
@@ -2323,11 +2183,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, [bumpSessionEpoch, locale, resetLocalConsumerStateForGuest, showToast]);
 
-  const authMode: ConsumerAuthMode = authUser
-    ? authUser.isAnonymous
-      ? "guest_anonymous"
-      : "authenticated"
-    : "guest_local";
+  const authMode: ConsumerAuthMode = authUser ? "authenticated" : "guest_local";
   const pendingSyncCount = pendingSyncOps.length;
 
   const visitedOutletIds = useMemo(
@@ -2413,7 +2269,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       isPasswordRecovery,
       updateConsumerProfile,
       syncNow,
-      enableGuestCloudSync,
       signUpWithEmail,
       signInWithEmail,
       sendMagicLink,
@@ -2482,7 +2337,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       isPasswordRecovery,
       updateConsumerProfile,
       syncNow,
-      enableGuestCloudSync,
       signUpWithEmail,
       signInWithEmail,
       sendMagicLink,

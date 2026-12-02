@@ -426,6 +426,8 @@ export async function verifyMarketplaceExplorationEvents(
 
   for (const op of candidateOps) {
     const payload = op.payload || {};
+    // Untrusted historical guest localStorage imports never earn retroactive official game progression
+    if (payload.from_guest_import === true) continue;
     const rawTown = typeof payload.town_id === "string" ? normalizeTownId(payload.town_id) : "";
     const outletId = typeof payload.outlet_id === "string" ? payload.outlet_id.trim() : "";
     const merchantId = typeof payload.merchant_id === "string" ? payload.merchant_id.trim() : "";

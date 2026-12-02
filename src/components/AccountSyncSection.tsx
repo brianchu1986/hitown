@@ -24,6 +24,7 @@ type AuthTab = "signin" | "signup" | "magic";
 
 export function AccountSyncSection() {
   const {
+    locale,
     t,
     authMode,
     authUser,
@@ -33,7 +34,6 @@ export function AccountSyncSection() {
     isPasswordRecovery,
     updateConsumerProfile,
     syncNow,
-    enableGuestCloudSync,
     signUpWithEmail,
     signInWithEmail,
     sendMagicLink,
@@ -45,7 +45,6 @@ export function AccountSyncSection() {
 
   const a = t.account;
   const [authPanelOpen, setAuthPanelOpen] = useState(false);
-  const [guestSyncPanelOpen, setGuestSyncPanelOpen] = useState(false);
   const [authTab, setAuthTab] = useState<AuthTab>("signin");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -57,13 +56,16 @@ export function AccountSyncSection() {
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [captchaToken, setCaptchaToken] = useState<string | null>(null);
   const [turnstileResetKey, setTurnstileResetKey] = useState(0);
-  const [guestCaptchaToken, setGuestCaptchaToken] = useState<string | null>(null);
-  const [guestTurnstileResetKey, setGuestTurnstileResetKey] = useState(0);
   const turnstileEnabled = isTurnstileConfigured();
 
   useEffect(() => {
     setDisplayNameInput(consumerProfile.display_name || "");
   }, [consumerProfile.display_name]);
+
+  useEffect(() => {
+    setErrorMsg(null);
+    setNotice(null);
+  }, [locale]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -74,28 +76,6 @@ export function AccountSyncSection() {
   }, [a.authConfirmedNotice]);
 
   const validateEmail = (val: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(val.trim());
-
-  const handleEnableGuestCloudSync = async () => {
-    setErrorMsg(null);
-    setNotice(null);
-    if (turnstileEnabled && !guestCaptchaToken) {
-      setErrorMsg(a.errorCaptchaRequired);
-      return;
-    }
-    setBusy(true);
-    try {
-      const res = await enableGuestCloudSync(guestCaptchaToken ?? undefined);
-      if (res.ok) {
-        setNotice(a.guestSyncSuccessNotice);
-        setGuestSyncPanelOpen(false);
-      } else {
-        setErrorMsg(res.error || a.errorGeneric);
-      }
-    } finally {
-      setBusy(false);
-      if (turnstileEnabled) setGuestTurnstileResetKey((k) => k + 1);
-    }
-  };
 
   const handleSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -159,7 +139,7 @@ export function AccountSyncSection() {
       if (!res.ok) {
         setErrorMsg(res.error || a.errorGeneric);
       } else if (res.needsEmailConfirm) {
-        setNotice(res.upgraded ? a.upgradeConfirmSent : a.signUpConfirmSent);
+        setNotice(a.signUpConfirmSent);
         setPassword("");
       } else {
         setPassword("");
@@ -254,18 +234,18 @@ export function AccountSyncSection() {
   };
 
   const syncBadge = (() => {
-    if (syncStatus === "syncing") {
+    if (authMode !== "authenticated") {
       return {
-        label: a.syncSyncing,
-        cls: "bg-[#FFF7E8] text-[#003D2B] border-[#FF6500]/30",
-        icon: <Loader2 className="h-3 w-3 animate-spin text-[#FF6500]" />,
+        label: a.guestLocalPill,
+        cls: "bg-[#FFF7E8] text-[#667085] border-[#003D2B]/12",
+        icon: <Cloud className="h-3 w-3 text-[#667085]" />,
       };
     }
-    if (syncStatus === "synced") {
+    if (syncStatus === "syncing" || syncStatus === "pending") {
       return {
-        label: a.syncSynced,
-        cls: "bg-[#E8F3EC] text-[#003D2B] border-[#003D2B]/15",
-        icon: <CheckCircle2 className="h-3 w-3 text-[#003D2B]" />,
+        label: a.syncSaving,
+        cls: "bg-[#FFF7E8] text-[#003D2B] border-[#FF6500]/30",
+        icon: <Loader2 className="h-3 w-3 animate-spin text-[#FF6500]" />,
       };
     }
     if (syncStatus === "offline") {
@@ -275,33 +255,22 @@ export function AccountSyncSection() {
         icon: <CloudOff className="h-3 w-3 text-[#003D2B]" />,
       };
     }
-    if (syncStatus === "pending") {
-      return {
-        label: a.syncPending(pendingSyncCount),
-        cls: "bg-[#FFF7E8] text-[#003D2B] border-[#FF6500]/25",
-        icon: <Cloud className="h-3 w-3 text-[#FF6500]" />,
-      };
-    }
     if (syncStatus === "error") {
       return {
-        label: a.syncError,
+        label: a.syncRetryRequired,
         cls: "bg-amber-50 text-amber-900 border-amber-200",
         icon: <CloudOff className="h-3 w-3 text-amber-700" />,
       };
     }
     return {
-      label: a.syncLocalOnly,
-      cls: "bg-[#FFF7E8] text-[#667085] border-[#003D2B]/12",
-      icon: <Cloud className="h-3 w-3 text-[#667085]" />,
+      label: a.syncSaved,
+      cls: "bg-[#E8F3EC] text-[#003D2B] border-[#003D2B]/15",
+      icon: <CheckCircle2 className="h-3 w-3 text-[#003D2B]" />,
     };
   })();
 
   const accountBadgeLabel =
-    authMode === "authenticated"
-      ? a.signedInBadge
-      : authMode === "guest_anonymous"
-      ? a.guestSyncedBadge
-      : a.guestBadge;
+    authMode === "authenticated" ? a.signedInBadge : a.guestBadge;
 
   return (
     <section
@@ -340,8 +309,6 @@ export function AccountSyncSection() {
             <p className="mt-0.5 text-[11px] text-[#667085] leading-snug line-clamp-2">
               {authMode === "authenticated" && authUser?.email
                 ? a.signedInSubtitle(authUser.email)
-                : authMode === "guest_anonymous"
-                ? a.guestSyncedSubtitle
                 : a.guestSubtitle}
             </p>
           </div>
@@ -428,14 +395,14 @@ export function AccountSyncSection() {
           </form>
 
           <div className="flex flex-wrap items-center gap-2">
-            {(pendingSyncCount > 0 || syncStatus === "error") && (
+            {syncStatus === "error" && (
               <button
                 type="button"
                 onClick={() => void syncNow()}
-                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-[#FFF7E8] border border-[#FF6500]/25 px-3 py-2 text-xs font-extrabold text-[#003D2B]"
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-amber-50 border border-amber-300 px-3 py-2 text-xs font-extrabold text-amber-900"
               >
-                <RefreshCw className="h-3.5 w-3.5 text-[#FF6500]" />
-                {a.syncNowCta}
+                <RefreshCw className="h-3.5 w-3.5 text-amber-700" />
+                {a.syncRetryCta}
               </button>
             )}
             <button
@@ -493,102 +460,22 @@ export function AccountSyncSection() {
           </div>
         </div>
       ) : (
-        /* Guest Actions: Friction-Free Optional Sign-In / Guest-to-Permanent Upgrade */
+        /* Guest Actions: Simple Sign In / Create Account to unlock automatic cloud sync & rewards */
         <div className="space-y-3">
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={() => {
                 setAuthPanelOpen((prev) => !prev);
-                setGuestSyncPanelOpen(false);
                 setErrorMsg(null);
                 setNotice(null);
-                if (authMode === "guest_anonymous") setAuthTab("signup");
               }}
               className="inline-flex min-h-[42px] items-center gap-1.5 rounded-2xl px-4 py-2 text-xs font-extrabold btn-tactile-orange"
             >
               <Mail className="h-3.5 w-3.5" />
-              <span>
-                {authPanelOpen
-                  ? a.closeAuthCta
-                  : authMode === "guest_anonymous"
-                  ? a.upgradeGuestCta
-                  : a.openAuthCta}
-              </span>
+              <span>{authPanelOpen ? a.closeAuthCta : a.openAuthCta}</span>
             </button>
-
-            {authMode === "guest_local" && (
-              <button
-                type="button"
-                onClick={() => {
-                  setGuestSyncPanelOpen((prev) => !prev);
-                  setAuthPanelOpen(false);
-                  setErrorMsg(null);
-                  setNotice(null);
-                  setGuestCaptchaToken(null);
-                }}
-                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-2xl border border-[#003D2B]/15 bg-[#E8F3EC] px-3.5 py-2 text-xs font-extrabold text-[#003D2B] active:scale-95 transition-transform"
-              >
-                <Cloud className="h-3.5 w-3.5 text-[#003D2B]" />
-                <span>{guestSyncPanelOpen ? a.closeAuthCta : a.enableGuestSyncCta}</span>
-              </button>
-            )}
-
-            {authMode === "guest_anonymous" && pendingSyncCount > 0 && (
-              <button
-                type="button"
-                onClick={() => void syncNow()}
-                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-2xl border border-[#003D2B]/15 bg-[#FFF7E8] px-3.5 py-2 text-xs font-extrabold text-[#003D2B]"
-              >
-                <RefreshCw className="h-3.5 w-3.5 text-[#FF6500]" />
-                {a.syncNowCta}
-              </button>
-            )}
           </div>
-
-          {authMode === "guest_anonymous" && (
-            <p className="rounded-xl bg-[#FFF7E8] border border-[#FF6500]/20 px-3 py-2 text-[11px] font-medium text-[#667085] leading-relaxed">
-              {a.guestRecoveryWarning}
-            </p>
-          )}
-
-          {authMode === "guest_local" && guestSyncPanelOpen && (
-            <div className="rounded-2xl bg-[#FFF7E8]/80 border border-[#003D2B]/12 p-3.5 space-y-2.5">
-              <div className="space-y-1">
-                <p className="text-xs font-extrabold text-[#003D2B] flex items-center gap-1.5">
-                  <Cloud className="h-3.5 w-3.5 text-[#FF6500]" />
-                  {a.enableGuestSyncTitle}
-                </p>
-                <p className="text-[11px] text-[#667085] leading-relaxed">
-                  {a.enableGuestSyncBody}
-                </p>
-              </div>
-              <p className="rounded-xl bg-white/80 border border-[#003D2B]/10 px-2.5 py-2 text-[11px] font-medium text-[#667085] leading-relaxed">
-                {a.guestRecoveryWarning}
-              </p>
-              <TurnstileWidget
-                action="anon_signin"
-                resetKey={guestTurnstileResetKey}
-                onToken={setGuestCaptchaToken}
-                expiredMessage={a.errorCaptchaExpired}
-                errorMessage={a.errorCaptchaFailed}
-                retryLabel={a.retryCaptchaCta}
-              />
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void handleEnableGuestCloudSync()}
-                className="w-full min-h-[42px] inline-flex items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-extrabold btn-tactile-forest disabled:opacity-50"
-              >
-                {busy ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Cloud className="h-3.5 w-3.5 text-[#FFC400]" />
-                )}
-                {a.enableGuestSyncConfirmCta}
-              </button>
-            </div>
-          )}
 
           {authPanelOpen && (
             <div className="rounded-2xl bg-[#FFF7E8]/80 border border-[#003D2B]/12 p-3.5 space-y-3">
@@ -764,7 +651,7 @@ export function AccountSyncSection() {
                     className="w-full min-h-[42px] inline-flex items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-extrabold btn-tactile-orange disabled:opacity-50"
                   >
                     {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-                    {authMode === "guest_anonymous" ? a.upgradeAccountCta : a.signUpCta}
+                    {a.signUpCta}
                   </button>
                 </form>
               )}
