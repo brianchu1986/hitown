@@ -9,6 +9,7 @@ import {
   ChevronUp,
   Clock,
   Loader2,
+  Lock,
   MapPin,
   RefreshCw,
   RotateCcw,
@@ -43,7 +44,7 @@ interface ChatExchange {
   userPrompt: string;
   budgetMaxRm: number | null;
   response?: AiDiscoverySuccessResponse;
-  error?: { message: string; retryable: boolean };
+  error?: { code?: string; message: string; retryable: boolean };
 }
 
 const BUDGET_PRESETS = [15, 30, 50] as const;
@@ -55,9 +56,11 @@ export function AskHiTownAi({
   // Reserved for HT-AI02 voice integration (intentionally unused in HT-AI01 UI)
   voiceAdapter: _voiceAdapter,
 }: AskHiTownAiProps) {
-  const { locale, t, personalization } = useApp();
+  const { locale, t, personalization, authMode, authUser } = useApp();
   const ai = t.aiDiscovery;
+  const isRegisteredUser = authMode === "authenticated" && Boolean(authUser && !authUser.isAnonymous);
 
+  const [aiEnabled, setAiEnabled] = useState<boolean | null>(null);
   const [expanded, setExpanded] = useState(variant === "home");
   const [input, setInput] = useState("");
   const [budgetMaxRm, setBudgetMaxRm] = useState<number | null>(null);
@@ -67,12 +70,37 @@ export function AskHiTownAi({
   const abortRef = useRef<AbortController | null>(null);
   const lastSubmittedRef = useRef<{ prompt: string; budget: number | null } | null>(null);
 
+  // Check server-side HITOWN_AI_ENABLED status without triggering any paid model calls
+  useEffect(() => {
+    let active = true;
+    fetch("/api/ai/discover", { method: "GET", cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : { enabled: false }))
+      .then((data: { enabled?: boolean }) => {
+        if (active) setAiEnabled(data?.enabled === true);
+      })
+      .catch(() => {
+        if (active) setAiEnabled(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   // Clean up any in-flight request on unmount
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
     };
   }, []);
+
+  // Reset conversation when user signs out or switches accounts
+  useEffect(() => {
+    if (!isRegisteredUser) {
+      abortRef.current?.abort();
+      setLoading(false);
+      setExchanges([]);
+    }
+  }, [isRegisteredUser, authUser?.id]);
 
   // Reset conversation notice when town changes
   useEffect(() => {
@@ -93,7 +121,7 @@ export function AskHiTownAi({
   const submitPrompt = useCallback(
     async (rawPrompt: string, overrideBudget?: number | null) => {
       const prompt = rawPrompt.trim();
-      if (!prompt || loading) return;
+      if (!prompt || loading || aiEnabled === false || !isRegisteredUser) return;
 
       const effectiveBudget =
         overrideBudget !== undefined ? overrideBudget : budgetMaxRm;
@@ -117,9 +145,35 @@ export function AskHiTownAi({
       ]);
 
       try {
+        const supabaseMod = await import("@/lib/supabase/client");
+        const supabase = supabaseMod.getSupabaseBrowserClient();
+        const sessionRes = supabase ? await supabase.auth.getSession() : null;
+        const accessToken = sessionRes?.data?.session?.access_token;
+
+        if (!accessToken) {
+          setExchanges((prev) =>
+            prev.map((item) =>
+              item.id === exchangeId
+                ? {
+                    ...item,
+                    error: {
+                      code: "AUTH_REQUIRED",
+                      message: ai.signInRequiredBody,
+                      retryable: false,
+                    },
+                  }
+                : item
+            )
+          );
+          return;
+        }
+
         const res = await fetch("/api/ai/discover", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${accessToken}`,
+          },
           signal: controller.signal,
           body: JSON.stringify({
             prompt,
@@ -144,6 +198,12 @@ export function AskHiTownAi({
         const data = (await res.json().catch(() => null)) as AiDiscoveryResponse | null;
 
         if (!res.ok || !data || !data.ok) {
+          const errCode = data && !data.ok ? data.error?.code : undefined;
+          if (errCode === "AI_DISABLED") {
+            setAiEnabled(false);
+            setExchanges((prev) => prev.filter((item) => item.id !== exchangeId));
+            return;
+          }
           const errMessage =
             data && !data.ok && data.error?.message
               ? data.error.message
@@ -152,7 +212,7 @@ export function AskHiTownAi({
           setExchanges((prev) =>
             prev.map((item) =>
               item.id === exchangeId
-                ? { ...item, error: { message: errMessage, retryable } }
+                ? { ...item, error: { code: errCode, message: errMessage, retryable } }
                 : item
             )
           );
@@ -192,9 +252,12 @@ export function AskHiTownAi({
       activeTownId,
       ai.cancelledNotice,
       ai.errorUnavailableBody,
+      ai.signInRequiredBody,
+      aiEnabled,
       budgetMaxRm,
       buildHistory,
       exchanges,
+      isRegisteredUser,
       loading,
       locale,
       personalization.favourite_merchants,
@@ -287,6 +350,64 @@ export function AskHiTownAi({
 
       {expanded && (
         <div className="p-4 space-y-3.5">
+          {aiEnabled === false ? (
+            <div
+              data-testid="ask-hitown-ai-disabled"
+              className="rounded-2xl bg-[#FFF7E8] border border-[#003D2B]/12 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+            >
+              <div className="flex items-start gap-2.5 min-w-0">
+                <AlertCircle className="h-4 w-4 text-[#FF6500] shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <p className="text-xs font-extrabold text-[#003D2B]">{ai.disabledTitle}</p>
+                  <p className="mt-0.5 text-xs text-[#667085] leading-relaxed">
+                    {ai.disabledBody}
+                  </p>
+                </div>
+              </div>
+              <Link
+                href="/explore"
+                className="inline-flex min-h-[38px] shrink-0 items-center justify-center gap-1.5 rounded-xl bg-[#003D2B] px-3.5 py-2 text-xs font-extrabold text-white hover:bg-[#004e38] transition-colors"
+              >
+                <span>{ai.browseExploreCta}</span>
+                <ArrowRight className="h-3.5 w-3.5 text-[#FFC400]" />
+              </Link>
+            </div>
+          ) : !isRegisteredUser ? (
+            <div
+              data-testid="ask-hitown-ai-guest-gate"
+              className="rounded-2xl bg-[#FFF7E8] border border-[#003D2B]/12 p-3.5 space-y-3"
+            >
+              <div className="flex items-start gap-2.5">
+                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-white border border-[#003D2B]/10 text-[#FF6500]">
+                  <Lock className="h-4 w-4" />
+                </span>
+                <div className="min-w-0">
+                  <p className="text-xs font-extrabold text-[#003D2B]">
+                    {ai.signInRequiredTitle}
+                  </p>
+                  <p className="mt-0.5 text-xs text-[#667085] leading-relaxed">
+                    {ai.signInRequiredBody}
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Link
+                  href="/me#account"
+                  className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-extrabold btn-tactile-orange"
+                >
+                  <span>{ai.signInCta}</span>
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </Link>
+                <Link
+                  href="/explore"
+                  className="inline-flex min-h-[40px] items-center justify-center gap-1 rounded-xl bg-white border border-[#003D2B]/15 px-3.5 py-2 text-xs font-extrabold text-[#003D2B] hover:border-[#FF6500] transition-colors"
+                >
+                  <span>{ai.browseExploreCta}</span>
+                </Link>
+              </div>
+            </div>
+          ) : (
+            <>
           {/* Prompt Input Form */}
           <form onSubmit={handleFormSubmit} className="flex flex-col sm:flex-row gap-2">
             <div className="relative flex-1 min-w-0">
@@ -430,7 +551,14 @@ export function AskHiTownAi({
                         <AlertCircle className="h-4 w-4 text-[#FF6500] shrink-0 mt-0.5" />
                         <div className="min-w-0">
                           <p className="text-xs font-extrabold text-[#003D2B]">
-                            {ai.errorUnavailableTitle}
+                            {item.error.code === "QUOTA_EXCEEDED"
+                              ? ai.quotaReachedTitle
+                              : item.error.code === "CONCURRENCY_LIMIT"
+                              ? ai.concurrencyBusyTitle
+                              : item.error.code === "AUTH_REQUIRED" ||
+                                item.error.code === "ANONYMOUS_NOT_ALLOWED"
+                              ? ai.signInRequiredTitle
+                              : ai.errorUnavailableTitle}
                           </p>
                           <p className="mt-0.5 text-xs text-[#667085] leading-relaxed">
                             {item.error.message}
@@ -639,6 +767,8 @@ export function AskHiTownAi({
           <p className="text-[10px] font-medium text-[#667085] leading-snug">
             {ai.groundedFootnote}
           </p>
+            </>
+          )}
         </div>
       )}
     </section>

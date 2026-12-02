@@ -1,0 +1,389 @@
+import crypto from "crypto";
+import { MaxTurnsExceededError } from "@openai/agents";
+import { z } from "zod";
+import {
+  AiAgentExecutionError,
+  runHiTownDiscoveryAgentWithUsage,
+  type RunDiscoveryAgentOptions,
+} from "@/lib/ai/discovery-agent";
+import { AiProviderConfigError, resolveAiProviderConfig } from "@/lib/ai/provider";
+import {
+  AiQuotaStoreUnavailableError,
+  createSupabaseAiUsageStore,
+  isAiFeatureEnabled,
+  redactAiLogString,
+  resolveAiUsageLimits,
+  type AiQuotaDenialReason,
+  type AiUsageEnvLike,
+  type AiUsageStore,
+} from "@/lib/ai/usage-controls";
+import type { AiDiscoveryErrorResponse } from "@/lib/ai/types";
+import { checkSlidingWindowRateLimit, extractClientIp } from "@/lib/rate-limit";
+import {
+  authenticateConsumerRequest,
+  createSupabaseServiceClient,
+} from "@/lib/supabase/server";
+
+const DiscoverRequestSchema = z.object({
+  prompt: z.string().trim().min(1, "Please enter a question.").max(500),
+  townId: z.string().trim().min(1).max(80).default("batu_pahat"),
+  locale: z.enum(["en", "bm", "zh"]).default("en"),
+  budgetMaxRm: z.number().positive().max(1000).nullable().optional(),
+  history: z
+    .array(
+      z.object({
+        role: z.enum(["user", "assistant"]),
+        content: z.string().trim().min(1).max(600),
+      })
+    )
+    .max(12)
+    .optional(),
+  personalizationContext: z
+    .object({
+      favouriteMerchantIds: z.array(z.string().max(100)).max(20).optional(),
+      favouriteProductIds: z.array(z.string().max(100)).max(25).optional(),
+      recentOutletIds: z.array(z.string().max(100)).max(20).optional(),
+    })
+    .optional(),
+});
+
+function errorJson(
+  status: number,
+  payload: AiDiscoveryErrorResponse["error"],
+  extraHeaders?: Record<string, string>
+): Response {
+  return Response.json(
+    { ok: false, error: payload },
+    {
+      status,
+      headers: {
+        "Cache-Control": "no-store",
+        ...(extraHeaders ?? {}),
+      },
+    }
+  );
+}
+
+function mapQuotaDenialMessage(reason: AiQuotaDenialReason): {
+  code: "CONCURRENCY_LIMIT" | "QUOTA_EXCEEDED";
+  message: string;
+} {
+  if (reason === "USER_CONCURRENCY_LIMIT") {
+    return {
+      code: "CONCURRENCY_LIMIT",
+      message: "You already have an active Hi!Town AI search in progress. Please wait a moment.",
+    };
+  }
+  if (reason === "USER_DAILY_LIMIT") {
+    return {
+      code: "QUOTA_EXCEEDED",
+      message:
+        "You have reached today's Hi!Town AI discovery limit. You can continue browsing all shops in Explore.",
+    };
+  }
+  return {
+    code: "QUOTA_EXCEEDED",
+    message:
+      "Hi!Town AI has reached today's usage limit. Please check back tomorrow or browse all shops in Explore.",
+  };
+}
+
+export interface HandleAiDiscoverDeps {
+  env?: AiUsageEnvLike;
+  authenticate?: typeof authenticateConsumerRequest;
+  usageStore?: AiUsageStore | null;
+  agentOptions?: Omit<RunDiscoveryAgentOptions, "signal" | "env" | "limits">;
+}
+
+/**
+ * Server-side handler for `POST /api/ai/discover`.
+ * Enforces in strict order:
+ *   1. `HITOWN_AI_ENABLED === "true"` feature gate (defaults OFF)
+ *   2. Verified registered Supabase Auth user (`401` unauth, `403` anonymous)
+ *   3. Secondary per-IP sliding-window rate limit (`429`)
+ *   4. Request payload validation (`400`)
+ *   5. Configured AI provider check (`503`, zero silent failover)
+ *   6. Durable cross-isolate Supabase atomic reservation (`429` or fail-closed `503`)
+ *   7. Bounded `HiTownDiscoveryAgent` execution + guaranteed reconciliation on all outcomes
+ */
+export async function handleAiDiscoverRequest(
+  request: Request,
+  deps?: HandleAiDiscoverDeps
+): Promise<Response> {
+  const env = deps?.env ?? process.env;
+
+  // 1. Server-side feature flag gate (defaults false even if API key is provisioned)
+  if (!isAiFeatureEnabled(env)) {
+    return errorJson(503, {
+      code: "AI_DISABLED",
+      message:
+        "Hi!Town AI discovery is currently turned off. You can browse all local shops and menus in Explore.",
+      retryable: false,
+    });
+  }
+
+  // 2. Registered customer authentication (never trust client-supplied user IDs)
+  const authFn = deps?.authenticate ?? authenticateConsumerRequest;
+  const auth = await authFn(request);
+  if (!auth) {
+    return errorJson(401, {
+      code: "AUTH_REQUIRED",
+      message: "Please sign in with a registered Hi!Town account to use Hi!Town AI discovery.",
+      retryable: false,
+    });
+  }
+  if (auth.user.is_anonymous === true || !auth.user.email) {
+    return errorJson(403, {
+      code: "ANONYMOUS_NOT_ALLOWED",
+      message: "A registered email account is required to use Hi!Town AI discovery.",
+      retryable: false,
+    });
+  }
+  const userId = auth.user.id;
+
+  // 3. Secondary per-IP sliding-window rate limit (defense in depth)
+  const clientIp = extractClientIp(request);
+  const ipRate = checkSlidingWindowRateLimit({
+    key: `ai_discover_ip:${clientIp}`,
+    limit: 20,
+    windowMs: 60_000,
+  });
+  if (!ipRate.allowed) {
+    return errorJson(
+      429,
+      {
+        code: "RATE_LIMIT_EXCEEDED",
+        message: "Too many AI discovery requests right now. Please wait a moment and try again.",
+        retryable: true,
+        retryAfterSeconds: ipRate.retryAfterSeconds,
+      },
+      { "Retry-After": String(ipRate.retryAfterSeconds) }
+    );
+  }
+
+  // 4. Parse & validate request body
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch {
+    return errorJson(400, {
+      code: "VALIDATION_ERROR",
+      message: "Invalid JSON request body.",
+      retryable: false,
+    });
+  }
+
+  const parsed = DiscoverRequestSchema.safeParse(body);
+  if (!parsed.success) {
+    return errorJson(400, {
+      code: "VALIDATION_ERROR",
+      message: parsed.error.issues[0]?.message || "Invalid discovery request.",
+      retryable: false,
+    });
+  }
+
+  // 5. Resolve provider & usage limits (fail closed if misconfigured, zero silent failover)
+  const limits = resolveAiUsageLimits(env);
+  let providerName: "deepseek" | "openai";
+  let modelName: string;
+  if (deps?.agentOptions?.modelOverride) {
+    providerName = deps.agentOptions.modelOverride.provider;
+    modelName = deps.agentOptions.modelOverride.modelName;
+  } else {
+    try {
+      const cfg = resolveAiProviderConfig(env);
+      providerName = cfg.provider;
+      modelName = cfg.modelName;
+    } catch (err) {
+      if (err instanceof AiProviderConfigError) {
+        return errorJson(503, {
+          code: "AI_NOT_CONFIGURED",
+          message:
+            "Hi!Town AI discovery is currently unavailable. You can still browse all local shops in Explore.",
+          retryable: false,
+          provider: err.provider,
+        });
+      }
+      throw err;
+    }
+  }
+
+  // 6. Durable cross-isolate atomic reservation (fail closed if quota store unavailable)
+  let usageStore: AiUsageStore | null;
+  if (deps && "usageStore" in deps) {
+    usageStore = deps.usageStore ?? null;
+  } else {
+    const serviceClient = createSupabaseServiceClient();
+    usageStore = serviceClient ? createSupabaseAiUsageStore(serviceClient) : null;
+  }
+
+  if (!usageStore) {
+    return errorJson(503, {
+      code: "AI_QUOTA_UNAVAILABLE",
+      message:
+        "Hi!Town AI usage controls are temporarily unavailable. Please browse all local shops in Explore.",
+      retryable: true,
+    });
+  }
+
+  const requestId = `ai_${crypto.randomUUID()}`;
+  let reserved = false;
+  try {
+    const reservation = await usageStore.reserve({
+      requestId,
+      userId,
+      provider: providerName,
+      model: modelName,
+      limits,
+    });
+
+    if (!reservation.allowed) {
+      const mapped = mapQuotaDenialMessage(reservation.reason);
+      return errorJson(
+        429,
+        {
+          code: mapped.code,
+          message: mapped.message,
+          retryable: reservation.reason === "USER_CONCURRENCY_LIMIT",
+          retryAfterSeconds: reservation.retryAfterSeconds,
+          limitReason: reservation.reason,
+        },
+        { "Retry-After": String(reservation.retryAfterSeconds) }
+      );
+    }
+    reserved = true;
+  } catch (err) {
+    console.error(
+      JSON.stringify({
+        event: "hitown_ai_quota_reserve_failed",
+        errorName: err instanceof Error ? err.name : "UnknownError",
+      })
+    );
+    return errorJson(503, {
+      code: "AI_QUOTA_UNAVAILABLE",
+      message:
+        err instanceof AiQuotaStoreUnavailableError
+          ? "Hi!Town AI usage controls are temporarily unavailable. Please browse Explore."
+          : "Hi!Town AI is temporarily unavailable. Please browse Explore.",
+      retryable: true,
+    });
+  }
+
+  // 7. Execute bounded agent run & ALWAYS reconcile durable usage metadata
+  const startedAtMs = Date.now();
+  try {
+    const { response, usage } = await runHiTownDiscoveryAgentWithUsage(parsed.data, {
+      ...deps?.agentOptions,
+      env,
+      limits,
+      signal: request.signal,
+    });
+
+    await usageStore.reconcile({
+      requestId,
+      userId,
+      status: "completed",
+      inputTokens: usage.inputTokens,
+      outputTokens: usage.outputTokens,
+      estimatedCostUsd: usage.estimatedCostUsd,
+      toolCallsCount: usage.toolCallsCount,
+      latencyMs: usage.latencyMs,
+    });
+
+    return Response.json(response, {
+      status: 200,
+      headers: { "Cache-Control": "no-store" },
+    });
+  } catch (err) {
+    if (err instanceof AiAgentExecutionError) {
+      if (reserved) {
+        await usageStore.reconcile({
+          requestId,
+          userId,
+          status: err.terminalStatus,
+          inputTokens: err.usage.inputTokens,
+          outputTokens: err.usage.outputTokens,
+          estimatedCostUsd: err.usage.estimatedCostUsd,
+          toolCallsCount: err.usage.toolCallsCount,
+          latencyMs: err.usage.latencyMs,
+        });
+      }
+
+      if (err.terminalStatus === "aborted") {
+        return errorJson(499, {
+          code: "REQUEST_ABORTED",
+          message: "Discovery request was cancelled.",
+          retryable: true,
+        });
+      }
+
+      if (err.terminalStatus === "timeout") {
+        return errorJson(504, {
+          code: "AI_TIMEOUT",
+          message: "Hi!Town AI took too long to respond. Please try again.",
+          retryable: true,
+        });
+      }
+
+      if (err.causeError instanceof MaxTurnsExceededError) {
+        return errorJson(502, {
+          code: "AI_PROVIDER_ERROR",
+          message:
+            "Hi!Town AI could not complete that search in time. Try a shorter or more specific question.",
+          retryable: true,
+          provider: providerName,
+        });
+      }
+
+      // Redacted operational log only — zero prompts, tokens, or raw API secrets
+      console.error(
+        JSON.stringify({
+          event: "hitown_ai_discover_failed",
+          requestId,
+          provider: providerName,
+          status: err.terminalStatus,
+          latencyMs: err.usage.latencyMs,
+          toolCalls: err.usage.toolCallsCount,
+          errorName: err.causeError instanceof Error ? err.causeError.name : err.name,
+          summary: redactAiLogString(err.message, 120),
+        })
+      );
+
+      return errorJson(502, {
+        code: "AI_PROVIDER_ERROR",
+        message: "Hi!Town AI is temporarily unavailable. Please try again or browse Explore.",
+        retryable: true,
+        provider: providerName,
+      });
+    }
+
+    if (reserved) {
+      await usageStore.reconcile({
+        requestId,
+        userId,
+        status: "failed",
+        inputTokens: 0,
+        outputTokens: 0,
+        estimatedCostUsd: 0,
+        toolCallsCount: 0,
+        latencyMs: Math.max(0, Date.now() - startedAtMs),
+      });
+    }
+
+    console.error(
+      JSON.stringify({
+        event: "hitown_ai_discover_unexpected_error",
+        requestId,
+        provider: providerName,
+        errorName: err instanceof Error ? err.name : "UnknownError",
+      })
+    );
+
+    return errorJson(502, {
+      code: "AI_PROVIDER_ERROR",
+      message: "Hi!Town AI is temporarily unavailable. Please try again or browse Explore.",
+      retryable: true,
+      provider: providerName,
+    });
+  }
+}

@@ -545,6 +545,13 @@ export interface Dictionary {
     retryCta: string;
     browseExploreCta: string;
     cancelledNotice: string;
+    signInRequiredTitle: string;
+    signInRequiredBody: string;
+    signInCta: string;
+    disabledTitle: string;
+    disabledBody: string;
+    quotaReachedTitle: string;
+    concurrencyBusyTitle: string;
   };
   deliveryStates: Record<DeliveryState, { label: string; description: string }>;
   merchantStatuses: Record<MerchantInquiryStatus, { label: string; description: string }>;
@@ -1238,6 +1245,15 @@ const en: Dictionary = {
     retryCta: "Try again",
     browseExploreCta: "Browse Explore",
     cancelledNotice: "Request cancelled.",
+    signInRequiredTitle: "Sign in to use Hi!Town AI",
+    signInRequiredBody:
+      "Create or sign in to a free Hi!Town account to ask AI for personalized local food & shop recommendations. Guests can browse all shops freely in Explore.",
+    signInCta: "Sign in / Create account",
+    disabledTitle: "Hi!Town AI is not enabled yet",
+    disabledBody:
+      "AI discovery is currently switched off while we prepare controlled rollout. All local shops, menus, and search in Explore work normally.",
+    quotaReachedTitle: "Daily AI discovery limit reached",
+    concurrencyBusyTitle: "One AI search at a time",
   },
   deliveryStates: {
     pending_delivery: {
@@ -2026,6 +2042,15 @@ const bm: Dictionary = {
     retryCta: "Cuba lagi",
     browseExploreCta: "Buka Teroka",
     cancelledNotice: "Permintaan dibatalkan.",
+    signInRequiredTitle: "Log masuk untuk guna Hi!Town AI",
+    signInRequiredBody:
+      "Daftar atau log masuk ke akaun Hi!Town percuma untuk bertanya kepada AI tentang kedai dan makanan tempatan. Tetamu masih boleh meneroka semua kedai secara percuma.",
+    signInCta: "Log masuk / Daftar akaun",
+    disabledTitle: "Hi!Town AI belum diaktifkan",
+    disabledBody:
+      "Carian AI sedang dimatikan buat sementara waktu. Semua kedai, menu, dan carian biasa di halaman Teroka berfungsi seperti biasa.",
+    quotaReachedTitle: "Had harian Hi!Town AI telah dicapai",
+    concurrencyBusyTitle: "Satu carian AI pada satu masa",
   },
   deliveryStates: {
     pending_delivery: {
@@ -2781,6 +2806,15 @@ const zh: Dictionary = {
     retryCta: "重试",
     browseExploreCta: "浏览发现页",
     cancelledNotice: "已取消本次查询。",
+    signInRequiredTitle: "登录后即可使用 Hi!Town AI",
+    signInRequiredBody:
+      "免费注册或登录 Hi!Town 账号即可向 AI 咨询本地美食与商家推荐。访客依然可以在“发现”页面自由浏览所有商家和菜单。",
+    signInCta: "登录 / 创建账号",
+    disabledTitle: "Hi!Town AI 暂未开放",
+    disabledBody:
+      "AI 探索功能目前处于关闭状态。您仍可照常使用首页和“发现”页面的本地商家与菜单搜索功能。",
+    quotaReachedTitle: "今日 AI 探索次数已达上限",
+    concurrencyBusyTitle: "请等待当前 AI 查询完成",
   },
   deliveryStates: {
     pending_delivery: {

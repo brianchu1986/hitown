@@ -14,8 +14,9 @@ export const DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com";
 /** Current documented non-thinking DeepSeek general chat model (DeepSeek-V3). */
 export const DEFAULT_DEEPSEEK_MODEL = "deepseek-chat";
 export const DEFAULT_OPENAI_MODEL = "gpt-4o-mini";
-export const DEFAULT_AI_TIMEOUT_MS = 25_000;
-export const DEFAULT_AI_MAX_TURNS = 5;
+export const DEFAULT_AI_TIMEOUT_MS = 30_000;
+export const DEFAULT_AI_MAX_TURNS = 4;
+export const DEFAULT_AI_MAX_OUTPUT_TOKENS = 1_000;
 
 export interface AiProviderConfig {
   provider: AiProviderName;
@@ -24,6 +25,7 @@ export interface AiProviderConfig {
   baseURL?: string;
   timeoutMs: number;
   maxTurns: number;
+  maxOutputTokens: number;
 }
 
 export class AiProviderConfigError extends Error {
@@ -53,6 +55,7 @@ export interface AiProviderEnvLike {
   OPENAI_MODEL?: string;
   AI_REQUEST_TIMEOUT_MS?: string;
   AI_MAX_TURNS?: string;
+  AI_MAX_OUTPUT_TOKENS?: string;
 }
 
 function clampInteger(raw: string | undefined, fallback: number, min: number, max: number): number {
@@ -86,8 +89,14 @@ export function resolveAiProviderConfig(
   }
 
   const provider: AiProviderName = rawProvider;
-  const timeoutMs = clampInteger(env.AI_REQUEST_TIMEOUT_MS, DEFAULT_AI_TIMEOUT_MS, 5_000, 45_000);
-  const maxTurns = clampInteger(env.AI_MAX_TURNS, DEFAULT_AI_MAX_TURNS, 2, 6);
+  const timeoutMs = clampInteger(env.AI_REQUEST_TIMEOUT_MS, DEFAULT_AI_TIMEOUT_MS, 5_000, 30_000);
+  const maxTurns = clampInteger(env.AI_MAX_TURNS, DEFAULT_AI_MAX_TURNS, 1, 4);
+  const maxOutputTokens = clampInteger(
+    env.AI_MAX_OUTPUT_TOKENS,
+    DEFAULT_AI_MAX_OUTPUT_TOKENS,
+    128,
+    1_000
+  );
 
   if (provider === "deepseek") {
     const apiKey = env.DEEPSEEK_API_KEY?.trim() || "";
@@ -107,6 +116,7 @@ export function resolveAiProviderConfig(
       baseURL,
       timeoutMs,
       maxTurns,
+      maxOutputTokens,
     };
   }
 
@@ -127,6 +137,7 @@ export function resolveAiProviderConfig(
     baseURL,
     timeoutMs,
     maxTurns,
+    maxOutputTokens,
   };
 }
 
@@ -136,6 +147,7 @@ export interface CreatedAiModel {
   model: Model;
   timeoutMs: number;
   maxTurns: number;
+  maxOutputTokens: number;
 }
 
 /**
@@ -165,5 +177,6 @@ export function createAiModel(config: AiProviderConfig): CreatedAiModel {
     model,
     timeoutMs: config.timeoutMs,
     maxTurns: config.maxTurns,
+    maxOutputTokens: config.maxOutputTokens,
   };
 }

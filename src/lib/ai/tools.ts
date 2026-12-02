@@ -55,11 +55,12 @@ export const defaultAiCatalogRepository: AiCatalogRepository = {
 
 export interface ObservedCatalogContext {
   merchantsByOutletKey: Map<string, MerchantOutletCard>;
-  merchantsByMerchantId: Map<string, MerchantOutletCard>;
+  merchantsByMerchantId: Map<string, MerchantOutletCard[]>;
   productsById: Map<string, ProductWithOutlet>;
   townsById: Map<string, Town>;
   categoriesById: Map<string, Category>;
   toolsUsed: string[];
+  toolCallCount: number;
   catalogErrors: string[];
   lastResolvedTownId: string | null;
   lastResolvedTownStatus: TownStatus | null;
@@ -73,24 +74,33 @@ export function createObservedCatalogContext(): ObservedCatalogContext {
     townsById: new Map(),
     categoriesById: new Map(),
     toolsUsed: [],
+    toolCallCount: 0,
     catalogErrors: [],
     lastResolvedTownId: null,
     lastResolvedTownStatus: null,
   };
 }
 
+function isEligibleMerchantCard(card: MerchantOutletCard): boolean {
+  return card.merchant.is_active !== false && card.outlet.is_active !== false;
+}
+
 function recordMerchants(ctx: ObservedCatalogContext, cards: MerchantOutletCard[]): void {
   for (const card of cards) {
+    if (!isEligibleMerchantCard(card)) continue;
     const key = `${card.merchant.id}::${card.outlet.id}`;
     ctx.merchantsByOutletKey.set(key, card);
-    if (!ctx.merchantsByMerchantId.has(card.merchant.id)) {
-      ctx.merchantsByMerchantId.set(card.merchant.id, card);
+    const list = ctx.merchantsByMerchantId.get(card.merchant.id) ?? [];
+    if (!list.some((existing) => existing.outlet.id === card.outlet.id)) {
+      list.push(card);
+      ctx.merchantsByMerchantId.set(card.merchant.id, list);
     }
   }
 }
 
 function recordProducts(ctx: ObservedCatalogContext, products: ProductWithOutlet[]): void {
   for (const product of products) {
+    if (!product.is_available) continue;
     ctx.productsById.set(product.id, product);
   }
 }
@@ -193,10 +203,25 @@ export function createDiscoveryTools(params: {
   defaultTownId: string;
   repository?: AiCatalogRepository;
   observed: ObservedCatalogContext;
+  maxToolCalls?: number;
 }) {
   const repo = params.repository ?? defaultAiCatalogRepository;
   const defaultTownId = normalizeTownId(params.defaultTownId || "batu_pahat");
   const observed = params.observed;
+  const maxToolCalls = Math.max(1, Math.min(6, Math.floor(params.maxToolCalls ?? 6)));
+
+  const consumeToolBudget = (toolName: string): string | null => {
+    if (observed.toolCallCount >= maxToolCalls) {
+      return JSON.stringify({
+        tool_call_limit_reached: true,
+        max_tool_calls: maxToolCalls,
+        note: "Tool call budget reached for this request. Provide your final grounded response using only already-observed results.",
+      });
+    }
+    observed.toolCallCount += 1;
+    observed.toolsUsed.push(toolName);
+    return null;
+  };
 
   const SearchMerchantsSchema = z.object({
     town_id: z.string().max(80).optional(),
@@ -251,11 +276,23 @@ export function createDiscoveryTools(params: {
       additionalProperties: true as const,
     },
     execute: async (rawInput) => {
-      observed.toolsUsed.push("search_merchants");
+      const limitErr = consumeToolBudget("search_merchants");
+      if (limitErr) return limitErr;
       const parsed = SearchMerchantsSchema.safeParse(rawInput ?? {});
       const input = parsed.success ? parsed.data : {};
       const limit = clampToolLimit(input.limit, 8, MAX_MERCHANT_TOOL_RESULTS);
       const config = await repo.getMarketplaceConfig();
+      if (config.is_expired) {
+        observed.catalogErrors.push("marketplace_config_expired");
+        return JSON.stringify({
+          town_id: defaultTownId,
+          town_status: "suspended",
+          catalog_unavailable: true,
+          total_matching: 0,
+          merchants: [],
+          note: "Marketplace configuration is currently expired or unavailable.",
+        });
+      }
       recordConfigMeta(observed, config.towns, config.categories);
 
       const resolvedTown = resolveTownQuery(input.town_id, config.towns, defaultTownId);
@@ -309,6 +346,7 @@ export function createDiscoveryTools(params: {
 
       const scored = catalog.merchantCards
         .filter((card) => {
+          if (!isEligibleMerchantCard(card)) return false;
           if (excludedSet.has(card.merchant.id)) return false;
           if (input.open_only && !card.outlet.is_open) return false;
           return true;
@@ -425,11 +463,23 @@ export function createDiscoveryTools(params: {
       additionalProperties: true as const,
     },
     execute: async (rawInput) => {
-      observed.toolsUsed.push("search_products");
+      const limitErr = consumeToolBudget("search_products");
+      if (limitErr) return limitErr;
       const parsed = SearchProductsSchema.safeParse(rawInput ?? {});
       const input = parsed.success ? parsed.data : {};
       const limit = clampToolLimit(input.limit, 10, MAX_PRODUCT_TOOL_RESULTS);
       const config = await repo.getMarketplaceConfig();
+      if (config.is_expired) {
+        observed.catalogErrors.push("marketplace_config_expired");
+        return JSON.stringify({
+          town_id: defaultTownId,
+          town_status: "suspended",
+          catalog_unavailable: true,
+          total_matching: 0,
+          products: [],
+          note: "Marketplace configuration is currently expired or unavailable.",
+        });
+      }
       recordConfigMeta(observed, config.towns, config.categories);
 
       const resolvedTown = resolveTownQuery(input.town_id, config.towns, defaultTownId);
@@ -473,9 +523,14 @@ export function createDiscoveryTools(params: {
       const excludedIds = new Set(input.exclude_product_ids ?? []);
       const terms = expandMultilingualSearchTerms(input.query);
 
+      const eligibleOutletIds = new Set(
+        catalog.merchantCards.filter(isEligibleMerchantCard).map((c) => c.outlet.id)
+      );
+
       const scored = catalog.products
         .filter((p) => {
           if (!p.is_available) return false;
+          if (!eligibleOutletIds.has(p.outlet_id)) return false;
           if (excludedIds.has(p.id)) return false;
           if (input.outlet_id && p.outlet_id !== input.outlet_id) return false;
           if (input.open_only && !p.is_open) return false;
@@ -580,7 +635,8 @@ export function createDiscoveryTools(params: {
       additionalProperties: true as const,
     },
     execute: async (rawInput) => {
-      observed.toolsUsed.push("get_merchant_catalog");
+      const limitErr = consumeToolBudget("get_merchant_catalog");
+      if (limitErr) return limitErr;
       const parsed = GetMerchantCatalogSchema.safeParse(rawInput ?? {});
       if (!parsed.success) {
         return JSON.stringify({ found: false, note: "Invalid merchant_id parameter." });
@@ -588,10 +644,16 @@ export function createDiscoveryTools(params: {
       const input = parsed.data;
       const limit = clampToolLimit(input.limit, 15, MAX_OUTLET_CATALOG_RESULTS);
       const detail = await repo.getOutletCatalog(input.merchant_id, input.outlet_id);
-      if (!detail) {
+      if (
+        !detail ||
+        !detail.merchant.is_active ||
+        !detail.outlet.is_active ||
+        (input.outlet_id && detail.outlet.id !== input.outlet_id)
+      ) {
         return JSON.stringify({
           found: false,
           merchant_id: input.merchant_id,
+          outlet_id: input.outlet_id ?? null,
           note: "Merchant or outlet not found in currently active published catalog.",
         });
       }
@@ -678,10 +740,22 @@ export function createDiscoveryTools(params: {
       additionalProperties: true as const,
     },
     execute: async (rawInput) => {
-      observed.toolsUsed.push("get_town_information");
+      const limitErr = consumeToolBudget("get_town_information");
+      if (limitErr) return limitErr;
       const parsed = GetTownInfoSchema.safeParse(rawInput ?? {});
       const input = parsed.success ? parsed.data : {};
       const config: MarketplaceConfigSnapshot = await repo.getMarketplaceConfig();
+      if (config.is_expired) {
+        observed.catalogErrors.push("marketplace_config_expired");
+        return JSON.stringify({
+          config_source: config.source,
+          catalog_unavailable: true,
+          requested_town: null,
+          active_towns: [],
+          categories: [],
+          note: "Marketplace configuration is currently expired or unavailable.",
+        });
+      }
       recordConfigMeta(observed, config.towns, config.categories);
 
       const resolved = resolveTownQuery(input.town_query, config.towns, defaultTownId);

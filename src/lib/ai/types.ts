@@ -91,7 +91,13 @@ export interface AiDiscoverySuccessResponse {
 
 export type AiDiscoveryErrorCode =
   | "VALIDATION_ERROR"
+  | "AUTH_REQUIRED"
+  | "ANONYMOUS_NOT_ALLOWED"
+  | "AI_DISABLED"
   | "RATE_LIMIT_EXCEEDED"
+  | "QUOTA_EXCEEDED"
+  | "CONCURRENCY_LIMIT"
+  | "AI_QUOTA_UNAVAILABLE"
   | "AI_NOT_CONFIGURED"
   | "AI_PROVIDER_ERROR"
   | "AI_TIMEOUT"
@@ -103,6 +109,8 @@ export interface AiDiscoveryErrorResponse {
     code: AiDiscoveryErrorCode;
     message: string;
     retryable: boolean;
+    retryAfterSeconds?: number;
+    limitReason?: string;
     provider?: AiProviderName;
   };
 }

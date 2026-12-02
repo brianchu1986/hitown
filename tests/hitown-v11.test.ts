@@ -56,6 +56,14 @@ import {
   parseAgentStructuredOutput,
 } from "@/lib/ai/grounding";
 import { runHiTownDiscoveryAgent } from "@/lib/ai/discovery-agent";
+import {
+  estimateAiCostUsd,
+  isAiFeatureEnabled,
+  redactAiLogString,
+  resolveAiUsageLimits,
+  type AiUsageStore,
+} from "@/lib/ai/usage-controls";
+import { handleAiDiscoverRequest } from "@/lib/ai/discover-handler";
 import { SEED_CATEGORIES } from "@/data/batu-pahat-seed";
 import type { Model, ModelRequest, ModelResponse } from "@openai/agents";
 import {
@@ -3787,7 +3795,8 @@ describe("HT-AI01 — Hi!Town AI Local Discovery (OpenAI Agents SDK & DeepSeek)"
     });
     assert.equal(openaiCfg.provider, "openai");
     assert.equal(openaiCfg.modelName, DEFAULT_OPENAI_MODEL);
-    assert.equal(openaiCfg.maxTurns, 6); // clamped
+    assert.equal(openaiCfg.maxTurns, 4); // HT-AI01B hard cap: max 4 turns
+    assert.equal(openaiCfg.maxOutputTokens, 1000);
     assert.equal(openaiCfg.timeoutMs, 5_000); // clamped
 
     // Missing OPENAI_API_KEY throws when OpenAI selected, never falls back to DeepSeek
@@ -4022,5 +4031,389 @@ describe("HT-AI01 — Hi!Town AI Local Discovery (OpenAI Agents SDK & DeepSeek)"
     assert.equal(/\bMic\b|lucide.*Mic/i.test(uiSrc), false, "Must not render nonfunctional microphone button in HT-AI01");
     assert.equal(uiSrc.includes("DEEPSEEK_API_KEY"), false);
     assert.equal(uiSrc.includes("OPENAI_API_KEY"), false);
+  });
+});
+
+describe("HT-AI01B — Secure AI Activation, Atomic Usage Controls & Grounding Hardening", () => {
+  const makeRequest = (body: unknown, signal?: AbortSignal) =>
+    new Request("https://hitown-pwa.brianchu1986.workers.dev/api/ai/discover", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "cf-connecting-ip": `198.51.100.${Math.floor(Math.random() * 200) + 1}`,
+      },
+      body: JSON.stringify(body),
+      signal,
+    });
+
+  const makeRegisteredAuth = (userId = "11111111-1111-4111-8111-111111111111") => async () => ({
+    user: {
+      id: userId,
+      email: "explorer@example.my",
+      is_anonymous: false,
+    } as never,
+    accessToken: "test-jwt-token-long-enough-123456",
+    userClient: {} as never,
+  });
+
+  const buildSimpleRepo = (): AiCatalogRepository => {
+    const merchantCards = SEED_OUTLETS.map((outlet) => {
+      const merchant = SEED_MERCHANTS.find((m) => m.id === outlet.merchant_id)!;
+      const outletProds = SEED_PRODUCTS.filter((p) => p.outlet_id === outlet.id && p.is_available);
+      return {
+        merchant,
+        outlet,
+        category: SEED_CATEGORIES.find((c) => c.id === merchant.category_id),
+        product_count: outletProds.length,
+        highlight_price_sen: outletProds.length
+          ? Math.min(...outletProds.map((p) => p.price_sen))
+          : 0,
+      };
+    });
+    const products = SEED_PRODUCTS.map((p) => {
+      const outlet = SEED_OUTLETS.find((o) => o.id === p.outlet_id)!;
+      const merchant = SEED_MERCHANTS.find((m) => m.id === p.merchant_id)!;
+      return {
+        ...p,
+        merchant_name: merchant.merchant_name,
+        outlet_name: outlet.outlet_name,
+        area_label: outlet.area_label,
+        fulfillment_modes: outlet.fulfillment_modes,
+        is_open: outlet.is_open,
+        accepting_inquiries: outlet.accepting_inquiries,
+        catalog_version: outlet.catalog_version,
+      };
+    });
+    return {
+      getMarketplaceConfig: async () => ({
+        config_version: "test_v1",
+        source: "baseline_fallback",
+        authoritative: false,
+        etag: null,
+        updated_at: "2026-12-02T00:00:00Z",
+        last_validated_at: "2026-12-02T00:00:00Z",
+        states: MALAYSIA_STATES,
+        towns: BASELINE_MALAYSIA_TOWNS,
+        categories: DEFAULT_MARKETPLACE_CATEGORIES,
+        freePlanOffer: null,
+      }),
+      getCatalogData: async () => ({
+        states: MALAYSIA_STATES,
+        towns: BASELINE_MALAYSIA_TOWNS,
+        categories: DEFAULT_MARKETPLACE_CATEGORIES,
+        townStatus: "active" as const,
+        configVersion: "test_v1",
+        configSource: "baseline_fallback" as const,
+        freePlanOffer: null,
+        collections: [],
+        merchantCards,
+        products,
+        source: "seed" as const,
+        liveSyncError: undefined,
+      }),
+      getOutletCatalog: async () => null,
+    };
+  };
+
+  it("enforces HITOWN_AI_ENABLED=false default, 401 unauthenticated, and 403 anonymous rejection", async () => {
+    assert.equal(isAiFeatureEnabled({}), false);
+    assert.equal(isAiFeatureEnabled({ DEEPSEEK_API_KEY: "sk-live-key" }), false);
+    assert.equal(isAiFeatureEnabled({ HITOWN_AI_ENABLED: "false", DEEPSEEK_API_KEY: "sk-live" }), false);
+    assert.equal(isAiFeatureEnabled({ HITOWN_AI_ENABLED: "true" }), true);
+
+    // 1. Feature disabled returns 503 AI_DISABLED even with API key set & valid auth
+    const disabledRes = await handleAiDiscoverRequest(
+      makeRequest({ prompt: "Find kopi", townId: "batu_pahat", locale: "en" }),
+      {
+        env: { HITOWN_AI_ENABLED: "false", DEEPSEEK_API_KEY: "sk-present-key" },
+        authenticate: makeRegisteredAuth(),
+      }
+    );
+    assert.equal(disabledRes.status, 503);
+    const disabledBody = await disabledRes.json();
+    assert.equal(disabledBody.error.code, "AI_DISABLED");
+
+    // 2. Unauthenticated returns 401 AUTH_REQUIRED
+    const unauthRes = await handleAiDiscoverRequest(
+      makeRequest({ prompt: "Find kopi", townId: "batu_pahat", locale: "en" }),
+      {
+        env: { HITOWN_AI_ENABLED: "true", DEEPSEEK_API_KEY: "sk-present-key" },
+        authenticate: async () => null,
+      }
+    );
+    assert.equal(unauthRes.status, 401);
+    assert.equal((await unauthRes.json()).error.code, "AUTH_REQUIRED");
+
+    // 3. Anonymous session returns 403 ANONYMOUS_NOT_ALLOWED
+    const anonRes = await handleAiDiscoverRequest(
+      makeRequest({ prompt: "Find kopi", townId: "batu_pahat", locale: "en" }),
+      {
+        env: { HITOWN_AI_ENABLED: "true", DEEPSEEK_API_KEY: "sk-present-key" },
+        authenticate: async () => ({
+          user: { id: "22222222-2222-4222-8222-222222222222", email: null, is_anonymous: true } as never,
+          accessToken: "anon-jwt-token-1234567890123456",
+          userClient: {} as never,
+        }),
+      }
+    );
+    assert.equal(anonRes.status, 403);
+    assert.equal((await anonRes.json()).error.code, "ANONYMOUS_NOT_ALLOWED");
+  });
+
+  it("enforces fail-closed quota store, 429 quota/concurrency limits, token accounting, and reconciliation on error/timeout/abort", async () => {
+    const limits = resolveAiUsageLimits({
+      AI_MAX_TURNS: "10",
+      AI_MAX_TOOL_CALLS: "20",
+      AI_MAX_OUTPUT_TOKENS: "9999",
+      AI_REQUEST_TIMEOUT_MS: "99999",
+    });
+    assert.equal(limits.maxTurns, 4);
+    assert.equal(limits.maxToolCalls, 6);
+    assert.equal(limits.maxOutputTokens, 1000);
+    assert.equal(limits.requestDeadlineMs, 30_000);
+
+    // Spend estimation uses conservative documented DeepSeek / OpenAI rates
+    const dsCost = estimateAiCostUsd({
+      provider: "deepseek",
+      model: "deepseek-chat",
+      inputTokens: 100_000,
+      outputTokens: 10_000,
+    });
+    assert.equal(dsCost, 0.0322);
+
+    // Log redaction strips keys, bearer tokens, and emails
+    const redacted = redactAiLogString(
+      "Authorization: Bearer eyJhbGciOi.secret.token key=sk-live1234567890 user=ali@example.my"
+    );
+    assert.equal(redacted.includes("eyJhbGciOi"), false);
+    assert.equal(redacted.includes("sk-live1234567890"), false);
+    assert.equal(redacted.includes("ali@example.my"), false);
+
+    // 1. Fail-closed 503 when quota store is unavailable
+    const noStoreRes = await handleAiDiscoverRequest(
+      makeRequest({ prompt: "Find kopi", townId: "batu_pahat", locale: "en" }),
+      {
+        env: { HITOWN_AI_ENABLED: "true", DEEPSEEK_API_KEY: "sk-test" },
+        authenticate: makeRegisteredAuth(),
+        usageStore: null,
+      }
+    );
+    assert.equal(noStoreRes.status, 503);
+    assert.equal((await noStoreRes.json()).error.code, "AI_QUOTA_UNAVAILABLE");
+
+    // 2. 429 on USER_CONCURRENCY_LIMIT and GLOBAL_SPEND_CAP
+    const concurrencyStore: AiUsageStore = {
+      reserve: async () => ({
+        allowed: false,
+        reason: "USER_CONCURRENCY_LIMIT",
+        retryAfterSeconds: 12,
+      }),
+      reconcile: async () => {},
+    };
+    const concRes = await handleAiDiscoverRequest(
+      makeRequest({ prompt: "Find kopi", townId: "batu_pahat", locale: "en" }),
+      {
+        env: { HITOWN_AI_ENABLED: "true", DEEPSEEK_API_KEY: "sk-test" },
+        authenticate: makeRegisteredAuth(),
+        usageStore: concurrencyStore,
+      }
+    );
+    assert.equal(concRes.status, 429);
+    assert.equal(concRes.headers.get("Retry-After"), "12");
+    assert.equal((await concRes.json()).error.code, "CONCURRENCY_LIMIT");
+
+    // 3. Reconciles tokens & spend even when provider fails on turn 2
+    const reconciledRecords: Array<Parameters<AiUsageStore["reconcile"]>[0]> = [];
+    const trackingStore: AiUsageStore = {
+      reserve: async (p) => ({ allowed: true, duplicate: false, requestId: p.requestId }),
+      reconcile: async (rec) => {
+        reconciledRecords.push(rec);
+      },
+    };
+
+    let failCalls = 0;
+    const failingModel: Model = {
+      async getResponse(): Promise<ModelResponse> {
+        failCalls += 1;
+        if (failCalls === 1) {
+          return {
+            usage: { requests: 1, inputTokens: 250, outputTokens: 50, totalTokens: 300 } as never,
+            output: [
+              {
+                type: "function_call",
+                callId: "c1",
+                name: "search_products",
+                arguments: JSON.stringify({ town_id: "batu_pahat", limit: 3 }),
+              } as never,
+            ],
+          };
+        }
+        throw new Error("Upstream DeepSeek 503 with sk-secret123456789");
+      },
+      async *getStreamedResponse() {
+        throw new Error("unused");
+      },
+    };
+
+    const failRes = await handleAiDiscoverRequest(
+      makeRequest({ prompt: "Find kopi", townId: "batu_pahat", locale: "en" }),
+      {
+        env: { HITOWN_AI_ENABLED: "true", DEEPSEEK_API_KEY: "sk-test" },
+        authenticate: makeRegisteredAuth(),
+        usageStore: trackingStore,
+        agentOptions: {
+          repository: buildSimpleRepo(),
+          modelOverride: { provider: "deepseek", modelName: "deepseek-chat", model: failingModel },
+        },
+      }
+    );
+    assert.equal(failRes.status, 502);
+    assert.equal(reconciledRecords.length, 1);
+    assert.equal(reconciledRecords[0].status, "failed");
+    assert.equal(reconciledRecords[0].inputTokens, 250);
+    assert.equal(reconciledRecords[0].outputTokens, 50);
+    assert.equal(reconciledRecords[0].toolCallsCount, 1);
+    assert.ok(reconciledRecords[0].estimatedCostUsd > 0);
+
+    // 4. Caller AbortController triggers 499 + reconciled `aborted` status
+    const abortCtrl = new AbortController();
+    const abortingModel: Model = {
+      async getResponse(): Promise<ModelResponse> {
+        abortCtrl.abort();
+        const err = new Error("Aborted");
+        err.name = "AbortError";
+        throw err;
+      },
+      async *getStreamedResponse() {
+        throw new Error("unused");
+      },
+    };
+    const abortRes = await handleAiDiscoverRequest(
+      makeRequest({ prompt: "Find kopi", townId: "batu_pahat", locale: "en" }, abortCtrl.signal),
+      {
+        env: { HITOWN_AI_ENABLED: "true", DEEPSEEK_API_KEY: "sk-test" },
+        authenticate: makeRegisteredAuth(),
+        usageStore: trackingStore,
+        agentOptions: {
+          repository: buildSimpleRepo(),
+          modelOverride: { provider: "deepseek", modelName: "deepseek-chat", model: abortingModel },
+        },
+      }
+    );
+    assert.equal(abortRes.status, 499);
+    assert.equal(reconciledRecords[1].status, "aborted");
+  });
+
+  it("rejects mismatched outlet IDs, strips unsupported claims, and blocks overclaimed family meals", async () => {
+    const repo = buildSimpleRepo();
+    const observed = createObservedCatalogContext();
+    const tools = createDiscoveryTools({
+      defaultTownId: "batu_pahat",
+      repository: repo,
+      observed,
+      maxToolCalls: 2,
+    });
+
+    const searchMerchants = tools.find((t) => t.name === "search_merchants")!;
+    const searchProducts = tools.find((t) => t.name === "search_products")!;
+    await searchMerchants.invoke({} as never, JSON.stringify({ town_id: "batu_pahat", limit: 3 }));
+    await searchProducts.invoke({} as never, JSON.stringify({ town_id: "batu_pahat", limit: 3 }));
+    // 3rd tool call hits hard maxToolCalls=2 budget cleanly without fetching
+    const cappedRes = JSON.parse(
+      String(await searchProducts.invoke({} as never, JSON.stringify({ town_id: "batu_pahat" })))
+    );
+    assert.equal(cappedRes.tool_call_limit_reached, true);
+    assert.equal(observed.toolCallCount, 2);
+
+    const validCard = Array.from(observed.merchantsByOutletKey.values())[0];
+    const validProd = Array.from(observed.productsById.values())[0];
+
+    const grounded = groundDiscoveryResponse({
+      raw: {
+        reply:
+          "This 100% certified halal shop offers free delivery and a complete family meal for 4 with guaranteed in stock items!",
+        merchants: [
+          // Valid merchant_id but WRONG outlet_id -> MUST be rejected (never silently pick validCard!)
+          {
+            merchant_id: validCard.merchant.id,
+            outlet_id: "wrong_outlet_id_999",
+            reason: "Certified halal with free delivery",
+          },
+          // Exact valid merchant_id + outlet_id -> accepted, unsupported claims stripped
+          {
+            merchant_id: validCard.merchant.id,
+            outlet_id: validCard.outlet.id,
+            reason: "Certified halal kopitiam with free delivery",
+          },
+        ],
+        products: [
+          // Valid product_id but mismatched outlet_id -> rejected!
+          {
+            product_id: validProd.id,
+            merchant_id: validProd.merchant_id,
+            outlet_id: "wrong_outlet_id_999",
+          },
+          // Valid exact match (only 1 item for a claimed family of 4!)
+          {
+            product_id: validProd.id,
+            merchant_id: validProd.merchant_id,
+            outlet_id: validProd.outlet_id,
+            reason: "Guaranteed in stock",
+          },
+        ],
+        budget_summary: {
+          budget_rm: 50,
+          party_size: 4,
+          note: "Complete family meal for 4 under RM50",
+        },
+        follow_up_suggestions: [],
+        data_notes: [],
+      },
+      observed,
+      provider: "deepseek",
+      model: "deepseek-chat",
+      requestedTownId: "batu_pahat",
+      locale: "en",
+      budgetMaxRm: 50,
+    });
+
+    // Wrong outlet_id merchant & product were dropped; only exact matches survived
+    assert.equal(grounded.merchants.length, 1);
+    assert.equal(grounded.merchants[0].outlet_id, validCard.outlet.id);
+    assert.equal(grounded.products.length, 1);
+    assert.equal(grounded.products[0].product_id, validProd.id);
+
+    // Unsupported claims stripped from reply & reasons
+    assert.equal(/halal|free delivery|guaranteed in stock|complete family meal for 4/i.test(grounded.reply), false);
+    assert.equal(/halal|free delivery/i.test(grounded.merchants[0].reason), false);
+
+    // Family meal truthfulness guard corrected budget_summary note
+    assert.equal(grounded.budget_summary?.is_estimate, true);
+    assert.ok(grounded.budget_summary?.note.includes("do not by themselves cover a complete meal for 4"));
+
+    // Verification data note added & EN/BM/ZH strings present
+    assert.ok(grounded.data_notes.some((n) => n.includes("confirm directly with the merchant")));
+    for (const locale of ["en", "bm", "zh"] as const) {
+      const ai = DICTIONARIES[locale].aiDiscovery;
+      assert.ok(ai.signInRequiredTitle.length > 0);
+      assert.ok(ai.disabledTitle.length > 0);
+      assert.ok(ai.quotaReachedTitle.length > 0);
+      assert.ok(ai.concurrencyBusyTitle.length > 0);
+    }
+
+    const envExample = fs.readFileSync(path.join(process.cwd(), ".env.example"), "utf8");
+    for (const key of [
+      "HITOWN_AI_ENABLED=false",
+      "AI_USER_DAILY_LIMIT=",
+      "AI_GLOBAL_DAILY_LIMIT=",
+      "AI_USER_CONCURRENCY_LIMIT=",
+      "AI_GLOBAL_DAILY_TOKEN_LIMIT=",
+      "AI_GLOBAL_DAILY_SPEND_CAP_USD=",
+      "AI_MAX_TURNS=4",
+      "AI_MAX_TOOL_CALLS=6",
+      "AI_MAX_OUTPUT_TOKENS=1000",
+    ]) {
+      assert.ok(envExample.includes(key), `.env.example missing ${key}`);
+    }
   });
 });

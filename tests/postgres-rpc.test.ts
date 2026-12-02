@@ -2284,4 +2284,197 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
     await db.query(`select public.hitown_delete_consumer_account($1)`, [regUser]);
     await db.query(`select public.hitown_delete_consumer_account($1)`, [anonUser]);
   });
+
+  it("applies 202612050001 AI usage controls: atomic concurrency, abandoned-lease recovery, daily/token/spend caps, RLS & account-delete cleanup", async () => {
+    const aiMig = fs.readFileSync(
+      path.join(process.cwd(), "supabase/migrations/202612050001_ai_discovery_usage_controls.sql"),
+      "utf8"
+    );
+    await db.exec(aiMig);
+
+    const userA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1";
+    const userB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2";
+
+    await db.exec(`
+      insert into auth.users (id) values
+        ('${userA}'),
+        ('${userB}')
+      on conflict (id) do nothing;
+      insert into public.consumer_profiles (id, email, is_anonymous) values
+        ('${userA}', 'ai-user-a@example.my', false),
+        ('${userB}', 'ai-user-b@example.my', false)
+      on conflict (id) do nothing;
+    `);
+
+    const t0 = "2026-12-05T04:00:00Z";
+    const tExpired = "2026-12-05T04:01:00Z"; // 60s later (> 45s lease)
+
+    // 1. User A reserves 1 active slot -> allowed
+    const r1 = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_reserve_ai_discovery_usage($1, $2, 'deepseek', 'deepseek-chat', 3, 5, 1, 5000, 0.50, 45, $3::timestamptz) as res`,
+      ["req_a_1", userA, t0]
+    );
+    assert.equal(r1.rows[0].res.allowed, true);
+    assert.equal(r1.rows[0].res.duplicate, false);
+
+    // 2. Duplicate request_id for same user is idempotent (no double count)
+    const rDup = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_reserve_ai_discovery_usage($1, $2, 'deepseek', 'deepseek-chat', 3, 5, 1, 5000, 0.50, 45, $3::timestamptz) as res`,
+      ["req_a_1", userA, t0]
+    );
+    assert.equal(rDup.rows[0].res.allowed, true);
+    assert.equal(rDup.rows[0].res.duplicate, true);
+
+    // 3. Second concurrent request for User A while req_a_1 is active -> denied USER_CONCURRENCY_LIMIT
+    const rConc = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_reserve_ai_discovery_usage($1, $2, 'deepseek', 'deepseek-chat', 3, 5, 1, 5000, 0.50, 45, $3::timestamptz) as res`,
+      ["req_a_2", userA, t0]
+    );
+    assert.equal(rConc.rows[0].res.allowed, false);
+    assert.equal(rConc.rows[0].res.reason, "USER_CONCURRENCY_LIMIT");
+
+    // 4. Abandoned reservation recovery: 60s later (> 45s lease), req_a_1 is auto-marked 'abandoned'
+    //    and req_a_2 succeeds cleanly (with user_daily_used = 2 since abandoned still counts toward daily cap!)
+    const rAfterLease = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_reserve_ai_discovery_usage($1, $2, 'deepseek', 'deepseek-chat', 3, 5, 1, 5000, 0.50, 45, $3::timestamptz) as res`,
+      ["req_a_2", userA, tExpired]
+    );
+    assert.equal(rAfterLease.rows[0].res.allowed, true);
+    assert.equal(rAfterLease.rows[0].res.user_daily_used, 2);
+
+    const abandonedCheck = await db.query<{ status: string }>(
+      `select status from public.ai_discovery_usage where request_id = 'req_a_1'`
+    );
+    assert.equal(abandonedCheck.rows[0].status, "abandoned");
+
+    // 5. Reconcile req_a_2 as completed with tokens & cost; duplicate reconcile is idempotent
+    const rec1 = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_reconcile_ai_discovery_usage('req_a_2', $1, 'completed', 800, 200, 0.05, 2, 1450, $2::timestamptz) as res`,
+      [userA, tExpired]
+    );
+    assert.equal(rec1.rows[0].res.reconciled, true);
+    assert.equal(rec1.rows[0].res.already_reconciled, false);
+
+    const recDup = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_reconcile_ai_discovery_usage('req_a_2', $1, 'failed', 9999, 9999, 9.99, 9, 9999, $2::timestamptz) as res`,
+      [userA, tExpired]
+    );
+    assert.equal(recDup.rows[0].res.already_reconciled, true);
+    assert.equal(recDup.rows[0].res.status, "completed");
+
+    // 6. Per-user daily cap (limit=3): req_a_3 allowed, then req_a_4 denied USER_DAILY_LIMIT
+    const r3 = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_reserve_ai_discovery_usage('req_a_3', $1, 'deepseek', 'deepseek-chat', 3, 5, 1, 5000, 0.50, 45, $2::timestamptz) as res`,
+      [userA, tExpired]
+    );
+    assert.equal(r3.rows[0].res.allowed, true);
+    await db.query(
+      `select public.hitown_reconcile_ai_discovery_usage('req_a_3', $1, 'failed', 400, 100, 0.05, 1, 500, $2::timestamptz)`,
+      [userA, tExpired]
+    );
+
+    const r4 = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_reserve_ai_discovery_usage('req_a_4', $1, 'deepseek', 'deepseek-chat', 3, 5, 1, 5000, 0.50, 45, $2::timestamptz) as res`,
+      [userA, tExpired]
+    );
+    assert.equal(r4.rows[0].res.allowed, false);
+    assert.equal(r4.rows[0].res.reason, "USER_DAILY_LIMIT");
+
+    // 7. Global token cap & global spend cap tested via User B
+    const rB1 = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_reserve_ai_discovery_usage('req_b_1', $1, 'deepseek', 'deepseek-chat', 10, 10, 1, 5000, 0.50, 45, $2::timestamptz) as res`,
+      [userB, tExpired]
+    );
+    assert.equal(rB1.rows[0].res.allowed, true);
+    await db.query(
+      `select public.hitown_reconcile_ai_discovery_usage('req_b_1', $1, 'completed', 3000, 600, 0.45, 2, 1200, $2::timestamptz)`,
+      [userB, tExpired]
+    );
+    // Total tokens now = 1000 + 500 + 3600 = 5100 >= 5000 -> GLOBAL_TOKEN_LIMIT
+    const rTokCap = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_reserve_ai_discovery_usage('req_b_tok', $1, 'deepseek', 'deepseek-chat', 10, 10, 1, 5000, 5.00, 45, $2::timestamptz) as res`,
+      [userB, tExpired]
+    );
+    assert.equal(rTokCap.rows[0].res.allowed, false);
+    assert.equal(rTokCap.rows[0].res.reason, "GLOBAL_TOKEN_LIMIT");
+
+    // Raise token cap above 5100 -> spend is 0.05 + 0.05 + 0.45 = 0.55 >= 0.50 -> GLOBAL_SPEND_CAP
+    const rSpendCap = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_reserve_ai_discovery_usage('req_b_spend', $1, 'deepseek', 'deepseek-chat', 10, 10, 1, 50000, 0.50, 45, $2::timestamptz) as res`,
+      [userB, tExpired]
+    );
+    assert.equal(rSpendCap.rows[0].res.allowed, false);
+    assert.equal(rSpendCap.rows[0].res.reason, "GLOBAL_SPEND_CAP");
+
+    // 8. RLS & privilege lockdown: anon denied; authenticated sees ONLY own rows & cannot mutate or invoke RPCs
+    await db.transaction(async (tx) => {
+      await tx.exec(`set local role anon;`);
+      await assert.rejects(() => tx.query(`select * from public.ai_discovery_usage`));
+      await tx.rollback();
+    });
+    await db.transaction(async (tx) => {
+      await tx.exec(`set local role anon;`);
+      await assert.rejects(() =>
+        tx.query(
+          `select public.hitown_reserve_ai_discovery_usage('hack_anon', '${userA}', 'deepseek', 'deepseek-chat')`
+        )
+      );
+      await tx.rollback();
+    });
+
+    await db.transaction(async (tx) => {
+      await tx.exec(`
+        set local role authenticated;
+        select set_config('request.jwt.claim.sub', '${userA}', true);
+      `);
+      const ownRows = await tx.query<{ user_id: string }>(
+        `select user_id from public.ai_discovery_usage`
+      );
+      assert.equal(ownRows.rows.length, 3);
+      assert.equal(ownRows.rows.every((r) => r.user_id === userA), true);
+    });
+
+    await db.transaction(async (tx) => {
+      await tx.exec(`
+        set local role authenticated;
+        select set_config('request.jwt.claim.sub', '${userA}', true);
+      `);
+      await assert.rejects(() =>
+        tx.query(
+          `insert into public.ai_discovery_usage (request_id, user_id, usage_date, provider, model, status, expires_at)
+           values ('hack', '${userA}', '2026-12-05', 'deepseek', 'deepseek-chat', 'completed', now())`
+        )
+      );
+      await tx.rollback();
+    });
+
+    await db.transaction(async (tx) => {
+      await tx.exec(`
+        set local role authenticated;
+        select set_config('request.jwt.claim.sub', '${userA}', true);
+      `);
+      await assert.rejects(() =>
+        tx.query(
+          `select public.hitown_reserve_ai_discovery_usage('hack_rpc', '${userA}', 'deepseek', 'deepseek-chat')`
+        )
+      );
+      await tx.rollback();
+    });
+
+    // 9. Account deletion cleanup: hitown_delete_consumer_account triggers full cleanup of userA rows
+    await db.query(`select public.hitown_delete_consumer_account($1)`, [userA]);
+    const remainingA = await db.query<{ cnt: string }>(
+      `select count(*)::text as cnt from public.ai_discovery_usage where user_id = $1`,
+      [userA]
+    );
+    assert.equal(remainingA.rows[0].cnt, "0");
+
+    // Deleting userB from auth.users also cascades cleanly
+    await db.query(`delete from auth.users where id = $1`, [userB]);
+    const remainingB = await db.query<{ cnt: string }>(
+      `select count(*)::text as cnt from public.ai_discovery_usage where user_id = $1`,
+      [userB]
+    );
+    assert.equal(remainingB.rows[0].cnt, "0");
+  });
 });
