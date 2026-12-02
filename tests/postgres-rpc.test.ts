@@ -39,6 +39,7 @@ const MIGRATION_FILES = [
   "supabase/migrations/202612020001_customer_identity_sync_gamification.sql",
   "supabase/migrations/202612030001_customer_sync_security_hardening.sql",
   "supabase/migrations/202612030002_ht_m10c_security_lock.sql",
+  "supabase/migrations/202612030003_clear_personalization_clock_skew_fix.sql",
 ];
 
 async function createMigratedPostgres(): Promise<PGlite> {
@@ -1803,7 +1804,8 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
     assert.equal(unverifiedRes.rows[0].res.explorer_xp, 0, "Unverified/fabricated entities must earn 0 XP");
     assert.deepEqual(unverifiedRes.rows[0].res.unlocked_milestones, []);
 
-    // User C gets a verified visit, resets personalization, then attempts to replay pre-reset verified event -> MUST stay 0 XP!
+    // User C gets a verified visit, resets personalization with a client_timestamp behind server now() (clock skew!),
+    // then attempts to replay pre-reset verified event -> MUST still clear achievements to 0 XP!
     const cVerifiedBeforeReset = await db.query<{ res: Record<string, unknown> }>(
       `select public.hitown_apply_consumer_sync_batch($1, false, 'userc@example.com', $2::jsonb, $3::jsonb) as res`,
       [
@@ -1812,7 +1814,7 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
           {
             operation_id: "op_c_real_1",
             op_type: "recent_outlet_add",
-            client_timestamp: "2026-12-03T03:10:00Z",
+            client_timestamp: "2020-01-01T00:10:00Z",
             payload: { merchant_id: "m_c", outlet_id: "out_c", town_id: "batu_pahat" },
             payload_hash: "hc_r1",
           },
@@ -1824,7 +1826,7 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
             town_id: "batu_pahat",
             merchant_id: "m_c",
             outlet_id: "out_c",
-            observed_at: "2026-12-03T03:10:00Z",
+            observed_at: "2020-01-01T00:10:00Z",
           },
         ]),
       ]
@@ -1839,14 +1841,14 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
           {
             operation_id: "op_c_reset",
             op_type: "clear_personalization",
-            client_timestamp: "2026-12-03T03:20:00Z",
+            client_timestamp: "2020-01-01T00:20:00Z",
             payload: {},
             payload_hash: "hc_reset",
           },
           {
             operation_id: "op_c_old_replay",
             op_type: "recent_outlet_add",
-            client_timestamp: "2026-12-03T03:15:00Z",
+            client_timestamp: "2020-01-01T00:15:00Z",
             payload: { merchant_id: "m_c", outlet_id: "out_c", town_id: "batu_pahat" },
             payload_hash: "hc_old_replay",
           },
@@ -1858,12 +1860,12 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
             town_id: "batu_pahat",
             merchant_id: "m_c",
             outlet_id: "out_c",
-            observed_at: "2026-12-03T03:15:00Z",
+            observed_at: "2020-01-01T00:15:00Z",
           },
         ]),
       ]
     );
-    assert.equal(cAfterResetAndReplay.rows[0].res.explorer_xp, 0, "Pre-reset replay must NEVER restore XP");
+    assert.equal(cAfterResetAndReplay.rows[0].res.explorer_xp, 0, "Clock-skewed clear_personalization & pre-reset replay must stay 0 XP");
     assert.deepEqual(cAfterResetAndReplay.rows[0].res.unlocked_milestones, []);
     assert.deepEqual(cAfterResetAndReplay.rows[0].res.stale_op_ids, ["op_c_old_replay"]);
 
