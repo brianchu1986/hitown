@@ -17,6 +17,16 @@ import {
   type ConsumerSyncBatchResponse,
 } from "@/lib/consumer-sync";
 import {
+  buildAuthoritativeGamificationSnapshot,
+  computeEligibleMissions,
+  type GamificationMetrics,
+  type RecentXpEvent,
+} from "@/lib/gamification";
+import {
+  loadActiveGamificationConfig,
+  loadMarketplaceInventorySummary,
+} from "@/lib/gamification-server";
+import {
   createEmptyPersonalizationState,
   MAX_FAVOURITE_MERCHANTS,
   MAX_FAVOURITE_PRODUCTS,
@@ -102,7 +112,8 @@ const syncPostBodySchema = z.object({
 async function loadCloudSnapshot(
   userClient: SupabaseClient,
   serviceClient: SupabaseClient | null,
-  user: User
+  user: User,
+  options?: { syncEligibleMissionsOnRead?: boolean }
 ): Promise<{
   snapshot: ConsumerCloudSnapshot | null;
   schemaReady: boolean;
@@ -181,6 +192,47 @@ async function loadCloudSnapshot(
     };
   }
 
+  const preferredTownForInventory = normalizeTownId(
+    String(profileRow.preferred_town_id || "batu_pahat")
+  );
+  const [activeGameConfig, inventorySummary] = await Promise.all([
+    loadActiveGamificationConfig(serviceClient || userClient),
+    loadMarketplaceInventorySummary(preferredTownForInventory),
+  ]);
+  const eligibleMissions = computeEligibleMissions(activeGameConfig, inventorySummary);
+  const eligibleMissionKeys = eligibleMissions.map((m) => m.id);
+
+  // On read (sign-in / cross-device restore / foreground refresh), ensure currently eligible
+  // missions are assigned & evaluated atomically in Supabase without failing if 202612040001
+  // has not yet been applied.
+  if (
+    options?.syncEligibleMissionsOnRead &&
+    serviceClient &&
+    !isAnonymous &&
+    eligibleMissionKeys.length > 0
+  ) {
+    const { data: recomputed } = await serviceClient.rpc(
+      "hitown_recompute_consumer_progression",
+      {
+        p_consumer_id: userId,
+        p_eligible_mission_keys: eligibleMissionKeys,
+      }
+    );
+    if (recomputed && typeof recomputed === "object") {
+      const rec = recomputed as Record<string, unknown>;
+      if (typeof rec.explorer_xp === "number") {
+        profileRow = {
+          ...profileRow,
+          explorer_xp: rec.explorer_xp,
+          explorer_level:
+            typeof rec.explorer_level === "number"
+              ? rec.explorer_level
+              : profileRow.explorer_level,
+        };
+      }
+    }
+  }
+
   const [
     favMerchantsRes,
     favProductsRes,
@@ -189,6 +241,7 @@ async function loadCloudSnapshot(
     townExplorerRes,
     achievementsRes,
     engagementRes,
+    progressionEventsRes,
     cartRes,
     cartItemsRes,
   ] = await Promise.all([
@@ -224,12 +277,18 @@ async function loadCloudSnapshot(
       .eq("consumer_id", userId),
     userClient
       .from("consumer_achievements")
-      .select("milestone_id, xp_awarded, unlocked_at")
+      .select("*")
       .eq("consumer_id", userId),
     userClient
       .from("consumer_engagement_progress")
-      .select("track_type, track_key, town_id, progress_value, target_value, completed_at, metadata")
+      .select("*")
       .eq("consumer_id", userId),
+    userClient
+      .from("consumer_progression_events")
+      .select("*")
+      .eq("consumer_id", userId)
+      .order("created_at", { ascending: false })
+      .limit(200),
     userClient
       .from("consumer_carts")
       .select(
@@ -253,6 +312,7 @@ async function loadCloudSnapshot(
     townExplorerRes.error,
     achievementsRes.error,
     engagementRes.error,
+    progressionEventsRes.error,
     cartRes.error,
     cartItemsRes.error,
   ].filter(Boolean);
@@ -396,6 +456,106 @@ async function loadCloudSnapshot(
     last_synced_at: profileRow.last_synced_at ? String(profileRow.last_synced_at) : nowIso,
   };
 
+  // Compute authoritative verified metrics strictly from DB rows (never client arrays)
+  const verifiedOutlets = new Set<string>();
+  const verifiedItems = new Set<string>();
+  let exploredTownsCount = 0;
+  for (const rec of Object.values(explorerMap)) {
+    for (const oid of rec.visited_outlet_ids) verifiedOutlets.add(oid);
+    for (const iid of rec.viewed_item_ids) verifiedItems.add(iid);
+    if (rec.visited_outlet_ids.length > 0 || rec.viewed_item_ids.length > 0) {
+      exploredTownsCount += 1;
+    }
+  }
+
+  const progEventRows = (progressionEventsRes.data || []) as Array<Record<string, unknown>>;
+  const verifiedFavMerchantKeys = new Set<string>();
+  const verifiedFavProductKeys = new Set<string>();
+  const verifiedCategories = new Set<string>();
+  const recentXpEvents: RecentXpEvent[] = [];
+
+  for (const ev of progEventRows) {
+    const kind = String(ev.event_kind || "");
+    const outletId = ev.outlet_id ? String(ev.outlet_id) : "";
+    const merchantId = ev.merchant_id ? String(ev.merchant_id) : "";
+    const itemId = ev.item_id ? String(ev.item_id) : "";
+    const categoryId = ev.category_id ? String(ev.category_id).trim() : "";
+
+    if (kind === "verified_favourite") {
+      if (itemId && outletId) {
+        verifiedFavProductKeys.add(`${outletId}::${itemId}`);
+      } else if (merchantId && outletId) {
+        verifiedFavMerchantKeys.add(`${merchantId}::${outletId}`);
+      }
+    }
+    if (
+      categoryId &&
+      (kind === "verified_outlet_visit" ||
+        kind === "verified_item_view" ||
+        kind === "verified_favourite")
+    ) {
+      verifiedCategories.add(categoryId);
+    }
+
+    const xpDelta = Math.max(0, Number(ev.xp_delta || 0));
+    if (xpDelta > 0 && recentXpEvents.length < 8) {
+      recentXpEvents.push({
+        event_kind: kind,
+        xp_delta: xpDelta,
+        created_at: String(ev.created_at || nowIso),
+        config_version: ev.config_version ? String(ev.config_version) : null,
+        metadata: (ev.metadata && typeof ev.metadata === "object"
+          ? ev.metadata
+          : {}) as Record<string, unknown>,
+      });
+    }
+  }
+
+  const activeVerifiedFavMerchants = personalization.favourite_merchants.filter((m) =>
+    verifiedFavMerchantKeys.has(`${m.merchant_id}::${m.outlet_id}`)
+  ).length;
+  const activeVerifiedFavProducts = personalization.favourite_products.filter((p) =>
+    verifiedFavProductKeys.has(`${p.outlet_id}::${p.item_id}`)
+  ).length;
+
+  const metrics: GamificationMetrics = {
+    unique_outlets: verifiedOutlets.size,
+    unique_items: verifiedItems.size,
+    explored_towns: exploredTownsCount,
+    total_favourites: activeVerifiedFavMerchants + activeVerifiedFavProducts,
+    verified_fav_products: activeVerifiedFavProducts,
+    verified_fav_merchants: activeVerifiedFavMerchants,
+    unique_categories: verifiedCategories.size,
+  };
+
+  const achievementRows = (achievementsRes.data || []) as Array<Record<string, unknown>>;
+  const engagementRows = (engagementRes.data || []) as Array<Record<string, unknown>>;
+
+  const gamification = buildAuthoritativeGamificationSnapshot({
+    config: activeGameConfig,
+    inventory: inventorySummary,
+    explorerXp: profile.explorer_xp,
+    metrics,
+    earnedAchievements: achievementRows.map((a) => ({
+      milestone_id: String(a.milestone_id),
+      xp_awarded: Number(a.xp_awarded || 0),
+      unlocked_at: String(a.unlocked_at || nowIso),
+      config_version: a.config_version ? String(a.config_version) : "v1",
+    })),
+    persistedMissions: engagementRows
+      .filter((r) => String(r.track_type) === "mission")
+      .map((r) => ({
+        track_key: String(r.track_key),
+        progress_value: Number(r.progress_value || 0),
+        target_value: Number(r.target_value || 1),
+        completed_at: r.completed_at ? String(r.completed_at) : null,
+        xp_awarded: typeof r.xp_awarded === "number" ? r.xp_awarded : null,
+        config_version: r.config_version ? String(r.config_version) : "v1",
+        cadence: r.cadence ? String(r.cadence) : "evergreen",
+      })),
+    recentXpEvents,
+  });
+
   return {
     schemaReady: true,
     snapshot: {
@@ -407,6 +567,7 @@ async function loadCloudSnapshot(
       personalization,
       cart,
       engagement_progress: engagementProgress,
+      gamification,
       synced_at: nowIso,
     },
   };
@@ -418,6 +579,17 @@ export async function GET(request: NextRequest) {
     return NextResponse.json(
       { error: "Authentication required", code: "AUTH_REQUIRED" },
       { status: 401, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  // HT-M10E / HT-M11: Reject anonymous sessions from registered-only sync & progression endpoints
+  if (auth.user.is_anonymous) {
+    return NextResponse.json(
+      {
+        error: "Registered account required for cloud synchronization and game progression",
+        code: "REGISTERED_ACCOUNT_REQUIRED",
+      },
+      { status: 403, headers: { "Cache-Control": "no-store" } }
     );
   }
 
@@ -446,32 +618,10 @@ export async function GET(request: NextRequest) {
     );
   }
 
-  // Block stale merged anonymous sessions early on GET as well
   const serviceClient = createSupabaseServiceClient();
-  if (serviceClient && auth.user.is_anonymous) {
-    const { data: mergedRow, error: mergedErr } = await serviceClient
-      .from("consumer_merged_accounts")
-      .select("source_consumer_id")
-      .eq("source_consumer_id", auth.user.id)
-      .maybeSingle();
-    if (mergedErr && isMissingConsumerSchemaError(mergedErr)) {
-      return NextResponse.json(
-        { schema_ready: false, message: "Consumer sync migration not yet applied." },
-        { status: 200, headers: { "Cache-Control": "no-store" } }
-      );
-    }
-    if (mergedRow) {
-      return NextResponse.json(
-        {
-          error: "This anonymous session was already merged into a permanent account",
-          code: "CONSUMER_ACCOUNT_MERGED",
-        },
-        { status: 409, headers: { "Cache-Control": "no-store" } }
-      );
-    }
-  }
-
-  const loaded = await loadCloudSnapshot(auth.userClient, serviceClient, auth.user);
+  const loaded = await loadCloudSnapshot(auth.userClient, serviceClient, auth.user, {
+    syncEligibleMissionsOnRead: true,
+  });
   if (!loaded.schemaReady) {
     return NextResponse.json(
       { schema_ready: false, message: "Consumer sync migration not yet applied." },
@@ -515,6 +665,17 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(
       { error: "Authentication required", code: "AUTH_REQUIRED" },
       { status: 401, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  // HT-M10E / HT-M11: Reject anonymous sessions from registered-only sync & progression endpoints
+  if (auth.user.is_anonymous) {
+    return NextResponse.json(
+      {
+        error: "Registered account required for cloud synchronization and game progression",
+        code: "REGISTERED_ACCOUNT_REQUIRED",
+      },
+      { status: 403, headers: { "Cache-Control": "no-store" } }
     );
   }
 
@@ -811,11 +972,40 @@ export async function POST(request: NextRequest) {
     normalizedOps as SyncOpInput[]
   );
 
+  // Determine the consumer's active town for live mission eligibility calculation
+  let activeTownForMissions = "batu_pahat";
+  for (const op of normalizedOps) {
+    if (op.op_type === "profile_update" && typeof op.payload.preferred_town_id === "string") {
+      activeTownForMissions = normalizeTownId(op.payload.preferred_town_id);
+    } else if (typeof op.payload.town_id === "string" && op.payload.town_id.trim()) {
+      activeTownForMissions = normalizeTownId(op.payload.town_id);
+    }
+  }
+  if (activeTownForMissions === "batu_pahat") {
+    const { data: profTown } = await auth.userClient
+      .from("consumer_profiles")
+      .select("preferred_town_id")
+      .eq("id", auth.user.id)
+      .maybeSingle();
+    if (profTown?.preferred_town_id) {
+      activeTownForMissions = normalizeTownId(String(profTown.preferred_town_id));
+    }
+  }
+
+  const [activeGameConfig, inventorySummary] = await Promise.all([
+    loadActiveGamificationConfig(serviceClient),
+    loadMarketplaceInventorySummary(activeTownForMissions),
+  ]);
+  const eligibleMissionKeys = computeEligibleMissions(activeGameConfig, inventorySummary).map(
+    (m) => m.id
+  );
+
   const userEmail = auth.user.email ? auth.user.email.toLowerCase() : null;
   const isAnonymous = Boolean(auth.user.is_anonymous);
 
-  // Execute atomic PostgreSQL transaction via service_role-only RPC
-  const { data: rpcData, error: rpcError } = await serviceClient.rpc(
+  // Execute atomic PostgreSQL transaction via service_role-only RPC (with backward-compatible
+  // 5-arg fallback if 202612040001 has not yet been applied to production Supabase)
+  let { data: rpcData, error: rpcError } = await serviceClient.rpc(
     "hitown_apply_consumer_sync_batch",
     {
       p_consumer_id: auth.user.id,
@@ -823,8 +1013,25 @@ export async function POST(request: NextRequest) {
       p_email: userEmail,
       p_operations: normalizedOps,
       p_verified_events: verifiedEvents,
+      p_eligible_mission_keys: eligibleMissionKeys,
     }
   );
+
+  if (
+    rpcError &&
+    (rpcError.code === "PGRST202" ||
+      (rpcError.message || "").includes("p_eligible_mission_keys"))
+  ) {
+    const fallback = await serviceClient.rpc("hitown_apply_consumer_sync_batch", {
+      p_consumer_id: auth.user.id,
+      p_is_anonymous: isAnonymous,
+      p_email: userEmail,
+      p_operations: normalizedOps,
+      p_verified_events: verifiedEvents,
+    });
+    rpcData = fallback.data;
+    rpcError = fallback.error;
+  }
 
   if (rpcError) {
     if (isMissingConsumerSchemaError(rpcError)) {

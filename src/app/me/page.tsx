@@ -28,6 +28,7 @@ import {
 } from "lucide-react";
 import { AccountSyncSection } from "@/components/AccountSyncSection";
 import { useApp } from "@/components/AppProvider";
+import { ExplorerMissionsCard } from "@/components/ExplorerMissionsCard";
 import { usePwa } from "@/components/PwaProvider";
 import { TopHeader } from "@/components/TopHeader";
 import { useCatalogFreshness } from "@/components/useCatalogFreshness";
@@ -375,268 +376,109 @@ export default function MePage() {
         {/* 0. Customer Identity, Profile & Cloud Sync Status */}
         <AccountSyncSection />
 
-        {/* 1. My Hi!Town Summary + Authenticated Town Passport OR Guest Explorer Preview */}
-        <section
-          id="town-passport"
-          className="scroll-mt-20 rounded-3xl bg-[#003D2B] p-4 text-white shadow-[0_10px_28px_rgba(0,61,43,0.18)] space-y-4 relative overflow-hidden"
-        >
-          <div className="pointer-events-none absolute -right-8 -top-8 h-28 w-28 rounded-full bg-[#FFC400]/15" />
+        {/* 1. Authenticated Explorer, Missions, Achievements & Town Passport OR Guest Preview */}
+        {isSignedIn ? (
+          <ExplorerMissionsCard
+            variant="me"
+            activeTown={activeTown}
+            towns={towns}
+            explorerSummary={explorerSummary}
+            onSelectTown={requestTownChange}
+          />
+        ) : (
+          <section
+            id="town-passport"
+            className="scroll-mt-20 rounded-3xl bg-[#003D2B] p-4 text-white shadow-[0_10px_28px_rgba(0,61,43,0.18)] space-y-4 relative overflow-hidden"
+          >
+            <div className="pointer-events-none absolute -right-8 -top-8 h-28 w-28 rounded-full bg-[#FFC400]/15" />
 
-          {isSignedIn ? (
-            <>
-              <div className="relative flex items-start justify-between gap-2">
-                <div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="inline-flex items-center gap-1 rounded-full bg-[#FFC400] px-2.5 py-0.5 text-[10px] font-extrabold text-[#003D2B]">
-                      <Award className="h-3 w-3" />
-                      {t.account.levelLabel(consumerProfile.explorer_level)} ·{" "}
-                      {t.account.xpLabel(consumerProfile.explorer_xp)}
-                    </span>
-                    <span className="rounded-full bg-white/15 px-2 py-0.5 text-[10px] font-bold text-[#E8F3EC]">
-                      {t.account.levelNames[consumerProfile.explorer_level] || p.localExplorerTitle}
-                    </span>
-                  </div>
-                  <h2 className="mt-1.5 text-base font-extrabold text-white">
-                    {consumerProfile.display_name
-                      ? `${consumerProfile.display_name} · ${p.myHiTownTitle}`
-                      : p.myHiTownTitle}
-                  </h2>
-                  <p className="text-[11px] text-[#E8F3EC]/85">{p.myHiTownSubtitle}</p>
-                </div>
-                <span className="shrink-0 rounded-full bg-white/15 px-2.5 py-1 text-[11px] font-extrabold text-white">
-                  {pickLocalized(activeTown.name, locale)}
+            {/* Guest Gamification Preview: zero fabricated XP, stamps, or unlocked milestones */}
+            <div className="relative flex items-start justify-between gap-2">
+              <div>
+                <span className="inline-flex items-center gap-1 rounded-full bg-[#FFC400] px-2.5 py-0.5 text-[10px] font-extrabold text-[#003D2B]">
+                  <Award className="h-3 w-3" />
+                  {t.account.guestPreviewBadge}
                 </span>
-              </div>
-
-              {/* 3 Compact Non-Financial Discovery Counters (clickable quick-jumps) */}
-              <div className="relative grid grid-cols-3 gap-2">
-                <a
-                  href="#saved"
-                  className="rounded-2xl bg-white/10 p-2.5 text-center border border-white/10 hover:bg-white/15 transition-colors"
-                >
-                  <p className="text-lg font-extrabold text-[#FFC400]">
-                    {explorerSummary.totalFavourites}
-                  </p>
-                  <p className="text-[10px] font-bold text-[#E8F3EC]">{p.savedCountLabel}</p>
-                </a>
-                <a
-                  href="#recent"
-                  className="rounded-2xl bg-white/10 p-2.5 text-center border border-white/10 hover:bg-white/15 transition-colors"
-                >
-                  <p className="text-lg font-extrabold text-white">
-                    {explorerSummary.totalUniqueOutlets}
-                  </p>
-                  <p className="text-[10px] font-bold text-[#E8F3EC]">{p.outletsVisitedLabel}</p>
-                </a>
-                <a
-                  href="#recent"
-                  className="rounded-2xl bg-white/10 p-2.5 text-center border border-white/10 hover:bg-white/15 transition-colors"
-                >
-                  <p className="text-lg font-extrabold text-white">
-                    {explorerSummary.totalUniqueItems}
-                  </p>
-                  <p className="text-[10px] font-bold text-[#E8F3EC]">{p.itemsExploredLabel}</p>
-                </a>
-              </div>
-
-              {/* Active Town Explorer Progress */}
-              <div className="relative rounded-2xl bg-white/10 p-3 border border-white/10 space-y-2">
-                <div className="flex items-center justify-between text-xs font-extrabold">
-                  <span className="text-[#FFC400]">
-                    {pickLocalized(activeTown.name, locale)} · {t.home.explorerBadgeTitle}
-                  </span>
-                  <span>
-                    {Math.min(explorerSummary.townGoalOutlets, explorerSummary.townVisitedOutlets)}/
-                    {explorerSummary.townGoalOutlets}
-                  </span>
-                </div>
-                <div className="h-2 w-full overflow-hidden rounded-full bg-white/15">
-                  <div
-                    className="h-full rounded-full bg-[#FFC400] transition-all duration-500"
-                    style={{ width: `${Math.max(8, explorerSummary.townProgressPct)}%` }}
-                  />
-                </div>
-              </div>
-
-              {/* Town Passport Stamps */}
-              <div className="relative space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <p className="text-[11px] font-extrabold uppercase tracking-wider text-[#FFC400] flex items-center gap-1.5">
-                    <Compass className="h-3.5 w-3.5" />
-                    {p.townPassportTitle}
-                  </p>
-                  <button
-                    type="button"
-                    aria-expanded={milestonesExpanded}
-                    onClick={() => setMilestonesExpanded((prev) => !prev)}
-                    className="inline-flex min-h-[34px] items-center gap-1 rounded-full bg-white/15 border border-white/20 px-3 py-1 text-[11px] font-extrabold text-white hover:bg-white/20 transition-colors"
-                  >
-                    <Sparkles className="h-3 w-3 text-[#FFC400]" />
-                    <span>
-                      {milestonesExpanded
-                        ? p.hideMilestonesCta
-                        : p.viewMilestonesCta(
-                            explorerSummary.unlockedMilestones.length,
-                            MILESTONE_ORDER.length
-                          )}
-                    </span>
-                    {milestonesExpanded ? (
-                      <ChevronUp className="h-3.5 w-3.5" />
-                    ) : (
-                      <ChevronDown className="h-3.5 w-3.5" />
-                    )}
-                  </button>
-                </div>
-                {explorerSummary.passportStamps.length === 0 ? (
-                  <p className="text-xs text-[#E8F3EC]/85 leading-relaxed">{p.townPassportEmpty}</p>
-                ) : (
-                  <div className="flex flex-wrap gap-1.5">
-                    {explorerSummary.passportStamps.map((stamp) => {
-                      const townObj = stamp.town || resolveKnownTown(stamp.town_id, towns);
-                      return (
-                        <button
-                          key={stamp.town_id}
-                          type="button"
-                          onClick={() => requestTownChange(stamp.town_id)}
-                          className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-white/15 border border-white/20 px-3 py-1 text-[11px] font-bold text-white hover:bg-white/20 transition-colors"
-                        >
-                          <MapPin className="h-3 w-3 text-[#FFC400]" />
-                          <span>{pickLocalized(townObj.name, locale)}</span>
-                          <span className="text-[#E8F3EC]/80">
-                            ({p.townPassportStats(stamp.visited_outlets_count, stamp.viewed_items_count)})
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
-              {/* Collapsible Verified Discovery Milestones */}
-              {milestonesExpanded && (
-                <div className="relative space-y-2 pt-2 border-t border-white/10">
-                  <p className="text-[11px] font-extrabold uppercase tracking-wider text-[#E8F3EC]">
-                    {p.milestonesTitle}
-                  </p>
-                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                    {MILESTONE_ORDER.map((id) => {
-                      const unlocked = explorerSummary.unlockedMilestones.includes(id);
-                      const info = p.milestones[id];
-                      return (
-                        <div
-                          key={id}
-                          className={`rounded-2xl p-2.5 border text-left ${
-                            unlocked
-                              ? "bg-[#FFC400]/20 border-[#FFC400]/60 text-white"
-                              : "bg-white/5 border-white/10 text-white/65"
-                          }`}
-                        >
-                          <div className="flex items-center gap-1.5">
-                            <Sparkles
-                              className={`h-3.5 w-3.5 shrink-0 ${
-                                unlocked ? "text-[#FFC400]" : "text-white/40"
-                              }`}
-                            />
-                            <span className="text-[11px] font-extrabold truncate">{info.title}</span>
-                          </div>
-                          <p className="mt-1 text-[10px] leading-snug opacity-85">{info.description}</p>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-            </>
-          ) : (
-            /* Guest Gamification Preview: zero fabricated XP, stamps, or unlocked milestones */
-            <>
-              <div className="relative flex items-start justify-between gap-2">
-                <div>
-                  <span className="inline-flex items-center gap-1 rounded-full bg-[#FFC400] px-2.5 py-0.5 text-[10px] font-extrabold text-[#003D2B]">
-                    <Award className="h-3 w-3" />
-                    {t.account.guestPreviewBadge}
-                  </span>
-                  <h2 className="mt-1.5 text-base font-extrabold text-white">
-                    {t.account.guestPreviewTitle}
-                  </h2>
-                  <p className="mt-1 text-[11px] text-[#E8F3EC]/90 leading-relaxed">
-                    {t.account.guestPreviewBody}
-                  </p>
-                </div>
-                <span className="shrink-0 rounded-full bg-white/15 px-2.5 py-1 text-[11px] font-extrabold text-white">
-                  {pickLocalized(activeTown.name, locale)}
-                </span>
-              </div>
-
-              <div className="relative flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-white/10 p-3 border border-white/10">
-                <a
-                  href="#saved"
-                  className="inline-flex items-center gap-2 text-xs font-extrabold text-white hover:underline"
-                >
-                  <Heart className="h-4 w-4 text-[#FFC400]" />
-                  <span>
-                    {savedTotalCount} {p.savedCountLabel}
-                  </span>
-                </a>
-                <a
-                  href="#account"
-                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-[#FFC400] px-3.5 py-2 text-xs font-extrabold text-[#003D2B] active:scale-95 transition-transform"
-                >
-                  <span>{t.account.guestPreviewCta}</span>
-                  <ArrowRight className="h-3.5 w-3.5" />
-                </a>
-              </div>
-
-              <div className="relative space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <p className="text-[11px] font-extrabold uppercase tracking-wider text-[#FFC400] flex items-center gap-1.5">
-                    <Compass className="h-3.5 w-3.5" />
-                    {p.townPassportTitle}
-                  </p>
-                  <button
-                    type="button"
-                    aria-expanded={milestonesExpanded}
-                    onClick={() => setMilestonesExpanded((prev) => !prev)}
-                    className="inline-flex min-h-[34px] items-center gap-1 rounded-full bg-white/15 border border-white/20 px-3 py-1 text-[11px] font-extrabold text-white hover:bg-white/20 transition-colors"
-                  >
-                    <Sparkles className="h-3 w-3 text-[#FFC400]" />
-                    <span>{milestonesExpanded ? p.hideMilestonesCta : p.milestonesTitle}</span>
-                    {milestonesExpanded ? (
-                      <ChevronUp className="h-3.5 w-3.5" />
-                    ) : (
-                      <ChevronDown className="h-3.5 w-3.5" />
-                    )}
-                  </button>
-                </div>
-                <p className="text-[11px] text-[#E8F3EC]/80 leading-relaxed">
-                  {t.account.guestPreviewMilestonesHint}
+                <h2 className="mt-1.5 text-base font-extrabold text-white">
+                  {t.account.guestPreviewTitle}
+                </h2>
+                <p className="mt-1 text-[11px] text-[#E8F3EC]/90 leading-relaxed">
+                  {t.account.guestPreviewBody}
                 </p>
               </div>
+              <span className="shrink-0 rounded-full bg-white/15 px-2.5 py-1 text-[11px] font-extrabold text-white">
+                {pickLocalized(activeTown.name, locale)}
+              </span>
+            </div>
 
-              {milestonesExpanded && (
-                <div className="relative space-y-2 pt-2 border-t border-white/10">
-                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                    {MILESTONE_ORDER.map((id) => {
-                      const info = p.milestones[id];
-                      return (
-                        <div
-                          key={id}
-                          className="rounded-2xl p-2.5 border text-left bg-white/5 border-white/10 text-white/75"
-                        >
-                          <div className="flex items-center gap-1.5">
-                            <Sparkles className="h-3.5 w-3.5 shrink-0 text-white/45" />
-                            <span className="text-[11px] font-extrabold truncate">{info.title}</span>
-                          </div>
-                          <p className="mt-1 text-[10px] leading-snug opacity-80">{info.description}</p>
+            <div className="relative flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-white/10 p-3 border border-white/10">
+              <a
+                href="#saved"
+                className="inline-flex items-center gap-2 text-xs font-extrabold text-white hover:underline"
+              >
+                <Heart className="h-4 w-4 text-[#FFC400]" />
+                <span>
+                  {savedTotalCount} {p.savedCountLabel}
+                </span>
+              </a>
+              <a
+                href="#account"
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-[#FFC400] px-3.5 py-2 text-xs font-extrabold text-[#003D2B] active:scale-95 transition-transform"
+              >
+                <span>{t.account.guestPreviewCta}</span>
+                <ArrowRight className="h-3.5 w-3.5" />
+              </a>
+            </div>
+
+            <div className="relative space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-[11px] font-extrabold uppercase tracking-wider text-[#FFC400] flex items-center gap-1.5">
+                  <Compass className="h-3.5 w-3.5" />
+                  {p.townPassportTitle}
+                </p>
+                <button
+                  type="button"
+                  aria-expanded={milestonesExpanded}
+                  onClick={() => setMilestonesExpanded((prev) => !prev)}
+                  className="inline-flex min-h-[34px] items-center gap-1 rounded-full bg-white/15 border border-white/20 px-3 py-1 text-[11px] font-extrabold text-white hover:bg-white/20 transition-colors"
+                >
+                  <Sparkles className="h-3 w-3 text-[#FFC400]" />
+                  <span>{milestonesExpanded ? p.hideMilestonesCta : p.milestonesTitle}</span>
+                  {milestonesExpanded ? (
+                    <ChevronUp className="h-3.5 w-3.5" />
+                  ) : (
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  )}
+                </button>
+              </div>
+              <p className="text-[11px] text-[#E8F3EC]/80 leading-relaxed">
+                {t.account.guestPreviewMilestonesHint}
+              </p>
+            </div>
+
+            {milestonesExpanded && (
+              <div className="relative space-y-2 pt-2 border-t border-white/10">
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                  {MILESTONE_ORDER.map((id) => {
+                    const info = p.milestones[id];
+                    return (
+                      <div
+                        key={id}
+                        className="rounded-2xl p-2.5 border text-left bg-white/5 border-white/10 text-white/75"
+                      >
+                        <div className="flex items-center gap-1.5">
+                          <Sparkles className="h-3.5 w-3.5 shrink-0 text-white/45" />
+                          <span className="text-[11px] font-extrabold truncate">{info.title}</span>
                         </div>
-                      );
-                    })}
-                  </div>
+                        <p className="mt-1 text-[10px] leading-snug opacity-80">{info.description}</p>
+                      </div>
+                    );
+                  })}
                 </div>
-              )}
-            </>
-          )}
-        </section>
+              </div>
+            )}
+          </section>
+        )}
 
         {/* 2. Saved Merchants */}
         <section

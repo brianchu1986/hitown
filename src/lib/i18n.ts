@@ -485,6 +485,26 @@ export interface Dictionary {
     errorGeneric: string;
     lastSyncedLabel: (time: string) => string;
   };
+  gamification: {
+    missionsTitle: string;
+    missionsSubtitle: string;
+    missionsCompletedCount: (done: number, total: number) => string;
+    missionCompletedBadge: string;
+    missionInProgressBadge: string;
+    missionActionCta: string;
+    missionCompletedToast: (title: string, xp: number) => string;
+    xpGainLabel: (xp: number) => string;
+    nextLevelLabel: (level: number, title: string) => string;
+    xpToNextLabel: (xp: number) => string;
+    maxLevelBadge: string;
+    earnedAchievementsTitle: string;
+    upcomingAchievementsTitle: string;
+    noEarnedAchievementsYet: string;
+    allAchievementsUnlocked: string;
+    viewAllMissionsCta: string;
+    noEligibleMissionsNote: string;
+    nonFinancialFootnote: string;
+  };
   deliveryStates: Record<DeliveryState, { label: string; description: string }>;
   merchantStatuses: Record<MerchantInquiryStatus, { label: string; description: string }>;
   errors: Record<NiagaErrorCode, string>;
@@ -1107,6 +1127,26 @@ const en: Dictionary = {
     retryCaptchaCta: "Retry",
     errorGeneric: "Could not complete request right now. Please try again.",
     lastSyncedLabel: (time) => `Last saved ${time}`,
+  },
+  gamification: {
+    missionsTitle: "Discovery Missions",
+    missionsSubtitle: "Explore real local shops & items online to earn non-financial Explorer XP.",
+    missionsCompletedCount: (done, total) => `${done}/${total} completed`,
+    missionCompletedBadge: "Completed",
+    missionInProgressBadge: "Active",
+    missionActionCta: "Explore",
+    missionCompletedToast: (title, xp) => `Mission complete: ${title} (+${xp} XP)`,
+    xpGainLabel: (xp) => `+${xp} XP`,
+    nextLevelLabel: (level, title) => `Next: Level ${level} · ${title}`,
+    xpToNextLabel: (xp) => `${xp} XP to next level`,
+    maxLevelBadge: "Max Explorer Level",
+    earnedAchievementsTitle: "Earned Achievements",
+    upcomingAchievementsTitle: "Upcoming Achievements",
+    noEarnedAchievementsYet: "Browse local shops and products while signed in to unlock your first achievement.",
+    allAchievementsUnlocked: "Every active achievement unlocked!",
+    viewAllMissionsCta: "View missions & passport",
+    noEligibleMissionsNote: "New missions unlock automatically as more local shops publish in this town.",
+    nonFinancialFootnote: "Explorer XP & badges celebrate local discovery and carry no monetary value.",
   },
   deliveryStates: {
     pending_delivery: {
@@ -1826,6 +1866,26 @@ const bm: Dictionary = {
     errorGeneric: "Tidak dapat melengkapkan permintaan sekarang. Sila cuba lagi.",
     lastSyncedLabel: (time) => `Terakhir disimpan ${time}`,
   },
+  gamification: {
+    missionsTitle: "Misi Penemuan",
+    missionsSubtitle: "Terokai kedai & produk tempatan sebenar dalam talian untuk meraih XP Peneroka.",
+    missionsCompletedCount: (done, total) => `${done}/${total} selesai`,
+    missionCompletedBadge: "Selesai",
+    missionInProgressBadge: "Aktif",
+    missionActionCta: "Teroka",
+    missionCompletedToast: (title, xp) => `Misi selesai: ${title} (+${xp} XP)`,
+    xpGainLabel: (xp) => `+${xp} XP`,
+    nextLevelLabel: (level, title) => `Seterusnya: Tahap ${level} · ${title}`,
+    xpToNextLabel: (xp) => `${xp} XP lagi ke tahap seterusnya`,
+    maxLevelBadge: "Tahap Peneroka Tertinggi",
+    earnedAchievementsTitle: "Pencapaian Diperoleh",
+    upcomingAchievementsTitle: "Pencapaian Akan Datang",
+    noEarnedAchievementsYet: "Layari kedai dan produk tempatan selepas log masuk untuk membuka pencapaian pertama.",
+    allAchievementsUnlocked: "Semua pencapaian aktif telah dibuka!",
+    viewAllMissionsCta: "Lihat misi & pasport",
+    noEligibleMissionsNote: "Misi baharu akan tersedia secara automatik apabila lebih banyak kedai diterbitkan di bandar ini.",
+    nonFinancialFootnote: "XP & lencana Peneroka meraikan penemuan lokal dan tidak mempunyai nilai kewangan.",
+  },
   deliveryStates: {
     pending_delivery: {
       label: "Menghantar permintaan anda…",
@@ -2511,6 +2571,26 @@ const zh: Dictionary = {
     retryCaptchaCta: "重试",
     errorGeneric: "暂时无法完成请求，请稍后再试。",
     lastSyncedLabel: (time) => `上次保存 ${time}`,
+  },
+  gamification: {
+    missionsTitle: "本地探索任务",
+    missionsSubtitle: "在线浏览真实已发布本地商家与商品，赚取非金融探索经验值。",
+    missionsCompletedCount: (done, total) => `已完成 ${done}/${total}`,
+    missionCompletedBadge: "已完成",
+    missionInProgressBadge: "进行中",
+    missionActionCta: "去探索",
+    missionCompletedToast: (title, xp) => `任务完成：${title}（+${xp} XP）`,
+    xpGainLabel: (xp) => `+${xp} XP`,
+    nextLevelLabel: (level, title) => `下一级：Lv.${level} · ${title}`,
+    xpToNextLabel: (xp) => `距离升级还差 ${xp} XP`,
+    maxLevelBadge: "已达最高探索等级",
+    earnedAchievementsTitle: "已获得成就",
+    upcomingAchievementsTitle: "待解锁成就",
+    noEarnedAchievementsYet: "登录账号并浏览本地商家与商品，即可解锁你的第一枚成就徽章。",
+    allAchievementsUnlocked: "已解锁全部当前活跃成就！",
+    viewAllMissionsCta: "查看任务与小镇护照",
+    noEligibleMissionsNote: "随着本镇更多商家上线，新的探索任务将自动开放。",
+    nonFinancialFootnote: "探索经验与徽章仅用于记录本地探索乐趣，不具备任何现金或货币价值。",
   },
   deliveryStates: {
     pending_delivery: {

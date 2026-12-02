@@ -2015,4 +2015,273 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
     assert.equal(inqPreserved.rows.length, 1);
     assert.equal(inqPreserved.rows[0].consumer_id, null);
   });
+
+  it("applies 202612040001 configurable gamification & missions: atomic completion, anti-farming, config v2 upgrades preserving history, RLS & privacy reset", async () => {
+    const sql11 = fs.readFileSync(
+      path.join(process.cwd(), "supabase/migrations/202612040001_configurable_gamification_missions.sql"),
+      "utf8"
+    );
+    await db.exec(sql11);
+    // Re-applying migration must be idempotent
+    await db.exec(sql11);
+
+    const regUser = "44444444-4444-4444-8444-444444444444";
+    const anonUser = "55555555-5555-4555-8555-555555555555";
+    await db.exec(`
+      insert into auth.users (id) values ('${regUser}'), ('${anonUser}')
+      on conflict (id) do nothing;
+    `);
+
+    // 1. Default v1 config seeded active & single-active partial unique index enforced
+    const cfgRows = await db.query<{ version: string; is_active: boolean }>(
+      `select version, is_active from public.gamification_configs where is_active = true`
+    );
+    assert.equal(cfgRows.rows.length, 1);
+    assert.equal(cfgRows.rows[0].version, "v1");
+
+    await assert.rejects(
+      () =>
+        db.query(
+          `insert into public.gamification_configs (version, is_active) values ('v_dupe', true)`
+        ),
+      /unique constraint|idx_gamification_configs_single_active/i
+    );
+
+    // 2. RLS & Grants: authenticated role can SELECT active config, NEVER INSERT/UPDATE/DELETE
+    await db.exec(`
+      begin;
+      set local role authenticated;
+      select set_config('request.jwt.claim.sub', '${regUser}', true);
+    `);
+    const authReadCfg = await db.query(`select version from public.gamification_configs`);
+    assert.equal(authReadCfg.rows.length, 1);
+    await assert.rejects(
+      () => db.query(`update public.gamification_configs set is_active = false where version = 'v1'`),
+      /permission denied/i
+    );
+    await db.exec(`commit;`);
+
+    // 3. Anonymous session passing eligible missions MUST NOT be assigned or awarded HT-M11 missions
+    const anonRes = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_apply_consumer_sync_batch($1, true, null, $2::jsonb, $3::jsonb, $4::text[]) as res`,
+      [
+        anonUser,
+        JSON.stringify([
+          {
+            operation_id: "op_anon_v1",
+            op_type: "recent_outlet_add",
+            client_timestamp: "2026-12-04T01:00:00Z",
+            payload: { merchant_id: "m_1", outlet_id: "out_1", town_id: "batu_pahat" },
+            payload_hash: "h_anon_v1",
+          },
+        ]),
+        JSON.stringify([
+          {
+            operation_id: "op_anon_v1",
+            event_kind: "verified_outlet_visit",
+            town_id: "batu_pahat",
+            merchant_id: "m_1",
+            outlet_id: "out_1",
+            category_id: "coffee-tea",
+            observed_at: "2026-12-04T01:00:00Z",
+          },
+        ]),
+        ["discover_first_shop", "collect_first_passport_stamp"],
+      ]
+    );
+    assert.deepEqual(anonRes.rows[0].res.completed_missions, []);
+
+    // 4. Registered user with limited eligible missions completes discover_first_shop (+20) &
+    //    collect_first_passport_stamp (+15) + first_spot (+25) + 1 town stamp (+15) = 75 XP (Level 2!)
+    const eligibleLimited = [
+      "discover_first_shop",
+      "explore_three_products",
+      "save_two_products",
+      "collect_first_passport_stamp",
+    ];
+    const r1 = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_apply_consumer_sync_batch($1, false, 'explorer@example.com', $2::jsonb, $3::jsonb, $4::text[]) as res`,
+      [
+        regUser,
+        JSON.stringify([
+          {
+            operation_id: "op_reg_visit_1",
+            op_type: "recent_outlet_add",
+            client_timestamp: "2026-12-04T02:00:00Z",
+            payload: { merchant_id: "m_1", outlet_id: "out_1", town_id: "batu_pahat" },
+            payload_hash: "h_reg_v1",
+          },
+        ]),
+        JSON.stringify([
+          {
+            operation_id: "op_reg_visit_1",
+            event_kind: "verified_outlet_visit",
+            town_id: "batu_pahat",
+            merchant_id: "m_1",
+            outlet_id: "out_1",
+            category_id: "coffee-tea",
+            observed_at: "2026-12-04T02:00:00Z",
+          },
+        ]),
+        eligibleLimited,
+      ]
+    );
+    assert.equal(r1.rows[0].res.config_version, "v1");
+    assert.equal(r1.rows[0].res.explorer_xp, 75);
+    assert.equal(r1.rows[0].res.explorer_level, 2);
+    assert.equal(
+      (r1.rows[0].res.completed_missions as string[]).includes("discover_first_shop"),
+      true
+    );
+    assert.equal(
+      (r1.rows[0].res.completed_missions as string[]).includes("collect_first_passport_stamp"),
+      true
+    );
+
+    // Ineligible mission (`discover_two_categories`) was NOT assigned!
+    const assignedKeys = await db.query<{ track_key: string }>(
+      `select track_key from public.consumer_engagement_progress where consumer_id = $1 and track_type = 'mission'`,
+      [regUser]
+    );
+    assert.equal(assignedKeys.rows.some((r) => r.track_key === "discover_two_categories"), false);
+    assert.equal(assignedKeys.rows.length, 4);
+
+    // 5. Anti-farming & idempotency: repeated refreshes on the same outlet + duplicate operation_id earn 0 extra XP
+    const rRepeat = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_apply_consumer_sync_batch($1, false, 'explorer@example.com', $2::jsonb, $3::jsonb, $4::text[]) as res`,
+      [
+        regUser,
+        JSON.stringify([
+          {
+            operation_id: "op_reg_visit_1",
+            op_type: "recent_outlet_add",
+            client_timestamp: "2026-12-04T02:00:00Z",
+            payload: { merchant_id: "m_1", outlet_id: "out_1", town_id: "batu_pahat" },
+            payload_hash: "h_reg_v1",
+          },
+          {
+            operation_id: "op_reg_refresh_same_outlet",
+            op_type: "recent_outlet_add",
+            client_timestamp: "2026-12-04T02:05:00Z",
+            payload: { merchant_id: "m_1", outlet_id: "out_1", town_id: "batu_pahat" },
+            payload_hash: "h_reg_refresh",
+          },
+        ]),
+        JSON.stringify([
+          {
+            operation_id: "op_reg_refresh_same_outlet",
+            event_kind: "verified_outlet_visit",
+            town_id: "batu_pahat",
+            merchant_id: "m_1",
+            outlet_id: "out_1",
+            category_id: "coffee-tea",
+            observed_at: "2026-12-04T02:05:00Z",
+          },
+        ]),
+        eligibleLimited,
+      ]
+    );
+    assert.equal(rRepeat.rows[0].res.explorer_xp, 75, "Repeated refreshes / duplicates must not farm XP");
+    assert.deepEqual(rRepeat.rows[0].res.duplicate_op_ids, ["op_reg_visit_1"]);
+
+    // 6. Category mission completes when town expands to 2 categories & user visits 2nd category
+    const rCat2 = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_apply_consumer_sync_batch($1, false, 'explorer@example.com', $2::jsonb, $3::jsonb, $4::text[]) as res`,
+      [
+        regUser,
+        JSON.stringify([
+          {
+            operation_id: "op_reg_visit_cat2",
+            op_type: "recent_outlet_add",
+            client_timestamp: "2026-12-04T02:10:00Z",
+            payload: { merchant_id: "m_2", outlet_id: "out_2", town_id: "batu_pahat" },
+            payload_hash: "h_reg_v2",
+          },
+        ]),
+        JSON.stringify([
+          {
+            operation_id: "op_reg_visit_cat2",
+            event_kind: "verified_outlet_visit",
+            town_id: "batu_pahat",
+            merchant_id: "m_2",
+            outlet_id: "out_2",
+            category_id: "bakery",
+            observed_at: "2026-12-04T02:10:00Z",
+          },
+        ]),
+        [...eligibleLimited, "discover_two_categories"],
+      ]
+    );
+    assert.equal(rCat2.rows[0].res.explorer_xp, 105); // 75 + 30 for discover_two_categories
+    assert.equal(
+      (rCat2.rows[0].res.completed_missions as string[]).includes("discover_two_categories"),
+      true
+    );
+
+    // 7. Config Version Change (v1 -> v2):
+    //    - Deactivate v1, activate v2 with higher level threshold (Lv2=150), deactivated `first_spot`,
+    //      inflated `discover_first_shop` reward (999), and new custom achievement `category_scout` (+40 XP).
+    //    - MUST preserve `first_spot` (25 XP, v1), MUST NOT re-award `discover_first_shop` (keeps 20 XP),
+    //      and MUST award new `category_scout` (+40 XP) bringing XP to 145 (Lv1 under v2's 150 threshold)!
+    await db.exec(`
+      update public.gamification_configs set is_active = false where version = 'v1';
+      insert into public.gamification_configs (
+        version, is_active, name, description, xp_rules, levels, achievements, missions
+      )
+      values (
+        'v2', true,
+        '{"en":"Season 2","bm":"Musim 2","zh":"第二季"}'::jsonb,
+        '{"en":"Updated rules","bm":"Peraturan baharu","zh":"新规则"}'::jsonb,
+        '{"town_stamp_xp":15,"town_stamp_xp_cap":200,"verified_outlet_visit_xp":10,"verified_item_view_xp":0,"verified_favourite_xp":0}'::jsonb,
+        '[{"level":1,"min_xp":0,"badge_color":"#003D2B","title":{"en":"Starter","bm":"Permulaan","zh":"起步"}},{"level":2,"min_xp":150,"badge_color":"#FF6500","title":{"en":"Pro","bm":"Pro","zh":"专家"}}]'::jsonb,
+        '[
+          {"id":"first_spot","is_active":false,"metric":"unique_outlets","target":1,"xp_reward":999,"sort_order":1,"icon_key":"store","title":{"en":"First","bm":"Pertama","zh":"首店"},"description":{"en":"d","bm":"d","zh":"d"}},
+          {"id":"category_scout","is_active":true,"metric":"unique_categories","target":2,"xp_reward":40,"sort_order":2,"icon_key":"grid","title":{"en":"Category Scout","bm":"Pengakap Kategori","zh":"分类达人"},"description":{"en":"d","bm":"d","zh":"d"}}
+        ]'::jsonb,
+        '[
+          {"id":"discover_first_shop","is_active":true,"cadence":"evergreen","track_type":"mission","metric":"unique_outlets","target":1,"xp_reward":999,"sort_order":1,"action_route":"/explore","icon_key":"store","eligibility":{},"title":{"en":"Shop","bm":"Kedai","zh":"小店"},"description":{"en":"d","bm":"d","zh":"d"}}
+        ]'::jsonb
+      );
+    `);
+
+    const rV2 = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_recompute_consumer_progression($1, $2::text[]) as res`,
+      [regUser, ["discover_first_shop"]]
+    );
+    assert.equal(rV2.rows[0].res.config_version, "v2");
+    assert.equal(rV2.rows[0].res.explorer_xp, 145); // 105 preserved + 40 new category_scout (NOT +999!)
+    assert.equal(rV2.rows[0].res.explorer_level, 1); // Lv2 threshold raised to 150 in v2
+    assert.equal((rV2.rows[0].res.unlocked_milestones as string[]).includes("first_spot"), true);
+    assert.equal((rV2.rows[0].res.unlocked_milestones as string[]).includes("category_scout"), true);
+
+    // 8. Privacy Reset (`clear_personalization`) clears achievements, missions, and XP cleanly
+    const rClear = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_apply_consumer_sync_batch($1, false, 'explorer@example.com', $2::jsonb, '[]'::jsonb, $3::text[]) as res`,
+      [
+        regUser,
+        JSON.stringify([
+          {
+            operation_id: "op_reg_clear_all",
+            op_type: "clear_personalization",
+            client_timestamp: "2026-12-04T03:00:00Z",
+            payload: {},
+            payload_hash: "h_reg_clear",
+          },
+        ]),
+        ["discover_first_shop"],
+      ]
+    );
+    assert.equal(rClear.rows[0].res.explorer_xp, 0);
+    assert.deepEqual(rClear.rows[0].res.unlocked_milestones, []);
+    assert.deepEqual(rClear.rows[0].res.completed_missions, []);
+
+    // Restore v1 active config & clean up test users
+    await db.exec(`
+      update public.gamification_configs set is_active = false where version = 'v2';
+      update public.gamification_configs set is_active = true where version = 'v1';
+      delete from public.gamification_configs where version = 'v2';
+    `);
+    await db.query(`select public.hitown_delete_consumer_account($1)`, [regUser]);
+    await db.query(`select public.hitown_delete_consumer_account($1)`, [anonUser]);
+  });
 });

@@ -29,6 +29,10 @@ import {
   type PendingSyncOpType,
 } from "@/lib/consumer-sync";
 import { DICTIONARIES, pickLocalized, type Dictionary } from "@/lib/i18n";
+import {
+  pickGamificationText,
+  type AuthoritativeGamificationSnapshot,
+} from "@/lib/gamification";
 import { DEFAULT_MARKETPLACE_CATEGORIES } from "@/lib/marketplace-categories";
 import { resolveKnownTown } from "@/lib/merchant-onboarding";
 import {
@@ -217,6 +221,8 @@ interface AppContextValue {
   authReady: boolean;
   authUser: { id: string; email: string | null; isAnonymous: boolean } | null;
   consumerProfile: ConsumerProfileState;
+  gamification: AuthoritativeGamificationSnapshot | null;
+  recentXpGain: number | null;
   syncStatus: ConsumerSyncStatus;
   pendingSyncCount: number;
   isPasswordRecovery: boolean;
@@ -305,6 +311,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [pendingSyncOps, setPendingSyncOps] = useState<PendingSyncOperation[]>([]);
   const [syncStatus, setSyncStatus] = useState<ConsumerSyncStatus>("local_only");
   const [isPasswordRecovery, setIsPasswordRecovery] = useState(false);
+  const [gamification, setGamification] = useState<AuthoritativeGamificationSnapshot | null>(null);
+  const [recentXpGain, setRecentXpGain] = useState<number | null>(null);
 
   // Refs for deterministic React 18/19 state transitions, deduplication, and zero redundant SSR fetches
   const hasSyncedMarketplaceMetaRef = useRef(false);
@@ -312,6 +320,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const inFlightCatalogRef = useRef<Map<string, Promise<LiveTownCatalogFetchResult>>>(new Map());
   const personalizationRef = useRef<PersonalizationStateV1>(personalization);
   const seenMilestonesRef = useRef<Set<DiscoveryMilestoneId> | null>(null);
+  const seenCompletedMissionsRef = useRef<Set<string> | null>(null);
+  const prevAuthoritativeXpRef = useRef<number | null>(null);
+  const xpGainTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const cartRef = useRef<RequestCart | null>(cart);
   const localeRef = useRef<Locale>(locale);
@@ -552,6 +563,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       consumerProfileRef.current = nextProfile;
       setConsumerProfile(nextProfile);
 
+      if (snapshot.gamification) {
+        const nextGame = snapshot.gamification;
+        setGamification(nextGame);
+        if (prevAuthoritativeXpRef.current === null) {
+          prevAuthoritativeXpRef.current = nextGame.progression.current_xp;
+        }
+        if (seenCompletedMissionsRef.current === null) {
+          seenCompletedMissionsRef.current = new Set(
+            nextGame.missions.filter((m) => m.completed).map((m) => m.id)
+          );
+        }
+      }
+
       if (!options?.mergeWithLocal) {
         const nextTown = normalizeTownId(nextProfile.preferred_town_id || "batu_pahat");
         townIdRef.current = nextTown;
@@ -781,6 +805,27 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         };
         consumerProfileRef.current = nextProfile;
         setConsumerProfile(nextProfile);
+
+        if (data.gamification) {
+          const nextGame = data.gamification;
+          const prevXp = prevAuthoritativeXpRef.current;
+          const nextXp = nextGame.progression.current_xp;
+          if (prevXp !== null && nextXp > prevXp) {
+            const delta = nextXp - prevXp;
+            setRecentXpGain(delta);
+            if (typeof window !== "undefined") {
+              if (xpGainTimerRef.current !== null) {
+                window.clearTimeout(xpGainTimerRef.current);
+              }
+              xpGainTimerRef.current = window.setTimeout(() => {
+                xpGainTimerRef.current = null;
+                setRecentXpGain(null);
+              }, 3400);
+            }
+          }
+          prevAuthoritativeXpRef.current = nextXp;
+          setGamification(nextGame);
+        }
 
         syncRetryCountRef.current = 0;
         lastForegroundSyncMsRef.current = Date.now();
@@ -1239,6 +1284,28 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     }
   }, [hydrated, authUser, personalization.unlocked_milestones, locale, showToast]);
+
+  // Announce newly completed discovery missions ONLY for registered authenticated customers
+  useEffect(() => {
+    if (!hydrated || !authUser || !gamification) return;
+    const completed = gamification.missions.filter((m) => m.completed);
+    if (seenCompletedMissionsRef.current === null) {
+      seenCompletedMissionsRef.current = new Set(completed.map((m) => m.id));
+      return;
+    }
+    const newlyCompleted = completed.filter(
+      (m) => !seenCompletedMissionsRef.current!.has(m.id)
+    );
+    if (newlyCompleted.length > 0) {
+      for (const m of newlyCompleted) {
+        seenCompletedMissionsRef.current.add(m.id);
+      }
+      const first = newlyCompleted[0];
+      const title = pickGamificationText(first.title, locale);
+      const xp = first.xp_awarded || first.xp_reward;
+      showToast(DICTIONARIES[locale].gamification.missionCompletedToast(title, xp));
+    }
+  }, [hydrated, authUser, gamification, locale, showToast]);
 
   const setLocale = useCallback(
     (next: Locale) => {
@@ -2088,6 +2155,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const freshProfile = createDefaultConsumerProfile(townIdRef.current, localeRef.current);
       consumerProfileRef.current = freshProfile;
       setConsumerProfile(freshProfile);
+      setGamification(null);
+      setRecentXpGain(null);
+      seenCompletedMissionsRef.current = null;
+      prevAuthoritativeXpRef.current = null;
 
       if (typeof window !== "undefined") {
         // Preserve signing-out user's unsynchronized offline queue under their own scoped key
@@ -2264,6 +2335,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       authReady,
       authUser,
       consumerProfile,
+      gamification,
+      recentXpGain,
       syncStatus,
       pendingSyncCount,
       isPasswordRecovery,
@@ -2332,6 +2405,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       authReady,
       authUser,
       consumerProfile,
+      gamification,
+      recentXpGain,
       syncStatus,
       pendingSyncCount,
       isPasswordRecovery,

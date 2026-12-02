@@ -21,6 +21,14 @@ import {
 import { computeExtraChoiceSurchargeSen, normalizeTownId } from "@/lib/pricing";
 import { DICTIONARIES } from "@/lib/i18n";
 import {
+  buildAuthoritativeGamificationSnapshot,
+  computeEligibleMissions,
+  computeExplorerLevelProgress,
+  DEFAULT_GAMIFICATION_CONFIG_V1,
+  normalizeGamificationConfig,
+  pickGamificationText,
+} from "@/lib/gamification";
+import {
   buildBecomeMerchantHref,
   buildMerchantRegisterUrl,
   buildPublicMerchantListingPath,
@@ -3099,5 +3107,226 @@ describe("HT-M10E Mandatory Authenticated Synchronization & Simplified Guest Exp
       0,
       "Untrusted historical guest localStorage imports must NEVER produce verified game rewards"
     );
+  });
+});
+
+describe("HT-M11 Configurable Gamification Engine & Discovery Missions", () => {
+  it("computes Explorer level progress deterministically from configurable thresholds (v1 & custom v2)", () => {
+    const lv1 = computeExplorerLevelProgress(25, DEFAULT_GAMIFICATION_CONFIG_V1.levels);
+    assert.equal(lv1.current_level, 1);
+    assert.equal(lv1.next_level, 2);
+    assert.equal(lv1.xp_to_next_level, 35);
+    assert.equal(lv1.is_max_level, false);
+
+    const lvMax = computeExplorerLevelProgress(950, DEFAULT_GAMIFICATION_CONFIG_V1.levels);
+    assert.equal(lvMax.current_level, 6);
+    assert.equal(lvMax.next_level, null);
+    assert.equal(lvMax.xp_to_next_level, 0);
+    assert.equal(lvMax.progress_pct, 100);
+    assert.equal(lvMax.is_max_level, true);
+
+    // Custom v2 thresholds
+    const v2Config = normalizeGamificationConfig({
+      ...DEFAULT_GAMIFICATION_CONFIG_V1,
+      version: "v2",
+      levels: [
+        { level: 1, min_xp: 0, badge_color: "#003D2B", title: { en: "Starter", bm: "Permulaan", zh: "起步" } },
+        { level: 2, min_xp: 100, badge_color: "#FF6500", title: { en: "Scout", bm: "Pengakap", zh: "探险" } },
+      ],
+    });
+    const v2Prog = computeExplorerLevelProgress(75, v2Config.levels);
+    assert.equal(v2Prog.current_level, 1);
+    assert.equal(v2Prog.xp_to_next_level, 25);
+    assert.equal(v2Prog.progress_pct, 75);
+  });
+
+  it("enforces realistic catalog mission eligibility and never assigns impossible missions on limited inventory", () => {
+    // Live Batu Pahat-like limited inventory: 1 outlet, 35 products, 1 category, 1 active town
+    const limitedEligible = computeEligibleMissions(DEFAULT_GAMIFICATION_CONFIG_V1, {
+      townId: "batu_pahat",
+      townOutletCount: 1,
+      townProductCount: 35,
+      townCategoryCount: 1,
+      activeTownCount: 1,
+    });
+    const limitedIds = limitedEligible.map((m) => m.id);
+    assert.equal(limitedIds.includes("discover_first_shop"), true);
+    assert.equal(limitedIds.includes("explore_three_products"), true);
+    assert.equal(limitedIds.includes("save_two_products"), true);
+    assert.equal(limitedIds.includes("collect_first_passport_stamp"), true);
+    // Impossible missions MUST be withheld!
+    assert.equal(limitedIds.includes("discover_two_categories"), false);
+    assert.equal(limitedIds.includes("explore_three_shops"), false);
+    assert.equal(limitedIds.includes("explore_second_town"), false);
+
+    // Empty town (0 merchants) -> 0 impossible missions assigned
+    const emptyEligible = computeEligibleMissions(DEFAULT_GAMIFICATION_CONFIG_V1, {
+      townId: "ipoh",
+      townOutletCount: 0,
+      townProductCount: 0,
+      townCategoryCount: 0,
+      activeTownCount: 1,
+    });
+    assert.equal(emptyEligible.length, 0);
+
+    // Growing town inventory (4 outlets, 20 products, 3 categories, 2 active towns) -> all 7 eligible!
+    const fullEligible = computeEligibleMissions(DEFAULT_GAMIFICATION_CONFIG_V1, {
+      townId: "batu_pahat",
+      townOutletCount: 4,
+      townProductCount: 20,
+      townCategoryCount: 3,
+      activeTownCount: 2,
+    });
+    assert.equal(fullEligible.length, 7);
+
+    // Town allowlist/excludelist and inactive flag respected
+    const scopedCfg = normalizeGamificationConfig({
+      ...DEFAULT_GAMIFICATION_CONFIG_V1,
+      missions: [
+        {
+          ...DEFAULT_GAMIFICATION_CONFIG_V1.missions[0],
+          id: "bp_only",
+          eligibility: { ...DEFAULT_GAMIFICATION_CONFIG_V1.missions[0].eligibility, allowed_town_ids: ["batu_pahat"] },
+        },
+        {
+          ...DEFAULT_GAMIFICATION_CONFIG_V1.missions[0],
+          id: "inactive_mission",
+          is_active: false,
+        },
+      ],
+    });
+    assert.deepEqual(
+      computeEligibleMissions(scopedCfg, {
+        townId: "batu_pahat",
+        townOutletCount: 2,
+        townProductCount: 5,
+        townCategoryCount: 2,
+        activeTownCount: 2,
+      }).map((m) => m.id),
+      ["bp_only"]
+    );
+    assert.deepEqual(
+      computeEligibleMissions(scopedCfg, {
+        townId: "ipoh",
+        townOutletCount: 2,
+        townProductCount: 5,
+        townCategoryCount: 2,
+        activeTownCount: 2,
+      }).map((m) => m.id),
+      []
+    );
+  });
+
+  it("attaches authoritative category_id from real catalog, preserves historical progression across config changes, and passes EN/BM/ZH + CSS + API guardrails", async () => {
+    const realMerchant = SEED_MERCHANTS[0];
+    const realOutlet = SEED_OUTLETS.find((o) => o.merchant_id === realMerchant.id)!;
+    const realProduct = SEED_PRODUCTS.find((p) => p.outlet_id === realOutlet.id)!;
+
+    // Client attempts to spoof category_id -> server MUST use real catalog category_id instead!
+    const verified = await verifyMarketplaceExplorationEvents(
+      [
+        {
+          operation_id: "op_cat_check",
+          op_type: "recent_outlet_add",
+          client_timestamp: "2026-12-04T01:00:00Z",
+          payload: {
+            merchant_id: realMerchant.id,
+            outlet_id: realOutlet.id,
+            town_id: "batu_pahat",
+            category_id: "spoofed_category_999",
+          },
+        },
+      ],
+      {
+        getTownCatalog: async () => ({
+          merchantCards: [
+            {
+              merchant: { ...realMerchant, category_id: "coffee-tea" },
+              outlet: realOutlet,
+              product_count: 1,
+              highlight_price_sen: realProduct.price_sen,
+            },
+          ],
+          products: [],
+        }),
+      }
+    );
+    assert.equal(verified.length, 1);
+    assert.equal(verified[0].category_id, "coffee-tea");
+
+    // Config version change preserves historically earned achievements & completed missions
+    const v2WithoutFirstSpot = normalizeGamificationConfig({
+      ...DEFAULT_GAMIFICATION_CONFIG_V1,
+      version: "v2",
+      achievements: DEFAULT_GAMIFICATION_CONFIG_V1.achievements.filter((a) => a.id !== "first_spot"),
+      missions: DEFAULT_GAMIFICATION_CONFIG_V1.missions.filter((m) => m.id !== "discover_first_shop"),
+    });
+    const snapshot = buildAuthoritativeGamificationSnapshot({
+      config: v2WithoutFirstSpot,
+      inventory: {
+        townId: "batu_pahat",
+        townOutletCount: 1,
+        townProductCount: 10,
+        townCategoryCount: 1,
+        activeTownCount: 1,
+      },
+      explorerXp: 60,
+      metrics: {
+        unique_outlets: 1,
+        unique_items: 2,
+        explored_towns: 1,
+        total_favourites: 0,
+        verified_fav_products: 0,
+        verified_fav_merchants: 0,
+        unique_categories: 1,
+      },
+      earnedAchievements: [
+        { milestone_id: "first_spot", xp_awarded: 25, unlocked_at: "2026-12-03T01:00:00Z", config_version: "v1" },
+      ],
+      persistedMissions: [
+        {
+          track_key: "discover_first_shop",
+          progress_value: 1,
+          target_value: 1,
+          completed_at: "2026-12-03T01:00:00Z",
+          xp_awarded: 20,
+          config_version: "v1",
+        },
+      ],
+    });
+    assert.equal(snapshot.achievements.earned.some((a) => a.id === "first_spot" && a.xp_awarded === 25), true);
+    assert.equal(snapshot.missions.some((m) => m.id === "discover_first_shop" && m.completed && m.xp_awarded === 20), true);
+
+    // EN / BM / ZH parity across i18n gamification keys & default config
+    for (const locale of ["en", "bm", "zh"] as const) {
+      const g = DICTIONARIES[locale].gamification;
+      assert.ok(g.missionsTitle.length > 0);
+      assert.ok(g.missionsCompletedCount(2, 4).includes("2"));
+      assert.ok(g.missionCompletedToast("Shop", 20).includes("20"));
+      assert.ok(g.xpGainLabel(25).includes("25"));
+      assert.ok(g.nextLevelLabel(2, "Scout").includes("2"));
+      assert.ok(g.xpToNextLabel(35).includes("35"));
+      assert.ok(g.nonFinancialFootnote.length > 0);
+      for (const lvl of DEFAULT_GAMIFICATION_CONFIG_V1.levels) {
+        assert.ok(pickGamificationText(lvl.title, locale).length > 0);
+      }
+      for (const m of DEFAULT_GAMIFICATION_CONFIG_V1.missions) {
+        assert.ok(pickGamificationText(m.title, locale).length > 0);
+        assert.ok(pickGamificationText(m.description, locale).length > 0);
+      }
+    }
+
+    // Verify sync route rejects anonymous sessions with 403 REGISTERED_ACCOUNT_REQUIRED & CSS supports reduced motion
+    const syncRouteSrc = fs.readFileSync(
+      path.join(process.cwd(), "src/app/api/consumer/sync/route.ts"),
+      "utf8"
+    );
+    assert.ok(syncRouteSrc.includes("REGISTERED_ACCOUNT_REQUIRED"));
+    assert.ok(syncRouteSrc.includes("status: 403"));
+
+    const css = fs.readFileSync(path.join(process.cwd(), "src/app/globals.css"), "utf8");
+    assert.ok(css.includes(".xp-pop-badge"));
+    assert.ok(css.includes(".celebrate-pulse"));
+    assert.ok(css.includes(".progress-bar-fill"));
   });
 });

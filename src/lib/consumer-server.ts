@@ -276,6 +276,7 @@ export interface VerifiedProgressionEvent {
   merchant_id: string;
   outlet_id: string;
   item_id?: string;
+  category_id?: string;
   observed_at: string;
 }
 
@@ -291,6 +292,7 @@ export interface CatalogLookupDeps {
     merchantId: string;
     outletId: string;
     townId: string;
+    categoryId?: string;
     productIds: string[];
   } | null>;
 }
@@ -334,8 +336,11 @@ export async function verifyMarketplaceExplorationEvents(
   const catalogByTown = new Map<
     string,
     {
-      outletsById: Map<string, { merchantId: string; townId: string }>;
-      productsByKey: Map<string, { merchantId: string; outletId: string; townId: string }>;
+      outletsById: Map<string, { merchantId: string; townId: string; categoryId?: string }>;
+      productsByKey: Map<
+        string,
+        { merchantId: string; outletId: string; townId: string; categoryId?: string }
+      >;
     }
   >();
 
@@ -343,10 +348,13 @@ export async function verifyMarketplaceExplorationEvents(
     if (catalogByTown.has(townId)) {
       return catalogByTown.get(townId)!;
     }
-    const outletsById = new Map<string, { merchantId: string; townId: string }>();
+    const outletsById = new Map<
+      string,
+      { merchantId: string; townId: string; categoryId?: string }
+    >();
     const productsByKey = new Map<
       string,
-      { merchantId: string; outletId: string; townId: string }
+      { merchantId: string; outletId: string; townId: string; categoryId?: string }
     >();
 
     try {
@@ -358,13 +366,16 @@ export async function verifyMarketplaceExplorationEvents(
         outletsById.set(card.outlet.id, {
           merchantId: card.merchant.id,
           townId: normalizeTownId(card.outlet.town_id),
+          categoryId: card.merchant.category_id?.trim() || undefined,
         });
       }
       for (const prod of cat.products || []) {
+        const outletCat = outletsById.get(prod.outlet_id)?.categoryId;
         productsByKey.set(`${prod.outlet_id}::${prod.id}`, {
           merchantId: prod.merchant_id,
           outletId: prod.outlet_id,
           townId: normalizeTownId(prod.town_id),
+          categoryId: prod.category_id?.trim() || outletCat || undefined,
         });
       }
     } catch {
@@ -380,7 +391,13 @@ export async function verifyMarketplaceExplorationEvents(
 
   const outletDetailCache = new Map<
     string,
-    { merchantId: string; outletId: string; townId: string; productIds: Set<string> } | null
+    {
+      merchantId: string;
+      outletId: string;
+      townId: string;
+      categoryId?: string;
+      productIds: Set<string>;
+    } | null
   >();
 
   const loadOutletProducts = async (merchantId: string, outletId: string) => {
@@ -396,6 +413,7 @@ export async function verifyMarketplaceExplorationEvents(
               merchantId: res.merchantId,
               outletId: res.outletId,
               townId: normalizeTownId(res.townId),
+              categoryId: res.categoryId?.trim() || undefined,
               productIds: new Set(res.productIds),
             }
           : null;
@@ -409,6 +427,7 @@ export async function verifyMarketplaceExplorationEvents(
             merchantId: detail.merchant.id,
             outletId: detail.outlet.id,
             townId: normalizeTownId(detail.outlet.town_id),
+            categoryId: detail.merchant.category_id?.trim() || undefined,
             productIds: new Set(detail.products.map((p) => p.id)),
           }
         : null;
@@ -456,6 +475,7 @@ export async function verifyMarketplaceExplorationEvents(
           town_id: matchedOutlet.townId,
           merchant_id: matchedOutlet.merchantId,
           outlet_id: outletId,
+          ...(matchedOutlet.categoryId ? { category_id: matchedOutlet.categoryId } : {}),
           observed_at: observedAt,
         });
       }
@@ -470,6 +490,7 @@ export async function verifyMarketplaceExplorationEvents(
               merchantId: detail.merchantId,
               outletId: detail.outletId,
               townId: detail.townId,
+              categoryId: detail.categoryId || outletMatch.categoryId,
             };
           }
         }
@@ -487,6 +508,7 @@ export async function verifyMarketplaceExplorationEvents(
           merchant_id: matched.merchantId,
           outlet_id: outletId,
           item_id: itemId,
+          ...(matched.categoryId ? { category_id: matched.categoryId } : {}),
           observed_at: observedAt,
         });
       }
@@ -504,6 +526,7 @@ export async function verifyMarketplaceExplorationEvents(
           town_id: matchedOutlet.townId,
           merchant_id: matchedOutlet.merchantId,
           outlet_id: outletId,
+          ...(matchedOutlet.categoryId ? { category_id: matchedOutlet.categoryId } : {}),
           observed_at: observedAt,
         });
       }
@@ -518,6 +541,7 @@ export async function verifyMarketplaceExplorationEvents(
               merchantId: detail.merchantId,
               outletId: detail.outletId,
               townId: detail.townId,
+              categoryId: detail.categoryId || outletMatch.categoryId,
             };
           }
         }
@@ -535,6 +559,7 @@ export async function verifyMarketplaceExplorationEvents(
           merchant_id: matched.merchantId,
           outlet_id: outletId,
           item_id: itemId,
+          ...(matched.categoryId ? { category_id: matched.categoryId } : {}),
           observed_at: observedAt,
         });
       }

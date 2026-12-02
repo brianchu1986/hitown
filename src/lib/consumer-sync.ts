@@ -15,6 +15,7 @@ import {
   type TownExplorerRecord,
 } from "@/lib/personalization";
 import { normalizeTownId } from "@/lib/pricing";
+import type { AuthoritativeGamificationSnapshot } from "@/lib/gamification";
 import type { Locale, RequestCart } from "@/types/hitown";
 
 export const CONSUMER_PROFILE_STORAGE_KEY = "hitown_consumer_profile_v1";
@@ -221,6 +222,7 @@ export type ProgressionEventKind =
   | "milestone_unlock"
   | "town_stamp"
   | "mission_progress"
+  | "mission_completion"
   | "collectible_grant"
   | "seasonal_challenge"
   | "minigame_completion";
@@ -863,6 +865,7 @@ export interface ConsumerCloudSnapshot {
   personalization: PersonalizationStateV1;
   cart: RequestCart | null;
   engagement_progress?: ConsumerEngagementProgress[];
+  gamification?: AuthoritativeGamificationSnapshot;
   synced_at: string;
 }
 
