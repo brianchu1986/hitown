@@ -92,6 +92,7 @@ import {
 } from "@/data/malaysia-locations";
 import {
   DEFAULT_MARKETPLACE_CATEGORIES,
+  resolveCategoryFilterId,
   resolveMarketplaceCategoryId,
 } from "@/lib/marketplace-categories";
 import {
@@ -101,7 +102,14 @@ import {
   MarketplaceConfigManager,
   normalizeMarketplaceConfig,
   parseVerifiedFreePlanOffer,
+  validateAuthoritativeMarketplacePayload,
 } from "@/lib/marketplace-config";
+import { fetchCompleteMarketplaceConfig } from "@/lib/niaga-client";
+import {
+  isPostalParentOnlyTownId,
+  matchPostalParentByQuery,
+  resolveTownSelection,
+} from "@/lib/town-compatibility";
 import {
   consumeDeferredInstallPrompt,
   detectIosBrowser,
@@ -4415,5 +4423,444 @@ describe("HT-AI01B — Secure AI Activation, Atomic Usage Controls & Grounding H
     ]) {
       assert.ok(envExample.includes(key), `.env.example missing ${key}`);
     }
+  });
+});
+
+describe("HT-M01C Authoritative Nationwide Marketplace Configuration", () => {
+  it("normalizes authoritative nationwide towns without merging obsolete baseline towns or inventing coordinates", () => {
+    const authPayload = {
+      version: "745929c8050965206abd4d4b42e01edfd803b573e1dffc3c59113721f1b15eda",
+      states: [
+        {
+          id: "johor",
+          slug: "johor",
+          names: { en: "Johor", ms: "Johor", zh: "柔佛" },
+          name: { en: "Johor", bm: "Johor", zh: "柔佛" },
+          federal_territory: false,
+        },
+        {
+          id: "kuala_lumpur",
+          slug: "kuala_lumpur",
+          names: { en: "W.P. Kuala Lumpur", ms: "W.P. Kuala Lumpur", zh: "吉隆坡联邦直辖区" },
+          name: { en: "W.P. Kuala Lumpur", bm: "W.P. Kuala Lumpur", zh: "吉隆坡联邦直辖区" },
+          federal_territory: true,
+        },
+        {
+          id: "pahang",
+          slug: "pahang",
+          names: { en: "Pahang", ms: "Pahang", zh: "彭亨" },
+          name: { en: "Pahang", bm: "Pahang", zh: "彭亨" },
+          federal_territory: false,
+        },
+        {
+          id: "terengganu",
+          slug: "terengganu",
+          names: { en: "Terengganu", ms: "Terengganu", zh: "登嘉楼" },
+          name: { en: "Terengganu", bm: "Terengganu", zh: "登嘉楼" },
+          federal_territory: false,
+        },
+      ],
+      towns: [
+        {
+          id: "batu_pahat",
+          state_id: "johor",
+          state_slug: "johor",
+          names: { en: "Batu Pahat", ms: "Batu Pahat", zh: "峇株巴辖" },
+          name: { en: "Batu Pahat", bm: "Batu Pahat", zh: "峇株巴辖" },
+          status: "active",
+          district: "Batu Pahat",
+          coordinates: null,
+          center_lat: null,
+          center_lng: null,
+          aliases: ["BP", "Bandar Penggaram"],
+          postcodes: ["83000", "83009", "83050"],
+          sort_order: 1,
+        },
+        {
+          id: "kuala_lumpur",
+          state_id: "kuala_lumpur",
+          state_slug: "kuala_lumpur",
+          names: { en: "Kuala Lumpur", ms: "Kuala Lumpur" },
+          status: "coming_soon",
+          district: null,
+          coordinates: { latitude: 3.139, longitude: 101.6869 },
+          center_lat: 3.139,
+          center_lng: 101.6869,
+          aliases: ["KL"],
+          postcodes: ["50000", "59000"],
+          sort_order: 2,
+        },
+        {
+          id: "pahang_cameron_highlands",
+          state_id: "pahang",
+          state_slug: "pahang",
+          names: { en: "Cameron Highlands", ms: "Tanah Rata" },
+          status: "coming_soon",
+          district: "Cameron Highlands",
+          coordinates: null,
+          center_lat: null,
+          center_lng: null,
+          aliases: ["Tanah Rata", "Brinchang"],
+          postcodes: ["39000", "39010"],
+          sort_order: 3,
+        },
+        {
+          id: "terengganu_besut",
+          state_id: "terengganu",
+          state_slug: "terengganu",
+          names: { en: "Besut", ms: "Besut" },
+          status: "coming_soon",
+          district: "Besut",
+          coordinates: null,
+          center_lat: null,
+          center_lng: null,
+          aliases: ["Jerteh"],
+          postcodes: [],
+          sort_order: 4,
+        },
+      ],
+      categories: [
+        {
+          id: "coffee_tea",
+          names: { en: "Coffee & Tea", ms: "Kopi & Teh", zh: "咖啡茶饮" },
+          name: { en: "Coffee & Tea", bm: "Kopi & Teh", zh: "咖啡茶饮" },
+          icon: "coffee",
+          accent_color: "#FF6500",
+          sort_order: 1,
+          active: true,
+          is_active: true,
+        },
+        {
+          id: "restaurants_local_eats",
+          names: { en: "Restaurants & Local Eats", ms: "Restoran & Makanan Lokal", zh: "餐厅与本地美食" },
+          icon: "utensils",
+          accent_color: "#003D2B",
+          sort_order: 2,
+          active: false,
+          is_active: false,
+        },
+        {
+          id: "other_businesses",
+          names: { en: "Other Businesses", ms: "Perniagaan Lain", zh: "其他商户" },
+          icon: "store",
+          accent_color: "#475569",
+          sort_order: 10,
+          active: true,
+          is_active: true,
+        },
+      ],
+      free_plan_offer: {
+        verified: true,
+        enabled: true,
+        plan_name: "Niaga Free",
+        monthly_fee_sen: 0,
+        max_active_outlets: 1,
+        includes_product_management: true,
+        includes_cashier: true,
+        includes_direct_ordering: true,
+        commission_rate_pct: 0,
+      },
+      compatibility: {
+        town_ids: {
+          batu_pahat: { town_id: "batu_pahat", postal_parent_id: null },
+          kampung_raja_phg: { town_id: null, postal_parent_id: "pahang_cameron_highlands" },
+          kampung_raja_trg: { town_id: null, postal_parent_id: "terengganu_besut" },
+          cheras_kl: { town_id: null, postal_parent_id: "kuala_lumpur" },
+          kepong: { town_id: null, postal_parent_id: "kuala_lumpur" },
+          bangsar: { town_id: null, postal_parent_id: "kuala_lumpur" },
+        },
+        category_ids: {
+          "coffee-tea": "coffee_tea",
+          "local-eats": "restaurants_local_eats",
+          "other-businesses": "other_businesses",
+        },
+      },
+      next_cursor: null,
+    };
+
+    const snap = normalizeMarketplaceConfig(authPayload, {
+      source: "niaga_live",
+      etag: '"strong-etag-1"',
+    });
+
+    // Exact authoritative town count — zero obsolete starter/baseline towns merged
+    assert.equal(snap.towns.length, 4);
+    assert.equal(snap.towns.some((t) => t.id === "cheras_kl"), false);
+    assert.equal(snap.towns.some((t) => t.id === "bangsar"), false);
+    assert.equal(snap.towns.some((t) => t.id === "kepong"), false);
+
+    // Null coordinates preserved honestly — NEVER restored from BASELINE_MALAYSIA_TOWNS
+    const bp = snap.towns.find((t) => t.id === "batu_pahat")!;
+    assert.equal(bp.center_lat, null);
+    assert.equal(bp.center_lng, null);
+    assert.equal(bp.district, "Batu Pahat");
+    assert.deepEqual(bp.aliases, ["BP", "Bandar Penggaram"]);
+    assert.deepEqual(bp.postcodes, ["83000", "83009", "83050"]);
+
+    // Missing zh falls back cleanly to en
+    const kl = snap.towns.find((t) => t.id === "kuala_lumpur")!;
+    assert.equal(kl.name.zh, "Kuala Lumpur");
+    assert.equal(kl.center_lat, 3.139);
+    assert.equal(kl.center_lng, 101.6869);
+
+    // Empty postcodes array preserved without restoring baseline postcodes
+    const besut = snap.towns.find((t) => t.id === "terengganu_besut")!;
+    assert.deepEqual(besut.postcodes, []);
+
+    // Verified Free Plan offer includes_direct_ordering parsed & validated
+    assert.equal(snap.free_plan_offer?.verified, true);
+    assert.equal(snap.free_plan_offer?.includes_direct_ordering, true);
+    assert.equal(
+      parseVerifiedFreePlanOffer({
+        free_plan_offer: { ...authPayload.free_plan_offer, includes_direct_ordering: "yes" },
+      }),
+      null
+    );
+
+    // Search supports aliases, district, and verified postcodes; geolocation skips null coordinates safely
+    assert.equal(searchMalaysiaTowns(snap.towns, "Bandar Penggaram")[0]?.town.id, "batu_pahat");
+    assert.equal(searchMalaysiaTowns(snap.towns, "Brinchang")[0]?.town.id, "pahang_cameron_highlands");
+    assert.equal(searchMalaysiaTowns(snap.towns, "83009")[0]?.town.id, "batu_pahat");
+    const nearest = findNearestMalaysiaTown(snap.towns, 3.14, 101.69);
+    assert.equal(nearest?.town.id, "kuala_lumpur");
+
+    // All 5 postal-parent starter IDs resolve cleanly to postal_parent (never active destinations)
+    const expectedParents: Record<string, string> = {
+      kampung_raja_phg: "pahang_cameron_highlands",
+      kampung_raja_trg: "terengganu_besut",
+      cheras_kl: "kuala_lumpur",
+      kepong: "kuala_lumpur",
+      bangsar: "kuala_lumpur",
+    };
+    for (const [starterId, expectedParent] of Object.entries(expectedParents)) {
+      assert.equal(isPostalParentOnlyTownId(starterId, snap.compatibility), true);
+      const sel = resolveTownSelection(starterId, snap.towns, snap.compatibility);
+      assert.equal(sel.kind, "postal_parent");
+      if (sel.kind === "postal_parent") {
+        assert.equal(sel.postalParentId, expectedParent);
+        assert.equal(sel.postalParentTown?.id, expectedParent);
+      }
+    }
+    assert.equal(
+      matchPostalParentByQuery("孟沙", snap.towns, snap.compatibility)?.starterId,
+      "bangsar"
+    );
+
+    // Category compatibility prefers marketplace_category_id & compatibility.category_ids
+    // and NEVER reactivates disabled categories
+    const mappedCoffee = mapNiagaMerchantOutlet(
+      {
+        merchant_id: "m_muu",
+        outlet_id: "out_muu",
+        merchant_name: "MUU TEA",
+        outlet_name: "Batu Pahat",
+        town_id: "batu_pahat",
+        category: "other",
+        marketplace_category_id: "coffee_tea",
+        description: null,
+        logo_url: null,
+        cover_image_url: null,
+        address: { display_address: "BP", latitude: null, longitude: null },
+        is_open: true,
+        accepting_inquiries: true,
+        next_open_at: null,
+        operating_hours: [],
+        fulfillment_modes: ["self_pickup"],
+        delivery: null,
+        contact_channels: { whatsapp: "60123456789", phone: null },
+        catalog_version: "cat_1",
+        updated_at: "2026-12-03T00:00:00Z",
+      },
+      snap.categories,
+      {
+        compatibilityCategoryIds: snap.compatibility?.category_ids,
+        allCategories: snap.all_categories,
+      }
+    );
+    assert.equal(mappedCoffee.merchant.category_id, "coffee_tea");
+
+    // Disabled restaurants_local_eats (via legacy local-eats) is NOT reactivated
+    assert.equal(
+      resolveMarketplaceCategoryId("local-eats", snap.categories, {
+        compatibilityCategoryIds: snap.compatibility?.category_ids,
+        allCategories: snap.all_categories,
+      }),
+      "other_businesses"
+    );
+    assert.equal(
+      resolveCategoryFilterId("coffee-tea", snap.categories, snap.compatibility?.category_ids),
+      "coffee_tea"
+    );
+    assert.equal(
+      resolveCategoryFilterId("local-eats", snap.categories, snap.compatibility?.category_ids),
+      null
+    );
+
+    // EN / BM / ZH postal-parent and Free Plan direct ordering copy present
+    for (const locale of ["en", "bm", "zh"] as const) {
+      const nw = DICTIONARIES[locale].nationwide;
+      assert.ok(nw.freePlanDirectOrdering.length > 0);
+      assert.ok(nw.postalParentBadge.length > 0);
+      assert.ok(nw.postalParentBody("Bangsar", "Kuala Lumpur").length > 0);
+    }
+  });
+
+  it("validates complete cursor pagination, rejects version drift / partial snapshots, and blocks postal-parent server town validation", async () => {
+    // 1. Multi-page full cursor scan with consistent version stitches all towns cleanly
+    const versionA = "a".repeat(64);
+    const stitched = await fetchCompleteMarketplaceConfig(async (p) => {
+      if (!p?.cursor) {
+        return {
+          status: 200,
+          etag: '"page-1"',
+          config: {
+            version: versionA,
+            states: [{ id: "johor", slug: "johor" }],
+            towns: [{ id: "batu_pahat", state_id: "johor", status: "active" }],
+            categories: [{ id: "coffee_tea", active: true }],
+            next_cursor: "cur_page_2",
+          },
+        };
+      }
+      return {
+        status: 200,
+        etag: '"page-2"',
+        config: {
+          version: versionA,
+          states: [{ id: "johor", slug: "johor" }],
+          towns: [{ id: "yong_peng", state_id: "johor", status: "coming_soon" }],
+          categories: [{ id: "coffee_tea", active: true }],
+          next_cursor: null,
+        },
+      };
+    });
+    assert.equal(stitched.status, 200);
+    if (stitched.status === 200 && "config" in stitched) {
+      assert.equal(stitched.config.towns?.length, 2);
+      assert.equal(stitched.config.next_cursor, null);
+    }
+
+    // 2. Version mismatch mid-scan aborts with 409 and never activates partial data
+    const drift = await fetchCompleteMarketplaceConfig(async (p) => {
+      if (!p?.cursor) {
+        return {
+          status: 200,
+          etag: '"p1"',
+          config: {
+            version: versionA,
+            towns: [{ id: "batu_pahat", state_id: "johor", status: "active" }],
+            next_cursor: "cur_2",
+          },
+        };
+      }
+      return {
+        status: 200,
+        etag: '"p2"',
+        config: {
+          version: "b".repeat(64),
+          towns: [{ id: "yong_peng", state_id: "johor", status: "coming_soon" }],
+          next_cursor: null,
+        },
+      };
+    });
+    assert.equal(drift.status, 409);
+
+    // 3. Invalid/empty upstream response NEVER overwrites a valid cached authoritative snapshot
+    assert.equal(
+      validateAuthoritativeMarketplacePayload({ version: versionA, towns: [], next_cursor: null }).valid,
+      false
+    );
+    assert.equal(
+      validateAuthoritativeMarketplacePayload({
+        version: versionA,
+        towns: [{ id: "batu_pahat" }],
+        next_cursor: "cur_incomplete",
+      }).valid,
+      false
+    );
+
+    const mgr = new MarketplaceConfigManager();
+    const t0 = 1_770_000_000_000;
+    const goodSnap = await mgr.resolveConfig({
+      nowMs: t0,
+      fetchConfig: async () => ({
+        status: 200,
+        etag: '"good-v1"',
+        config: {
+          version: versionA,
+          states: [{ id: "johor", slug: "johor" }],
+          towns: [{ id: "batu_pahat", state_id: "johor", status: "active" }],
+          categories: [{ id: "coffee_tea", active: true }],
+          next_cursor: null,
+        },
+      }),
+    });
+    assert.equal(goodSnap.towns.length, 1);
+
+    const afterCorrupt = await mgr.resolveConfig({
+      nowMs: t0 + MARKETPLACE_CONFIG_REFRESH_MS + 1_000,
+      fetchConfig: async () => ({
+        status: 200,
+        etag: '"bad-empty"',
+        config: {
+          version: "c".repeat(64),
+          states: [{ id: "johor", slug: "johor" }],
+          towns: [],
+          categories: [],
+          next_cursor: null,
+        },
+      }),
+    });
+    // Cached good snapshot preserved intact!
+    assert.equal(afterCorrupt.config_version, versionA);
+    assert.equal(afterCorrupt.towns.length, 1);
+
+    // 4. Server town validator rejects postal-parent-only starter IDs instead of silently converting them
+    const postalCheck = await resolveAuthoritativeTown("bangsar", {
+      getTownsFromConfig: async () => goodSnap.towns,
+      getCompatibility: async () => ({
+        town_ids: {
+          bangsar: { town_id: null, postal_parent_id: "kuala_lumpur" },
+        },
+        category_ids: {},
+      }),
+    });
+    assert.equal(postalCheck.valid, false);
+    assert.equal(postalCheck.postalParentId, "kuala_lumpur");
+
+    // 5. Legacy persisted schema v1 (missing schema_version) bypasses stale If-None-Match so
+    //    it automatically upgrades to schema v2 on first request without getting stuck on 304
+    const upgradeMgr = new MarketplaceConfigManager();
+    let observedUpgradeIfNoneMatch: string | undefined = "SENTINEL";
+    let savedSchemaVersion: number | undefined;
+    const upgraded = await upgradeMgr.resolveConfig({
+      nowMs: t0,
+      loadPersisted: async () => ({
+        ...goodSnap,
+        schema_version: 1,
+        etag: '"legacy-etag-v1"',
+        last_validated_at: new Date(t0 - 1_000).toISOString(),
+      }),
+      fetchConfig: async (p) => {
+        observedUpgradeIfNoneMatch = p?.ifNoneMatch;
+        return {
+          status: 200,
+          etag: '"legacy-etag-v1"',
+          config: {
+            version: versionA,
+            states: [{ id: "johor", slug: "johor" }],
+            towns: [{ id: "batu_pahat", state_id: "johor", status: "active" }],
+            categories: [{ id: "coffee_tea", active: true }],
+            next_cursor: null,
+          },
+        };
+      },
+      savePersisted: async (s) => {
+        savedSchemaVersion = s.schema_version;
+      },
+    });
+    assert.equal(observedUpgradeIfNoneMatch, undefined);
+    assert.equal(upgraded.schema_version, 2);
+    assert.equal(savedSchemaVersion, 2);
   });
 });

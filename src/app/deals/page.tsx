@@ -15,6 +15,7 @@ export default async function DealsPage() {
       categories={catalog.categories}
       dealProducts={dealProducts}
       merchantCards={catalog.merchantCards}
+      initialCompatibility={catalog.compatibility ?? null}
       initialLiveSyncError={catalog.liveSyncError}
     />
   );

@@ -3,7 +3,8 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { getCatalogData, getOutletCatalog } from "@/lib/catalog";
 import { getMarketplaceConfig } from "@/lib/marketplace-config";
 import { normalizeTownId } from "@/lib/pricing";
-import type { MerchantOutletCard, ProductWithOutlet, Town } from "@/types/hitown";
+import { isPostalParentOnlyTownId } from "@/lib/town-compatibility";
+import type { MarketplaceCompatibility, MerchantOutletCard, ProductWithOutlet, Town } from "@/types/hitown";
 
 // ============================================================================
 // 1. Strict Auth Redirect Guard (Same-Origin + Explicit Internal Allowlist)
@@ -164,6 +165,7 @@ const VALID_TOWN_SLUG_REGEX = /^[a-z0-9_]{2,60}$/;
 
 export interface TownValidationDeps {
   getTownsFromConfig?: () => Promise<Town[]>;
+  getCompatibility?: () => Promise<MarketplaceCompatibility | null | undefined>;
   serviceClient?: SupabaseClient | null;
 }
 
@@ -171,6 +173,7 @@ export interface AuthoritativeTownResult {
   valid: boolean;
   townId: string | null;
   town?: Town;
+  postalParentId?: string | null;
   error?: string;
 }
 
@@ -179,6 +182,8 @@ export interface AuthoritativeTownResult {
  * configuration (`getMarketplaceConfig()`) AND `public.towns`.
  *
  * - Never relies solely on a static hardcoded list (supports towns added later in HT-M01).
+ * - Rejects postal-parent-only starter references (`kampung_raja_phg`, `kampung_raja_trg`,
+ *   `cheras_kl`, `kepong`, `bangsar`) as new active destinations instead of silently converting them.
  * - If a town is authoritative in marketplace config but missing from `public.towns`,
  *   upserts it dynamically via `service_role` so PostgreSQL FKs succeed cleanly.
  * - Never silently remaps unknown/fabricated town IDs to `batu_pahat`.
@@ -196,9 +201,16 @@ export async function resolveAuthoritativeTown(
     return { valid: false, townId: null, error: `Invalid town ID format: ${normalized}` };
   }
 
-  const townsFromConfig = deps?.getTownsFromConfig
-    ? await deps.getTownsFromConfig()
-    : (await getMarketplaceConfig()).towns;
+  let townsFromConfig: Town[];
+  let compatibility: MarketplaceCompatibility | null | undefined;
+  if (deps?.getTownsFromConfig) {
+    townsFromConfig = await deps.getTownsFromConfig();
+    compatibility = deps.getCompatibility ? await deps.getCompatibility() : null;
+  } else {
+    const config = await getMarketplaceConfig();
+    townsFromConfig = config.towns;
+    compatibility = config.compatibility;
+  }
 
   const configMatch = townsFromConfig.find(
     (t) => normalizeTownId(t.id) === normalized
@@ -237,6 +249,17 @@ export async function resolveAuthoritativeTown(
       }
     }
     return { valid: true, townId: normalized, town: configMatch };
+  }
+
+  // Never silently convert postal-parent-only starter references into active marketplace destinations
+  if (isPostalParentOnlyTownId(normalized, compatibility)) {
+    const parentId = compatibility?.town_ids?.[normalized]?.postal_parent_id ?? null;
+    return {
+      valid: false,
+      townId: null,
+      postalParentId: parentId,
+      error: `Postal-parent-only starter reference requires explicit town selection: ${normalized}`,
+    };
   }
 
   // Fallback check: town may already exist directly in `public.towns`

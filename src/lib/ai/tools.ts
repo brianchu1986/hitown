@@ -8,8 +8,10 @@ import { tool } from "@openai/agents";
 import { z } from "zod";
 import { searchMalaysiaTowns } from "@/data/malaysia-locations";
 import { getCatalogData, getOutletCatalog } from "@/lib/catalog";
+import { resolveCategoryFilterId } from "@/lib/marketplace-categories";
 import { getMarketplaceConfig } from "@/lib/marketplace-config";
 import { normalizeTownId } from "@/lib/pricing";
+import { matchPostalParentByQuery, resolveTownSelection } from "@/lib/town-compatibility";
 import type {
   Category,
   FulfillmentMode,
@@ -295,14 +297,50 @@ export function createDiscoveryTools(params: {
       }
       recordConfigMeta(observed, config.towns, config.categories);
 
+      const postalParentMatch =
+        matchPostalParentByQuery(input.town_id || defaultTownId, config.towns, config.compatibility) ??
+        (() => {
+          const sel = resolveTownSelection(
+            input.town_id || defaultTownId,
+            config.towns,
+            config.compatibility
+          );
+          return sel.kind === "postal_parent" ? sel : null;
+        })();
+
+      if (postalParentMatch) {
+        observed.lastResolvedTownId = postalParentMatch.starterId;
+        observed.lastResolvedTownStatus = "coming_soon";
+        return JSON.stringify({
+          town_id: postalParentMatch.starterId,
+          town_name: postalParentMatch.starterName,
+          town_status: "postal_parent_only",
+          postal_parent_id: postalParentMatch.postalParentId,
+          postal_parent_name: postalParentMatch.postalParentTown?.name ?? null,
+          catalog_unavailable: false,
+          total_matching: 0,
+          merchants: [],
+          note: "This locality is a postal-parent reference only and is not an active Hi!Town marketplace destination. Ask the user to choose a valid town.",
+        });
+      }
+
       const resolvedTown = resolveTownQuery(input.town_id, config.towns, defaultTownId);
       const effectiveTownId = resolvedTown
         ? normalizeTownId(resolvedTown.id)
         : normalizeTownId(input.town_id || defaultTownId);
 
+      const resolvedCategoryFilter =
+        input.category_id && input.category_id !== "all"
+          ? resolveCategoryFilterId(
+              input.category_id,
+              config.categories,
+              config.compatibility?.category_ids
+            ) ?? input.category_id
+          : undefined;
+
       const catalog = await repo.getCatalogData({
         townId: effectiveTownId,
-        categoryId: input.category_id && input.category_id !== "all" ? input.category_id : undefined,
+        categoryId: resolvedCategoryFilter,
         fulfillmentMode: input.fulfillment_mode as FulfillmentMode | undefined,
         limit: 50,
       });
@@ -482,14 +520,50 @@ export function createDiscoveryTools(params: {
       }
       recordConfigMeta(observed, config.towns, config.categories);
 
+      const postalParentMatch =
+        matchPostalParentByQuery(input.town_id || defaultTownId, config.towns, config.compatibility) ??
+        (() => {
+          const sel = resolveTownSelection(
+            input.town_id || defaultTownId,
+            config.towns,
+            config.compatibility
+          );
+          return sel.kind === "postal_parent" ? sel : null;
+        })();
+
+      if (postalParentMatch) {
+        observed.lastResolvedTownId = postalParentMatch.starterId;
+        observed.lastResolvedTownStatus = "coming_soon";
+        return JSON.stringify({
+          town_id: postalParentMatch.starterId,
+          town_name: postalParentMatch.starterName,
+          town_status: "postal_parent_only",
+          postal_parent_id: postalParentMatch.postalParentId,
+          postal_parent_name: postalParentMatch.postalParentTown?.name ?? null,
+          catalog_unavailable: false,
+          total_matching: 0,
+          products: [],
+          note: "This locality is a postal-parent reference only and is not an active Hi!Town marketplace destination. Ask the user to choose a valid town.",
+        });
+      }
+
       const resolvedTown = resolveTownQuery(input.town_id, config.towns, defaultTownId);
       const effectiveTownId = resolvedTown
         ? normalizeTownId(resolvedTown.id)
         : normalizeTownId(input.town_id || defaultTownId);
 
+      const resolvedCategoryFilter =
+        input.category_id && input.category_id !== "all"
+          ? resolveCategoryFilterId(
+              input.category_id,
+              config.categories,
+              config.compatibility?.category_ids
+            ) ?? input.category_id
+          : undefined;
+
       const catalog = await repo.getCatalogData({
         townId: effectiveTownId,
-        categoryId: input.category_id && input.category_id !== "all" ? input.category_id : undefined,
+        categoryId: resolvedCategoryFilter,
         limit: 50,
       });
 
@@ -758,7 +832,14 @@ export function createDiscoveryTools(params: {
       }
       recordConfigMeta(observed, config.towns, config.categories);
 
-      const resolved = resolveTownQuery(input.town_query, config.towns, defaultTownId);
+      const postalParentMatch = matchPostalParentByQuery(
+        input.town_query || defaultTownId,
+        config.towns,
+        config.compatibility
+      );
+      const resolved = postalParentMatch
+        ? null
+        : resolveTownQuery(input.town_query, config.towns, defaultTownId);
       const activeTowns = config.towns
         .filter((t) => t.status === "active")
         .slice(0, 12)
@@ -778,6 +859,16 @@ export function createDiscoveryTools(params: {
               state: resolved.state,
               status: resolved.status,
               is_active: resolved.status === "active",
+            }
+          : postalParentMatch
+          ? {
+              id: postalParentMatch.starterId,
+              name: postalParentMatch.starterName,
+              status: "postal_parent_only",
+              is_active: false,
+              postal_parent_id: postalParentMatch.postalParentId,
+              postal_parent_name: postalParentMatch.postalParentTown?.name ?? null,
+              note: "Postal-parent locality only; please select an official Hi!Town destination.",
             }
           : null,
         active_towns: activeTowns,

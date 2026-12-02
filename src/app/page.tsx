@@ -16,6 +16,7 @@ export default async function HomePage() {
       merchantCards={catalog.merchantCards}
       products={catalog.products}
       freePlanOffer={catalog.freePlanOffer}
+      compatibility={catalog.compatibility ?? null}
       source={catalog.source}
       initialLiveSyncError={catalog.liveSyncError}
     />

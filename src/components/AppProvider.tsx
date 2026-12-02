@@ -75,6 +75,7 @@ import type {
   Locale,
   LocalGuestInquirySummary,
   MalaysiaState,
+  MarketplaceCompatibility,
   MarketplaceFreePlanOffer,
   Merchant,
   MerchantOutletCard,
@@ -113,6 +114,7 @@ interface MarketplaceMetaPatch {
   towns?: Town[];
   categories?: Category[];
   freePlanOffer?: MarketplaceFreePlanOffer | null;
+  compatibility?: MarketplaceCompatibility | null;
 }
 
 export interface LiveTownCatalogCache {
@@ -147,6 +149,7 @@ interface AppContextValue {
   towns: Town[];
   categories: Category[];
   freePlanOffer: MarketplaceFreePlanOffer | null;
+  compatibility: MarketplaceCompatibility | null;
   syncMarketplaceMeta: (patch: MarketplaceMetaPatch) => void;
   liveTownCatalog: LiveTownCatalogCache | null;
   syncLiveTownCatalog: (patch: {
@@ -284,6 +287,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [towns, setTowns] = useState<Town[]>(BASELINE_MALAYSIA_TOWNS);
   const [categories, setCategories] = useState<Category[]>(DEFAULT_MARKETPLACE_CATEGORIES);
   const [freePlanOffer, setFreePlanOffer] = useState<MarketplaceFreePlanOffer | null>(null);
+  const [compatibility, setCompatibility] = useState<MarketplaceCompatibility | null>(null);
   const [townPickerOpen, setTownPickerOpen] = useState(false);
 
   const [cart, setCart] = useState<RequestCart | null>(null);
@@ -475,6 +479,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
         if ("free_plan_offer" in data) {
           setFreePlanOffer(data.free_plan_offer ?? null);
+        }
+        if ("compatibility" in data) {
+          setCompatibility(data.compatibility ?? null);
         }
       })
       .catch(() => {
@@ -1391,6 +1398,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
     if (patch.freePlanOffer !== undefined) {
       setFreePlanOffer(patch.freePlanOffer);
+    }
+    if (patch.compatibility !== undefined) {
+      setCompatibility(patch.compatibility);
     }
   }, []);
 
@@ -2419,6 +2429,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       towns,
       categories,
       freePlanOffer,
+      compatibility,
       syncMarketplaceMeta,
       liveTownCatalog,
       syncLiveTownCatalog,
@@ -2490,6 +2501,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       towns,
       categories,
       freePlanOffer,
+      compatibility,
       syncMarketplaceMeta,
       liveTownCatalog,
       syncLiveTownCatalog,
@@ -2568,6 +2580,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         onClose={closeTownPicker}
         states={states}
         towns={towns}
+        compatibility={compatibility}
         currentTownId={townId}
         recentTownIds={recentTownIds}
         locale={locale}

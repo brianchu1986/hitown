@@ -9,6 +9,7 @@ import {
   normalizeCategorySlug,
 } from "@/lib/marketplace-categories";
 import {
+  fetchCompleteMarketplaceConfig,
   fetchGatewayMarketplaceConfig,
   isLiveMode,
   type GatewayMarketplaceConfigResult,
@@ -20,15 +21,18 @@ import type {
   Category,
   LocalizedText,
   MalaysiaState,
+  MarketplaceCompatibility,
   MarketplaceConfigSnapshot,
   MarketplaceFreePlanOffer,
   Town,
+  TownCompatibilityEntry,
   TownStatus,
 } from "@/types/hitown";
 
 export const MARKETPLACE_CONFIG_REFRESH_MS = 5 * 60 * 1000; // 5 minutes
 export const MARKETPLACE_CONFIG_MAX_STALE_MS = 15 * 60 * 1000; // 15 minutes
 export const MARKETPLACE_CONFIG_SYNC_KEY = "marketplace_config";
+export const MARKETPLACE_CONFIG_SCHEMA_VERSION = 2;
 
 /**
  * Explicit production switch enforcing authoritative Niaga AI marketplace configuration.
@@ -182,6 +186,13 @@ export function parseVerifiedFreePlanOffer(
     return null;
   }
 
+  if (
+    candidate.includes_direct_ordering !== undefined &&
+    typeof candidate.includes_direct_ordering !== "boolean"
+  ) {
+    return null;
+  }
+
   return {
     verified: true,
     plan_name: planName,
@@ -189,16 +200,113 @@ export function parseVerifiedFreePlanOffer(
     max_active_outlets: candidate.max_active_outlets,
     includes_product_management: candidate.includes_product_management,
     includes_cashier: candidate.includes_cashier,
+    ...(typeof candidate.includes_direct_ordering === "boolean"
+      ? { includes_direct_ordering: candidate.includes_direct_ordering }
+      : {}),
     commission_rate_pct: 0,
     summary: candidate.summary ? parseLocalizedText(candidate.summary, "") : undefined,
   };
 }
 
+function parseCompatibility(
+  raw: unknown
+): MarketplaceCompatibility | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  const townIds: Record<string, TownCompatibilityEntry> = {};
+  const categoryIds: Record<string, string> = {};
+
+  if (obj.town_ids && typeof obj.town_ids === "object" && !Array.isArray(obj.town_ids)) {
+    for (const [rawKey, rawVal] of Object.entries(obj.town_ids as Record<string, unknown>)) {
+      const key = normalizeTownId(rawKey);
+      if (!key || !rawVal || typeof rawVal !== "object" || Array.isArray(rawVal)) continue;
+      const entry = rawVal as Record<string, unknown>;
+      const mappedTownId =
+        typeof entry.town_id === "string" && entry.town_id.trim()
+          ? normalizeTownId(entry.town_id)
+          : null;
+      const mappedParentId =
+        typeof entry.postal_parent_id === "string" && entry.postal_parent_id.trim()
+          ? normalizeTownId(entry.postal_parent_id)
+          : null;
+      townIds[key] = {
+        town_id: mappedTownId,
+        postal_parent_id: mappedParentId,
+      };
+    }
+  }
+
+  if (
+    obj.category_ids &&
+    typeof obj.category_ids === "object" &&
+    !Array.isArray(obj.category_ids)
+  ) {
+    for (const [rawKey, rawVal] of Object.entries(obj.category_ids as Record<string, unknown>)) {
+      const key = normalizeCategorySlug(rawKey);
+      const val = typeof rawVal === "string" ? normalizeCategorySlug(rawVal) : "";
+      if (key && val) {
+        categoryIds[key] = val;
+      }
+    }
+  }
+
+  if (Object.keys(townIds).length === 0 && Object.keys(categoryIds).length === 0) {
+    return null;
+  }
+  return { town_ids: townIds, category_ids: categoryIds };
+}
+
+/**
+ * Validates that an upstream Niaga AI marketplace configuration payload is complete
+ * and structurally valid before activating or persisting it over an existing snapshot.
+ */
+export function validateAuthoritativeMarketplacePayload(
+  payload: NiagaMarketplaceConfigResponse
+): { valid: true } | { valid: false; reason: string } {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return { valid: false, reason: "Payload must be a JSON object." };
+  }
+
+  if (payload.next_cursor !== null && payload.next_cursor !== undefined) {
+    return {
+      valid: false,
+      reason: "Partial marketplace configuration page cannot be activated before full scan.",
+    };
+  }
+
+  if (!Array.isArray(payload.towns) || payload.towns.length === 0) {
+    return { valid: false, reason: "Authoritative marketplace configuration has no towns." };
+  }
+
+  const validTownCount = payload.towns.filter((rawTown) => {
+    if (!rawTown || typeof rawTown !== "object" || Array.isArray(rawTown)) return false;
+    const rawId =
+      (typeof rawTown.id === "string" && rawTown.id.trim()) ||
+      (typeof rawTown.town_id === "string" && rawTown.town_id.trim()) ||
+      "";
+    return rawId.length > 0;
+  }).length;
+
+  if (validTownCount === 0) {
+    return { valid: false, reason: "Authoritative marketplace configuration towns are malformed." };
+  }
+
+  if (payload.states !== undefined && (!Array.isArray(payload.states) || payload.states.length === 0)) {
+    return { valid: false, reason: "Authoritative marketplace configuration states are empty." };
+  }
+
+  return { valid: true };
+}
+
 /**
  * Normalizes a Niaga AI `GET /v1/hitown/marketplace-config` payload into Hi!Town's
- * nationwide states, towns, and authoritative dynamic marketplace categories.
+ * nationwide states, towns, authoritative dynamic marketplace categories, and compatibility maps.
  *
  * - Always preserves all 13 Malaysian states + 3 Federal Territories.
+ * - When authoritative `payload.towns` is present, builds the town list EXCLUSIVELY from
+ *   Niaga AI's payload (NEVER merging obsolete starter/baseline towns or inventing coordinates).
  * - Live town status (`active`, `coming_soon`, `suspended`) ALWAYS overrides starter baseline status.
  * - Authoritative `categories` (including empty `[]` or fully deactivated registries) NEVER
  *   silently restore default categories. Both active and deactivated records are tracked in
@@ -234,17 +342,23 @@ export function normalizeMarketplaceConfig(
         (typeof rawState.code === "string" && rawState.code) ||
         (typeof rawState.state_code === "string" && rawState.state_code) ||
         "";
-      const existing = findStateByCodeOrSlug(
-        codeRaw || (typeof rawState.slug === "string" ? rawState.slug : undefined),
-        MALAYSIA_STATES
-      );
+      const slugRaw =
+        (typeof rawState.slug === "string" && rawState.slug) ||
+        (typeof rawState.id === "string" && rawState.id) ||
+        undefined;
+      const existing = findStateByCodeOrSlug(codeRaw || slugRaw, MALAYSIA_STATES);
       if (existing) {
         const current = statesMap.get(existing.code) || { ...existing };
+        const rawStateName = rawState.name ?? rawState.names;
         statesMap.set(existing.code, {
           ...current,
-          name: rawState.name
-            ? parseLocalizedText(rawState.name, current.name.en)
+          name: rawStateName
+            ? parseLocalizedText(rawStateName, current.name.en)
             : current.name,
+          is_federal_territory:
+            typeof rawState.federal_territory === "boolean"
+              ? rawState.federal_territory
+              : current.is_federal_territory,
           sort_order:
             typeof rawState.sort_order === "number" ? rawState.sort_order : current.sort_order,
         });
@@ -253,13 +367,20 @@ export function normalizeMarketplaceConfig(
   }
   const states = Array.from(statesMap.values()).sort((a, b) => a.sort_order - b.sort_order);
 
-  // 2. Towns: merge starter Malaysian towns with authoritative Niaga AI statuses & new towns
+  // 2. Towns:
+  // When authoritative `payload.towns` is supplied, construct exclusively from upstream towns
+  // (NEVER pre-seeding obsolete baseline towns and NEVER restoring unverified baseline coordinates).
+  const baselineById = new Map<string, Town>(
+    BASELINE_MALAYSIA_TOWNS.map((t) => [normalizeTownId(t.id), t])
+  );
   const townsMap = new Map<string, Town>(
-    BASELINE_MALAYSIA_TOWNS.map((t) => [normalizeTownId(t.id), { ...t }])
+    Array.isArray(payload.towns) && authoritative
+      ? []
+      : BASELINE_MALAYSIA_TOWNS.map((t) => [normalizeTownId(t.id), { ...t }])
   );
 
   if (Array.isArray(payload.towns)) {
-    let dynamicOrder = BASELINE_MALAYSIA_TOWNS.length + 1;
+    let dynamicOrder = authoritative ? 1 : BASELINE_MALAYSIA_TOWNS.length + 1;
     for (const rawTown of payload.towns) {
       if (!rawTown || typeof rawTown !== "object") continue;
       const rawId =
@@ -268,18 +389,19 @@ export function normalizeMarketplaceConfig(
         "";
       if (!rawId.trim()) continue;
       const townId = normalizeTownId(rawId);
-      const baseline = townsMap.get(townId);
+      const baseline = baselineById.get(townId);
 
       const stateObj =
         findStateByCodeOrSlug(
           (typeof rawTown.state_code === "string" && rawTown.state_code) ||
+            (typeof rawTown.state_id === "string" && rawTown.state_id) ||
             (typeof rawTown.state_slug === "string" && rawTown.state_slug) ||
             (typeof rawTown.state === "string" && rawTown.state) ||
             baseline?.state_code,
           states
         ) || states[0];
 
-      const status = normalizeTownStatus(rawTown, baseline?.status ?? "coming_soon");
+      const status = normalizeTownStatus(rawTown, authoritative ? "coming_soon" : baseline?.status ?? "coming_soon");
       const fallbackName =
         baseline?.name.en ||
         townId
@@ -288,29 +410,67 @@ export function normalizeMarketplaceConfig(
           .join(" ");
 
       const postcodes = Array.isArray(rawTown.postcodes)
-        ? rawTown.postcodes
-            .filter((p): p is string => typeof p === "string" && /^\d{5}$/.test(p.trim()))
-            .map((p) => p.trim())
+        ? Array.from(
+            new Set(
+              rawTown.postcodes
+                .filter((p): p is string => typeof p === "string" && /^\d{5}$/.test(p.trim()))
+                .map((p) => p.trim())
+            )
+          )
+        : authoritative
+        ? []
         : baseline?.postcodes;
 
-      const centerLat =
-        typeof rawTown.center_lat === "number"
-          ? rawTown.center_lat
-          : typeof rawTown.latitude === "number"
-          ? rawTown.latitude
-          : baseline?.center_lat;
+      const rawCoords =
+        rawTown.coordinates && typeof rawTown.coordinates === "object" && !Array.isArray(rawTown.coordinates)
+          ? (rawTown.coordinates as Record<string, unknown>)
+          : null;
 
-      const centerLng =
-        typeof rawTown.center_lng === "number"
-          ? rawTown.center_lng
-          : typeof rawTown.longitude === "number"
-          ? rawTown.longitude
-          : baseline?.center_lng;
+      let centerLat: number | null | undefined;
+      let centerLng: number | null | undefined;
+      if (typeof rawTown.center_lat === "number" && Number.isFinite(rawTown.center_lat)) {
+        centerLat = rawTown.center_lat;
+      } else if (typeof rawTown.latitude === "number" && Number.isFinite(rawTown.latitude)) {
+        centerLat = rawTown.latitude;
+      } else if (rawCoords && typeof rawCoords.latitude === "number" && Number.isFinite(rawCoords.latitude)) {
+        centerLat = rawCoords.latitude;
+      } else if (authoritative || rawTown.center_lat === null || rawTown.coordinates === null) {
+        centerLat = null;
+      } else {
+        centerLat = baseline?.center_lat;
+      }
+
+      if (typeof rawTown.center_lng === "number" && Number.isFinite(rawTown.center_lng)) {
+        centerLng = rawTown.center_lng;
+      } else if (typeof rawTown.longitude === "number" && Number.isFinite(rawTown.longitude)) {
+        centerLng = rawTown.longitude;
+      } else if (rawCoords && typeof rawCoords.longitude === "number" && Number.isFinite(rawCoords.longitude)) {
+        centerLng = rawCoords.longitude;
+      } else if (authoritative || rawTown.center_lng === null || rawTown.coordinates === null) {
+        centerLng = null;
+      } else {
+        centerLng = baseline?.center_lng;
+      }
+
+      const rawTownName = rawTown.name ?? rawTown.names;
+      const district =
+        typeof rawTown.district === "string" && rawTown.district.trim()
+          ? rawTown.district.trim()
+          : null;
+      const aliases = Array.isArray(rawTown.aliases)
+        ? Array.from(
+            new Set(
+              rawTown.aliases
+                .filter((a): a is string => typeof a === "string" && a.trim().length > 0)
+                .map((a) => a.trim())
+            )
+          )
+        : [];
 
       townsMap.set(townId, {
         id: townId,
-        name: rawTown.name
-          ? parseLocalizedText(rawTown.name, fallbackName)
+        name: rawTownName
+          ? parseLocalizedText(rawTownName, fallbackName)
           : baseline?.name || parseLocalizedText(fallbackName, fallbackName),
         state:
           (typeof rawTown.state === "string" && rawTown.state.trim()) ||
@@ -323,7 +483,11 @@ export function normalizeMarketplaceConfig(
         sort_order:
           typeof rawTown.sort_order === "number"
             ? rawTown.sort_order
+            : authoritative
+            ? dynamicOrder++
             : baseline?.sort_order ?? dynamicOrder++,
+        district,
+        aliases,
         postcodes,
         center_lat: centerLat,
         center_lng: centerLng,
@@ -334,7 +498,8 @@ export function normalizeMarketplaceConfig(
   const towns = Array.from(townsMap.values()).sort((a, b) => {
     if (a.status === "active" && b.status !== "active") return -1;
     if (b.status === "active" && a.status !== "active") return 1;
-    return a.sort_order - b.sort_order;
+    if (a.sort_order !== b.sort_order) return a.sort_order - b.sort_order;
+    return a.name.en.localeCompare(b.name.en);
   });
 
   // 3. Authoritative Dynamic Marketplace Business Categories:
@@ -344,7 +509,7 @@ export function normalizeMarketplaceConfig(
   let activeCategories: Category[];
 
   if (Array.isArray(payload.categories)) {
-    const baselineById = new Map<string, Category>(
+    const baselineCatById = new Map<string, Category>(
       DEFAULT_MARKETPLACE_CATEGORIES.map((c) => [c.id, c])
     );
     const deduped = new Map<string, Category>();
@@ -361,19 +526,21 @@ export function normalizeMarketplaceConfig(
       const isActive =
         typeof rawCat.is_active === "boolean"
           ? rawCat.is_active
+          : typeof rawCat.active === "boolean"
+          ? rawCat.active
           : typeof rawCat.status === "string"
           ? rawCat.status.toLowerCase() === "active"
           : true;
 
-      const baseline = baselineById.get(id);
+      const baseline = baselineCatById.get(id) || baselineCatById.get(id.replace(/_/g, "-"));
       const fallbackLabel =
         baseline?.name.en ||
         id
-          .split("-")
+          .split(/[_-]+/)
           .map((w) => (w ? w[0].toUpperCase() + w.slice(1) : ""))
           .join(" ");
 
-      const rawLabel = rawCat.labels ?? rawCat.name;
+      const rawLabel = rawCat.labels ?? rawCat.name ?? rawCat.names;
       const iconRaw =
         (typeof rawCat.icon_key === "string" && rawCat.icon_key.trim()) ||
         (typeof rawCat.icon === "string" && rawCat.icon.trim()) ||
@@ -404,6 +571,7 @@ export function normalizeMarketplaceConfig(
   }
 
   return {
+    schema_version: MARKETPLACE_CONFIG_SCHEMA_VERSION,
     config_version: configVersion,
     source: options.source,
     authoritative,
@@ -417,6 +585,7 @@ export function normalizeMarketplaceConfig(
     categories: activeCategories,
     all_categories: allCategories,
     free_plan_offer: parseVerifiedFreePlanOffer(payload),
+    compatibility: parseCompatibility(payload.compatibility),
   };
 }
 
@@ -576,9 +745,13 @@ export class MarketplaceConfigManager {
             };
             this.lastAuthoritativeValidatedAtMs = validatedMs;
 
-            // If still within fresh refresh window, reuse persisted snapshot immediately
-            // while keeping its ORIGINAL last_validated_at (never resetting to nowMs!)
+            // If still within fresh refresh window AND persisted schema matches current version,
+            // reuse persisted snapshot immediately while keeping its ORIGINAL last_validated_at.
+            // If persisted schema_version is older, fall through to force a fresh 200 normalization.
+            const schemaCurrent =
+              persisted.schema_version === MARKETPLACE_CONFIG_SCHEMA_VERSION;
             if (
+              schemaCurrent &&
               !forceRefresh &&
               nowMs >= validatedMs &&
               nowMs - validatedMs < MARKETPLACE_CONFIG_REFRESH_MS
@@ -605,12 +778,19 @@ export class MarketplaceConfigManager {
     }
 
     const fetcher = options?.fetchConfig ?? fetchGatewayMarketplaceConfig;
+    const cachedRef = this.lastAuthoritativeSnapshot ?? this.snapshot;
+    // Omit If-None-Match when upgrading from an older persisted schema version so upstream
+    // returns a fresh 200 payload for full re-normalization instead of 304 on stale schema.
     const etagCandidate =
-      this.lastAuthoritativeSnapshot?.etag ?? this.snapshot?.etag ?? undefined;
+      cachedRef?.schema_version === MARKETPLACE_CONFIG_SCHEMA_VERSION
+        ? cachedRef.etag ?? undefined
+        : undefined;
 
-    // 3. Revalidate against Niaga AI via hitown-edge-gateway
+    // 3. Revalidate against Niaga AI via hitown-edge-gateway (full snapshot with safe cursor scan)
     try {
-      const res = await fetcher({ ifNoneMatch: etagCandidate });
+      const res = await fetchCompleteMarketplaceConfig(fetcher, {
+        ifNoneMatch: etagCandidate,
+      });
 
       if (res.status === 304) {
         const base = this.lastAuthoritativeSnapshot ?? this.snapshot;
@@ -645,34 +825,44 @@ export class MarketplaceConfigManager {
       }
 
       if (res.status === 200 && "config" in res) {
-        const normalized = normalizeMarketplaceConfig(res.config, {
-          etag: res.etag,
-          source: "niaga_live",
-          authoritative: true,
-          nowIso,
-          lastValidatedAtIso: nowIso,
-        });
-        this.snapshot = normalized;
-        this.lastValidatedAtMs = nowMs;
-        this.lastAuthoritativeSnapshot = normalized;
-        this.lastAuthoritativeValidatedAtMs = nowMs;
+        const validation = validateAuthoritativeMarketplacePayload(res.config);
+        if (!validation.valid) {
+          console.error(
+            JSON.stringify({
+              event: "marketplace_config_invalid_payload",
+              reason: validation.reason,
+            })
+          );
+        } else {
+          const normalized = normalizeMarketplaceConfig(res.config, {
+            etag: res.etag,
+            source: "niaga_live",
+            authoritative: true,
+            nowIso,
+            lastValidatedAtIso: nowIso,
+          });
+          this.snapshot = normalized;
+          this.lastValidatedAtMs = nowMs;
+          this.lastAuthoritativeSnapshot = normalized;
+          this.lastAuthoritativeValidatedAtMs = nowMs;
 
-        if (savePersisted) {
-          try {
-            await savePersisted(normalized);
-          } catch (err) {
-            console.error(
-              JSON.stringify({
-                event: "marketplace_config_persist_failed",
-                message: err instanceof Error ? err.message : "unknown",
-              })
-            );
+          if (savePersisted) {
+            try {
+              await savePersisted(normalized);
+            } catch (err) {
+              console.error(
+                JSON.stringify({
+                  event: "marketplace_config_persist_failed",
+                  message: err instanceof Error ? err.message : "unknown",
+                })
+              );
+            }
           }
+          return normalized;
         }
-        return normalized;
       }
 
-      // 404 / 501 / transient 5xx / 429 fall through to cache/expiry handling below
+      // 404 / 501 / transient 5xx / 429 / invalid payload fall through to cache/expiry handling below
     } catch {
       // Network error falls through to cache/expiry handling below
     }
@@ -766,6 +956,10 @@ export function parsePersistedSyncStateRow(row: {
   });
 
   return {
+    schema_version:
+      typeof meta.schema_version === "number" && Number.isInteger(meta.schema_version)
+        ? meta.schema_version
+        : 1,
     config_version:
       typeof meta.config_version === "string" ? meta.config_version : "supabase_cached",
     source: "supabase_cache",
@@ -784,6 +978,7 @@ export function parsePersistedSyncStateRow(row: {
     categories: activeCategories,
     all_categories: allCategories,
     free_plan_offer: verifiedOffer,
+    compatibility: parseCompatibility(meta.compatibility),
   };
 }
 
@@ -833,6 +1028,7 @@ export function createSupabaseMarketplaceConfigAdapter(): MarketplaceConfigPersi
           last_status: "succeeded",
           error_message: null,
           metadata: {
+            schema_version: MARKETPLACE_CONFIG_SCHEMA_VERSION,
             config_version: snapshot.config_version,
             etag: snapshot.etag,
             updated_at: snapshot.updated_at,
@@ -843,6 +1039,7 @@ export function createSupabaseMarketplaceConfigAdapter(): MarketplaceConfigPersi
             categories: snapshot.categories,
             all_categories: snapshot.all_categories ?? snapshot.categories,
             free_plan_offer: snapshot.free_plan_offer ?? null,
+            compatibility: snapshot.compatibility ?? null,
           },
         },
         { onConflict: "sync_key" }
@@ -906,7 +1103,7 @@ export function createSupabaseMarketplaceConfigAdapter(): MarketplaceConfigPersi
         }
       }
 
-      // 3. Non-destructively upsert towns into `public.towns` (preserving FKs & lifecycle status)
+      // 3. Non-destructively upsert towns into `public.towns` in bounded chunks (preserving FKs & lifecycle status)
       const townRows = snapshot.towns.map((t) => ({
         id: t.id,
         name_en: t.name.en,
@@ -924,13 +1121,55 @@ export function createSupabaseMarketplaceConfigAdapter(): MarketplaceConfigPersi
         sort_order: t.sort_order,
         config_version: snapshot.config_version,
       }));
-      if (townRows.length > 0) {
-        const townRes = await supabase.from("towns").upsert(townRows, { onConflict: "id" });
+      const CHUNK_SIZE = 100;
+      for (let i = 0; i < townRows.length; i += CHUNK_SIZE) {
+        const chunk = townRows.slice(i, i + CHUNK_SIZE);
+        const townRes = await supabase.from("towns").upsert(chunk, { onConflict: "id" });
         if (townRes.error) {
           throw new MarketplaceConfigPersistenceError(
             `Failed to upsert towns: ${townRes.error.message}`,
             townRes.error.code
           );
+        }
+      }
+
+      // Mark any historical non-authoritative starter rows (e.g. postal-parent-only IDs)
+      // as suspended/inactive WITHOUT deleting them so all historical foreign keys remain intact.
+      if (snapshot.authoritative && snapshot.towns.length > 0) {
+        const authoritativeTownIds = new Set(snapshot.towns.map((t) => normalizeTownId(t.id)));
+        const existingTownsRes = await supabase
+          .from("towns")
+          .select("id, status, is_active, is_coming_soon");
+        if (existingTownsRes.error) {
+          throw new MarketplaceConfigPersistenceError(
+            `Failed to read existing towns for non-destructive sync: ${existingTownsRes.error.message}`,
+            existingTownsRes.error.code
+          );
+        }
+        const legacyIdsToRetire = (existingTownsRes.data || [])
+          .filter(
+            (row) =>
+              !authoritativeTownIds.has(normalizeTownId(String(row.id))) &&
+              (row.status !== "suspended" || row.is_active !== false || row.is_coming_soon !== false)
+          )
+          .map((row) => String(row.id));
+
+        if (legacyIdsToRetire.length > 0) {
+          const retireRes = await supabase
+            .from("towns")
+            .update({
+              status: "suspended",
+              is_active: false,
+              is_coming_soon: false,
+              config_version: snapshot.config_version,
+            })
+            .in("id", legacyIdsToRetire);
+          if (retireRes.error) {
+            throw new MarketplaceConfigPersistenceError(
+              `Failed to retire non-authoritative starter towns: ${retireRes.error.message}`,
+              retireRes.error.code
+            );
+          }
         }
       }
     },

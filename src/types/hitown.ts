@@ -100,9 +100,11 @@ export interface Town {
   is_active: boolean;
   is_coming_soon: boolean;
   sort_order: number;
+  district?: string | null;
+  aliases?: string[];
   postcodes?: string[];
-  center_lat?: number;
-  center_lng?: number;
+  center_lat?: number | null;
+  center_lng?: number | null;
 }
 
 export interface Category {
@@ -121,11 +123,23 @@ export interface MarketplaceFreePlanOffer {
   max_active_outlets: number;
   includes_product_management: boolean;
   includes_cashier: boolean;
+  includes_direct_ordering?: boolean;
   commission_rate_pct: 0;
   summary?: LocalizedText;
 }
 
+export interface TownCompatibilityEntry {
+  town_id: string | null;
+  postal_parent_id: string | null;
+}
+
+export interface MarketplaceCompatibility {
+  town_ids: Record<string, TownCompatibilityEntry>;
+  category_ids: Record<string, string>;
+}
+
 export interface MarketplaceConfigSnapshot {
+  schema_version?: number;
   config_version: string;
   source: "niaga_live" | "supabase_cache" | "authoritative_expired" | "baseline_fallback";
   authoritative: boolean;
@@ -139,6 +153,7 @@ export interface MarketplaceConfigSnapshot {
   /** Full authoritative category registry including deactivated categories (for FK-safe sync) */
   all_categories?: Category[];
   free_plan_offer?: MarketplaceFreePlanOffer | null;
+  compatibility?: MarketplaceCompatibility | null;
 }
 
 export interface ContactChannels {

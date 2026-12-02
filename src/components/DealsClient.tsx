@@ -24,9 +24,11 @@ import { hasDistinctOutletName } from "@/lib/catalog-freshness";
 import { formatMYR, pickLocalized } from "@/lib/i18n";
 import { buildBecomeMerchantHref, resolveKnownTown } from "@/lib/merchant-onboarding";
 import { normalizeTownId } from "@/lib/pricing";
+import { resolveTownSelection } from "@/lib/town-compatibility";
 import type {
   Category,
   MalaysiaState,
+  MarketplaceCompatibility,
   Merchant,
   MerchantOutletCard,
   Outlet,
@@ -40,6 +42,7 @@ interface DealsClientProps {
   categories: Category[];
   dealProducts: ProductWithOutlet[];
   merchantCards: MerchantOutletCard[];
+  initialCompatibility?: MarketplaceCompatibility | null;
   initialLiveSyncError?: string;
 }
 
@@ -49,12 +52,14 @@ export function DealsClient({
   categories: initialCategories,
   dealProducts: initialDealProducts,
   merchantCards: initialMerchantCards,
+  initialCompatibility,
   initialLiveSyncError,
 }: DealsClientProps) {
   const {
     locale,
     townId,
     towns: appTowns,
+    compatibility: appCompatibility,
     syncMarketplaceMeta,
     expireLiveTownCatalog,
     t,
@@ -84,16 +89,27 @@ export function DealsClient({
       states: initialStates,
       towns: initialTowns,
       categories: initialCategories,
+      compatibility: initialCompatibility,
     });
-  }, [initialStates, initialTowns, initialCategories, syncMarketplaceMeta]);
+  }, [initialStates, initialTowns, initialCategories, initialCompatibility, syncMarketplaceMeta]);
 
   const effectiveTowns = towns.length > 0 ? towns : appTowns;
   const effectiveCategories = categories;
+  const effectiveCompatibility = initialCompatibility ?? appCompatibility;
 
   const normalizedTownId = normalizeTownId(townId);
-  const activeTown = resolveKnownTown(normalizedTownId, effectiveTowns);
+  const townSelection = resolveTownSelection(
+    normalizedTownId,
+    effectiveTowns,
+    effectiveCompatibility
+  );
+  const postalParentContext = townSelection.kind === "postal_parent" ? townSelection : null;
+  const activeTown =
+    townSelection.kind === "canonical"
+      ? townSelection.town
+      : resolveKnownTown(normalizedTownId, effectiveTowns);
   const activeTownName = pickLocalized(activeTown.name, locale);
-  const isTownActive = activeTown.status === "active";
+  const isTownActive = !postalParentContext && activeTown.status === "active";
 
   // Automatically fetch/clear deals whenever selected town changes
   useEffect(() => {
@@ -242,7 +258,7 @@ export function DealsClient({
         </section>
 
         {!isTownActive ? (
-          <TownStatusCard town={activeTown} />
+          <TownStatusCard town={activeTown} postalParentContext={postalParentContext} />
         ) : (
           <section className="space-y-3.5">
             {/* Dynamic Category Filter Chips for Deals */}

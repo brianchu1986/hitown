@@ -351,7 +351,15 @@ export interface Dictionary {
     freePlanOutletsLabel: (count: number) => string;
     freePlanProductMgmt: string;
     freePlanCashier: string;
+    freePlanDirectOrdering: string;
     freePlanCommissionLabel: string;
+    postalParentBadge: string;
+    postalParentTitle: (localityName: string) => string;
+    postalParentBody: (localityName: string, parentName: string) => string;
+    postalParentSelectParentCta: (parentName: string) => string;
+    postalParentMerchantNotice: (localityName: string, parentName: string) => string;
+    aliasMatchedLabel: (alias: string) => string;
+    districtMatchedLabel: (district: string) => string;
   };
   personalization: {
     save: string;
@@ -1003,11 +1011,21 @@ const en: Dictionary = {
       `${townName} is currently paused for live shopping. Merchants can still register or prepare their catalog in Niaga AI.`,
     freePlanBadge: "Verified Niaga AI Starter Offer",
     freePlanTitle: "Start on Niaga AI Free Plan",
-    freePlanRm0Label: "Free registration (RM0 entry)",
-    freePlanOutletsLabel: (count) => `${count} active outlet included`,
-    freePlanProductMgmt: "Product & catalog management in Niaga AI",
-    freePlanCashier: "Receive customer inquiries in Niaga AI Cashier",
-    freePlanCommissionLabel: "0% Hi!Town marketplace transaction commission",
+    freePlanRm0Label: "RM0/month starter plan",
+    freePlanOutletsLabel: (count) => `${count} active ${count === 1 ? "outlet" : "outlets"} included`,
+    freePlanProductMgmt: "Product management in Niaga AI",
+    freePlanCashier: "Cashier for customer inquiries in Niaga AI",
+    freePlanDirectOrdering: "Direct ordering with customers",
+    freePlanCommissionLabel: "0% Hi!Town marketplace commission",
+    postalParentBadge: "Postal locality",
+    postalParentTitle: (localityName) => `${localityName} requires a town selection`,
+    postalParentBody: (localityName, parentName) =>
+      `${localityName} is a postal locality under ${parentName}, not a separate Hi!Town marketplace destination. Choose ${parentName} or pick another Malaysian town to continue.`,
+    postalParentSelectParentCta: (parentName) => `Select ${parentName}`,
+    postalParentMerchantNotice: (localityName, parentName) =>
+      `${localityName} is a postal locality under ${parentName}. Select an official Hi!Town town (such as ${parentName}) before registering your outlet.`,
+    aliasMatchedLabel: (alias) => `Also known as ${alias}`,
+    districtMatchedLabel: (district) => `District: ${district}`,
   },
   personalization: {
     save: "Save",
@@ -1800,11 +1818,21 @@ const bm: Dictionary = {
       `${townName} dijeda sementara untuk belian langsung. Peniaga masih boleh mendaftar atau menyediakan katalog di Niaga AI.`,
     freePlanBadge: "Tawaran Permulaan Niaga AI Disahkan",
     freePlanTitle: "Mula dengan Pelan Percuma Niaga AI",
-    freePlanRm0Label: "Pendaftaran percuma (permulaan RM0)",
+    freePlanRm0Label: "Pelan permulaan RM0/bulan",
     freePlanOutletsLabel: (count) => `Termasuk ${count} cawangan aktif`,
-    freePlanProductMgmt: "Pengurusan produk & katalog dalam Niaga AI",
-    freePlanCashier: "Terima permintaan pelanggan dalam Niaga AI Cashier",
-    freePlanCommissionLabel: "0% komisen transaksi pasaran Hi!Town",
+    freePlanProductMgmt: "Pengurusan produk dalam Niaga AI",
+    freePlanCashier: "Cashier untuk permintaan pelanggan dalam Niaga AI",
+    freePlanDirectOrdering: "Pesanan terus bersama pelanggan",
+    freePlanCommissionLabel: "0% komisen pasaran Hi!Town",
+    postalParentBadge: "Lokaliti pos",
+    postalParentTitle: (localityName) => `${localityName} memerlukan pemilihan bandar`,
+    postalParentBody: (localityName, parentName) =>
+      `${localityName} ialah lokaliti pos di bawah ${parentName}, bukan destinasi pasaran Hi!Town berasingan. Pilih ${parentName} atau pilih bandar Malaysia lain untuk meneruskan.`,
+    postalParentSelectParentCta: (parentName) => `Pilih ${parentName}`,
+    postalParentMerchantNotice: (localityName, parentName) =>
+      `${localityName} ialah lokaliti pos di bawah ${parentName}. Sila pilih bandar rasmi Hi!Town (seperti ${parentName}) sebelum mendaftar cawangan anda.`,
+    aliasMatchedLabel: (alias) => `Juga dikenali sebagai ${alias}`,
+    districtMatchedLabel: (district) => `Daerah: ${district}`,
   },
   personalization: {
     save: "Simpan",
@@ -2565,11 +2593,21 @@ const zh: Dictionary = {
       `${townName} 目前暂时停止开放浏览。商家仍可在 Niaga AI 中注册或准备商品目录。`,
     freePlanBadge: "已验证 Niaga AI 入门方案",
     freePlanTitle: "免费体验 Niaga AI 入门方案",
-    freePlanRm0Label: "免费注册（RM0 起步）",
+    freePlanRm0Label: "RM0/月免费入门方案",
     freePlanOutletsLabel: (count) => `包含 ${count} 家活跃门店`,
-    freePlanProductMgmt: "在 Niaga AI 统一管理商品与菜单",
-    freePlanCashier: "在 Niaga AI Cashier 接收顾客咨询单",
-    freePlanCommissionLabel: "Hi!Town 平台 0% 交易抽成",
+    freePlanProductMgmt: "在 Niaga AI 统一管理商品",
+    freePlanCashier: "在 Niaga AI Cashier 处理顾客咨询单",
+    freePlanDirectOrdering: "支持与顾客直接接单",
+    freePlanCommissionLabel: "Hi!Town 平台 0% 佣金",
+    postalParentBadge: "邮区地名",
+    postalParentTitle: (localityName) => `请为「${localityName}」选择正式小镇`,
+    postalParentBody: (localityName, parentName) =>
+      `${localityName} 属于 ${parentName} 的邮区范围，并非独立的 Hi!Town 开放站点。请选择 ${parentName} 或切换至其他马来西亚小镇继续浏览。`,
+    postalParentSelectParentCta: (parentName) => `选择 ${parentName}`,
+    postalParentMerchantNotice: (localityName, parentName) =>
+      `${localityName} 属于 ${parentName} 的邮区范围。请先选择正式的 Hi!Town 小镇（如 ${parentName}）再前往商家注册。`,
+    aliasMatchedLabel: (alias) => `别名：${alias}`,
+    districtMatchedLabel: (district) => `县区：${district}`,
   },
   personalization: {
     save: "收藏",

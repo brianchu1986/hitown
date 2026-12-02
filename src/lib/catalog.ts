@@ -10,7 +10,9 @@ import {
 import { findStateByCodeOrSlug, MALAYSIA_STATES } from "@/data/malaysia-locations";
 import {
   DEFAULT_MARKETPLACE_CATEGORIES,
+  resolveCategoryFilterId,
   resolveMarketplaceCategoryId,
+  type ResolveCategoryOptions,
 } from "@/lib/marketplace-categories";
 import { getMarketplaceConfig } from "@/lib/marketplace-config";
 import {
@@ -35,6 +37,7 @@ import type {
   FulfillmentMode,
   LocalizedText,
   MalaysiaState,
+  MarketplaceCompatibility,
   MarketplaceConfigSnapshot,
   MarketplaceFreePlanOffer,
   Merchant,
@@ -411,9 +414,18 @@ function formatOperatingHoursSummary(hours: NiagaOperatingHour[]): string {
 
 export function mapNiagaMerchantOutlet(
   raw: NiagaMerchantOutlet,
-  activeCategories: Category[] = DEFAULT_MARKETPLACE_CATEGORIES
+  activeCategories: Category[] = DEFAULT_MARKETPLACE_CATEGORIES,
+  categoryOptions?: ResolveCategoryOptions
 ): DiscoveryPageItem {
-  const categoryId = resolveMarketplaceCategoryId(raw.category, activeCategories);
+  const authoritativeCategoryInput =
+    typeof raw.marketplace_category_id === "string" && raw.marketplace_category_id.trim()
+      ? raw.marketplace_category_id
+      : raw.category;
+  const categoryId = resolveMarketplaceCategoryId(
+    authoritativeCategoryInput,
+    activeCategories,
+    categoryOptions
+  );
   const desc = raw.description || "";
   const coverUrl = raw.cover_image_url || raw.logo_url || "/images/demo/roti-bakar-shop.jpg";
 
@@ -706,7 +718,8 @@ async function purgeOutletCatalogInSupabase(outletId: string, nowIso: string): P
 async function syncLiveOutletCatalog(
   merchant: Merchant,
   outlet: Outlet,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  config?: MarketplaceConfigSnapshot
 ): Promise<CachedCatalogSnapshot | null> {
   const existing = catalogCache.getValidSnapshot(merchant.id, outlet.id, nowMs);
   // If we already have a fresh snapshot for the exact same catalog_version within 5m, reuse
@@ -743,11 +756,24 @@ async function syncLiveOutletCatalog(
         return { status: 409, error_code: "TEMPORARILY_UNAVAILABLE" };
       }
 
+      const resolvedMerchantCategoryId =
+        typeof res.page.marketplace_category_id === "string" &&
+        res.page.marketplace_category_id.trim()
+          ? resolveMarketplaceCategoryId(
+              res.page.marketplace_category_id,
+              config?.categories ?? DEFAULT_MARKETPLACE_CATEGORIES,
+              {
+                compatibilityCategoryIds: config?.compatibility?.category_ids,
+                allCategories: config?.all_categories,
+              }
+            )
+          : merchant.category_id;
+
       const mappedItems = mapNiagaCatalogItems({
         merchantId: res.page.merchant_id,
         outletId: res.page.outlet_id,
         townId: outlet.town_id,
-        merchantCategoryId: merchant.category_id,
+        merchantCategoryId: resolvedMerchantCategoryId,
         categories: res.page.categories,
         items: res.page.items,
       });
@@ -790,6 +816,7 @@ async function loadLiveCatalogSnapshot(
   configVersion: string;
   configSource: MarketplaceConfigSnapshot["source"];
   freePlanOffer: MarketplaceFreePlanOffer | null;
+  compatibility: MarketplaceCompatibility | null;
   merchants: Merchant[];
   outlets: Outlet[];
   products: Product[];
@@ -818,6 +845,7 @@ async function loadLiveCatalogSnapshot(
       configVersion: config.config_version,
       configSource: config.source,
       freePlanOffer: config.free_plan_offer ?? null,
+      compatibility: config.compatibility ?? null,
       merchants: [],
       outlets: [],
       products: [],
@@ -826,6 +854,11 @@ async function loadLiveCatalogSnapshot(
       liveSyncError: config.is_expired ? "TEMPORARILY_UNAVAILABLE" : undefined,
     };
   }
+
+  const categoryResolveOptions: ResolveCategoryOptions = {
+    compatibilityCategoryIds: config.compatibility?.category_ids,
+    allCategories: config.all_categories,
+  };
 
   if (forceRefresh || discoveryCache.needsRefresh(normalizedTown, nowMs)) {
     try {
@@ -837,7 +870,9 @@ async function loadLiveCatalogSnapshot(
             throw new Error(res.code);
           }
           return {
-            items: res.page.data.map((raw) => mapNiagaMerchantOutlet(raw, config.categories)),
+            items: res.page.data.map((raw) =>
+              mapNiagaMerchantOutlet(raw, config.categories, categoryResolveOptions)
+            ),
             next_cursor: res.page.next_cursor,
           };
         },
@@ -862,12 +897,16 @@ async function loadLiveCatalogSnapshot(
     ...f.merchant,
     category_id: activeCategoryIds.has(f.merchant.category_id)
       ? f.merchant.category_id
-      : resolveMarketplaceCategoryId(f.merchant.category_id, config.categories),
+      : resolveMarketplaceCategoryId(
+          f.merchant.category_id,
+          config.categories,
+          categoryResolveOptions
+        ),
   }));
   const outlets = fresh.map((f) => f.outlet);
 
   const catalogSnapshots = await Promise.all(
-    fresh.map(({ merchant, outlet }) => syncLiveOutletCatalog(merchant, outlet, nowMs))
+    fresh.map(({ merchant, outlet }) => syncLiveOutletCatalog(merchant, outlet, nowMs, config))
   );
   const products = catalogSnapshots.flatMap((snap) => (snap ? snap.products : []));
 
@@ -879,6 +918,7 @@ async function loadLiveCatalogSnapshot(
     configVersion: config.config_version,
     configSource: config.source,
     freePlanOffer: config.free_plan_offer ?? null,
+    compatibility: config.compatibility ?? null,
     merchants,
     outlets,
     products,
@@ -901,6 +941,7 @@ interface CatalogSnapshot {
   configVersion: string;
   configSource: MarketplaceConfigSnapshot["source"];
   freePlanOffer: MarketplaceFreePlanOffer | null;
+  compatibility?: MarketplaceCompatibility | null;
   merchants: Merchant[];
   outlets: Outlet[];
   products: Product[];
@@ -1146,8 +1187,15 @@ export async function getCatalogData(filters?: {
 }) {
   const townId = normalizeTownId(filters?.townId || "batu_pahat");
   const snapshot = await loadCatalogSnapshot(townId, Boolean(filters?.forceRefresh));
-  const categoryId =
+  const rawCategoryId =
     filters?.categoryId && filters.categoryId !== "all" ? filters.categoryId : undefined;
+  const categoryId = rawCategoryId
+    ? resolveCategoryFilterId(
+        rawCategoryId,
+        snapshot.categories,
+        snapshot.compatibility?.category_ids
+      ) ?? rawCategoryId
+    : undefined;
   const fulfillmentMode = filters?.fulfillmentMode;
   const q = filters?.query?.trim().toLowerCase();
   const discoveryLimit = discoveryCache.clampLimit(filters?.limit);
@@ -1248,6 +1296,7 @@ export async function getCatalogData(filters?: {
     configVersion: snapshot.configVersion,
     configSource: snapshot.configSource,
     freePlanOffer: snapshot.freePlanOffer,
+    compatibility: snapshot.compatibility ?? null,
     collections: snapshot.collections.filter((c) => normalizeTownId(c.town_id) === townId),
     merchantCards,
     products,
@@ -1286,7 +1335,7 @@ export async function getOutletCatalog(merchantId: string, outletId?: string) {
       return null;
     }
 
-    const catSnapshot = await syncLiveOutletCatalog(found.merchant, found.outlet);
+    const catSnapshot = await syncLiveOutletCatalog(found.merchant, found.outlet, Date.now(), config);
     if (!catSnapshot) {
       return null;
     }

@@ -170,17 +170,55 @@ export function normalizeCategorySlug(raw: string): string {
     .replace(/^-|-$/g, "");
 }
 
+export interface ResolveCategoryOptions {
+  compatibilityCategoryIds?: Record<string, string> | null;
+  allCategories?: Category[];
+}
+
+function findActiveCategoryMatch(
+  candidate: string,
+  activeById: Map<string, string>
+): string | undefined {
+  const cleaned = normalizeCategorySlug(candidate);
+  if (!cleaned) return undefined;
+  return (
+    activeById.get(cleaned) ||
+    activeById.get(cleaned.replace(/_/g, "-")) ||
+    activeById.get(cleaned.replace(/-/g, "_"))
+  );
+}
+
+function isExplicitlyDisabledCategory(
+  candidate: string,
+  allCategories?: Category[]
+): boolean {
+  if (!allCategories || allCategories.length === 0) return false;
+  const cleaned = normalizeCategorySlug(candidate);
+  if (!cleaned) return false;
+  const hyphen = cleaned.replace(/_/g, "-");
+  const underscore = cleaned.replace(/-/g, "_");
+  return allCategories.some((cat) => {
+    if (cat.is_active !== false) return false;
+    const id = cat.id.toLowerCase();
+    return id === cleaned || id === hyphen || id === underscore;
+  });
+}
+
 /**
  * Authoritative marketplace business category resolver (NO keyword guessing).
  *
- * 1. Matches exact active category ID from Niaga AI's dynamic marketplace config (including
- *    any newly added dynamic categories like `pet-care`, `automotive`, etc.).
- * 2. Matches exact hyphen/underscore canonical alias when a category uses either style.
- * 3. Falls back cleanly to `other-businesses` (never guesses based on business name or keywords).
+ * 1. Prefers explicit authoritative `compatibility.category_ids` mappings over legacy labels.
+ * 2. Matches exact active category ID from Niaga AI's dynamic marketplace config (including
+ *    any newly added dynamic categories like `pet_care`, `automotive`, etc.).
+ * 3. Never reactivates a category explicitly marked inactive in `allCategories`.
+ * 4. Matches exact hyphen/underscore canonical alias when a category uses either style.
+ * 5. Falls back cleanly to `other_businesses` / `other-businesses` (never guesses based on
+ *    business name or product menu sections).
  */
 export function resolveMarketplaceCategoryId(
   rawCategoryId: string | null | undefined,
-  activeCategories: Category[] = DEFAULT_MARKETPLACE_CATEGORIES
+  activeCategories: Category[] = DEFAULT_MARKETPLACE_CATEGORIES,
+  options?: ResolveCategoryOptions
 ): string {
   const usable = activeCategories.filter((c) => c.is_active !== false);
   const byId = new Map<string, string>();
@@ -190,25 +228,104 @@ export function resolveMarketplaceCategoryId(
     byId.set(cat.id.toLowerCase().replace(/-/g, "_"), cat.id);
   }
 
+  const fallbackId =
+    byId.get("other_businesses") ||
+    byId.get("other-businesses") ||
+    usable[usable.length - 1]?.id ||
+    "other-businesses";
+
   if (usable.length === 0) {
-    return rawCategoryId && rawCategoryId.trim()
-      ? normalizeCategorySlug(rawCategoryId) || "other-businesses"
-      : "other-businesses";
+    return fallbackId;
   }
 
   if (rawCategoryId && rawCategoryId.trim()) {
     const cleaned = normalizeCategorySlug(rawCategoryId);
-    const direct = byId.get(cleaned) || byId.get(cleaned.replace(/_/g, "-"));
+
+    // 1. Prefer explicit authoritative compatibility.category_ids mapping
+    const compatMap = options?.compatibilityCategoryIds;
+    if (compatMap && typeof compatMap === "object") {
+      const mapped =
+        compatMap[cleaned] ||
+        compatMap[cleaned.replace(/_/g, "-")] ||
+        compatMap[cleaned.replace(/-/g, "_")];
+      if (mapped && typeof mapped === "string") {
+        if (isExplicitlyDisabledCategory(mapped, options?.allCategories)) {
+          return fallbackId;
+        }
+        const matchedMapped = findActiveCategoryMatch(mapped, byId);
+        if (matchedMapped) return matchedMapped;
+      }
+    }
+
+    // 2. Never reactivate explicitly disabled authoritative categories
+    if (isExplicitlyDisabledCategory(cleaned, options?.allCategories)) {
+      return fallbackId;
+    }
+
+    // 3. Direct active category match
+    const direct = findActiveCategoryMatch(cleaned, byId);
     if (direct) return direct;
 
-    const aliased = CANONICAL_CATEGORY_ALIASES[cleaned] || CANONICAL_CATEGORY_ALIASES[cleaned.replace(/-/g, "_")];
+    // 4. Canonical legacy alias match (only if target is active)
+    const aliased =
+      CANONICAL_CATEGORY_ALIASES[cleaned] ||
+      CANONICAL_CATEGORY_ALIASES[cleaned.replace(/-/g, "_")];
     if (aliased) {
-      const resolvedAlias = byId.get(aliased) || byId.get(aliased.replace(/-/g, "_"));
+      if (isExplicitlyDisabledCategory(aliased, options?.allCategories)) {
+        return fallbackId;
+      }
+      const resolvedAlias = findActiveCategoryMatch(aliased, byId);
       if (resolvedAlias) return resolvedAlias;
     }
   }
 
-  return byId.get("other-businesses") || byId.get("other_businesses") || usable[usable.length - 1]?.id || "other-businesses";
+  return fallbackId;
+}
+
+/**
+ * Resolves a consumer category filter query (e.g. legacy `/explore?category=coffee-tea`
+ * or authoritative `/explore?category=coffee_tea`) to the canonical active category ID.
+ * Returns `null` if the category does not exist or is disabled (never coerces to "other").
+ */
+export function resolveCategoryFilterId(
+  rawCategoryId: string | null | undefined,
+  activeCategories: Category[],
+  compatibilityCategoryIds?: Record<string, string> | null
+): string | null {
+  if (!rawCategoryId || !rawCategoryId.trim()) return null;
+  const cleaned = normalizeCategorySlug(rawCategoryId);
+  if (!cleaned || cleaned === "all") return null;
+
+  const usable = activeCategories.filter((c) => c.is_active !== false);
+  const byId = new Map<string, string>();
+  for (const cat of usable) {
+    byId.set(cat.id.toLowerCase(), cat.id);
+    byId.set(cat.id.toLowerCase().replace(/_/g, "-"), cat.id);
+    byId.set(cat.id.toLowerCase().replace(/-/g, "_"), cat.id);
+  }
+
+  if (compatibilityCategoryIds && typeof compatibilityCategoryIds === "object") {
+    const mapped =
+      compatibilityCategoryIds[cleaned] ||
+      compatibilityCategoryIds[cleaned.replace(/_/g, "-")] ||
+      compatibilityCategoryIds[cleaned.replace(/-/g, "_")];
+    if (mapped) {
+      const matched = findActiveCategoryMatch(mapped, byId);
+      if (matched) return matched;
+    }
+  }
+
+  const direct = findActiveCategoryMatch(cleaned, byId);
+  if (direct) return direct;
+
+  const aliased =
+    CANONICAL_CATEGORY_ALIASES[cleaned] ||
+    CANONICAL_CATEGORY_ALIASES[cleaned.replace(/-/g, "_")];
+  if (aliased) {
+    return findActiveCategoryMatch(aliased, byId) ?? null;
+  }
+
+  return null;
 }
 
 export function isValidHexColor(color: string | null | undefined): color is string {

@@ -1063,6 +1063,7 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
             snapshot.updated_at,
             validatedAt,
             JSON.stringify({
+              schema_version: snapshot.schema_version,
               config_version: snapshot.config_version,
               etag: snapshot.etag,
               updated_at: snapshot.updated_at,
@@ -1073,6 +1074,7 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
               categories: snapshot.categories,
               all_categories: snapshot.all_categories ?? snapshot.categories,
               free_plan_offer: snapshot.free_plan_offer ?? null,
+              compatibility: snapshot.compatibility ?? null,
             }),
           ]
         );

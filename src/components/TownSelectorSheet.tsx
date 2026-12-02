@@ -19,14 +19,16 @@ import {
 } from "@/data/malaysia-locations";
 import { pickLocalized } from "@/lib/i18n";
 import { normalizeTownId } from "@/lib/pricing";
+import { matchPostalParentByQuery } from "@/lib/town-compatibility";
 import type { Dictionary } from "@/lib/i18n";
-import type { Locale, MalaysiaState, Town } from "@/types/hitown";
+import type { Locale, MalaysiaState, MarketplaceCompatibility, Town } from "@/types/hitown";
 
 interface TownSelectorSheetProps {
   open: boolean;
   onClose: () => void;
   states: MalaysiaState[];
   towns: Town[];
+  compatibility?: MarketplaceCompatibility | null;
   currentTownId: string;
   recentTownIds: string[];
   locale: Locale;
@@ -39,6 +41,7 @@ export function TownSelectorSheet({
   onClose,
   states,
   towns,
+  compatibility,
   currentTownId,
   recentTownIds,
   locale,
@@ -82,6 +85,11 @@ export function TownSelectorSheet({
   const searchResults = useMemo(
     () => (query.trim() ? searchMalaysiaTowns(towns, query, locale) : []),
     [towns, query, locale]
+  );
+
+  const postalParentHint = useMemo(
+    () => (query.trim() ? matchPostalParentByQuery(query, towns, compatibility) : null),
+    [query, towns, compatibility]
   );
 
   const stateGroups = useMemo(() => groupTownsByState(states, towns), [states, towns]);
@@ -216,7 +224,7 @@ export function TownSelectorSheet({
               <span>{locating ? t.nationwide.locatingCta : t.nationwide.useMyLocationCta}</span>
             </button>
             <span className="text-[11px] font-semibold text-[#667085]">
-              {states.length} · MY
+              {states.length} · {towns.length} MY
             </span>
           </div>
 
@@ -247,9 +255,43 @@ export function TownSelectorSheet({
         {/* Scrollable Content */}
         <div className="flex-1 overflow-y-auto px-5 py-4 pb-8 space-y-4">
           {query.trim() ? (
-            searchResults.length > 0 ? (
+            searchResults.length > 0 || postalParentHint ? (
               <div className="space-y-2">
-                {searchResults.map(({ town, matchedBy, matchedPostcode, isDuplicateName }) => {
+                {postalParentHint && (
+                  <div className="rounded-2xl bg-[#FFF7E8] border border-[#FF6500]/25 p-3.5 space-y-2">
+                    <div className="flex items-center gap-1.5">
+                      <span className="rounded-full bg-[#FFE7D6] px-2 py-0.5 text-[10px] font-extrabold text-[#D94E00]">
+                        {t.nationwide.postalParentBadge}
+                      </span>
+                      <span className="text-xs font-extrabold text-[#003D2B]">
+                        {pickLocalized(postalParentHint.starterName, locale)}
+                      </span>
+                    </div>
+                    <p className="text-xs text-[#667085] leading-relaxed">
+                      {t.nationwide.postalParentBody(
+                        pickLocalized(postalParentHint.starterName, locale),
+                        postalParentHint.postalParentTown
+                          ? pickLocalized(postalParentHint.postalParentTown.name, locale)
+                          : postalParentHint.postalParentId.replace(/_/g, " ")
+                      )}
+                    </p>
+                    {postalParentHint.postalParentTown && (
+                      <button
+                        type="button"
+                        onClick={() => handleChooseTown(postalParentHint.postalParentTown!.id)}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-[#003D2B] px-3 py-1.5 text-xs font-extrabold text-white hover:bg-[#002E20] transition-colors"
+                      >
+                        <MapPin className="h-3.5 w-3.5 text-[#FFC400]" />
+                        <span>
+                          {t.nationwide.postalParentSelectParentCta(
+                            pickLocalized(postalParentHint.postalParentTown.name, locale)
+                          )}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                )}
+                {searchResults.map(({ town, matchedBy, matchedPostcode, matchedAlias, isDuplicateName }) => {
                   const selected = normalizeTownId(town.id) === normalizedCurrent;
                   return (
                     <button
@@ -278,6 +320,10 @@ export function TownSelectorSheet({
                           {town.state}
                           {matchedBy === "postcode" && matchedPostcode
                             ? ` · ${t.nationwide.postcodeMatchedLabel(matchedPostcode)}`
+                            : matchedBy === "alias" && matchedAlias
+                            ? ` · ${t.nationwide.aliasMatchedLabel(matchedAlias)}`
+                            : matchedBy === "district" && town.district
+                            ? ` · ${t.nationwide.districtMatchedLabel(town.district)}`
                             : ""}
                         </p>
                       </div>

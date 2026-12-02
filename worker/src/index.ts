@@ -50,6 +50,7 @@ const INQUIRIES_PATH = /^\/v1\/hitown\/inquiries$/;
 const INQUIRY_STATUS_PATH = /^\/v1\/hitown\/inquiries\/([^/]+)\/status$/;
 const WEBHOOK_PATH = "/webhooks/niaga-ai/inquiry-status";
 
+const ALLOWED_QUERY_MARKETPLACE_CONFIG = new Set(["state", "limit", "cursor"]);
 const ALLOWED_QUERY_DISCOVERY = new Set(["town", "limit", "cursor"]);
 const ALLOWED_QUERY_CATALOG = new Set(["outlet_id", "limit", "cursor"]);
 const ALLOWED_QUERY_NONE = new Set<string>();
@@ -480,7 +481,9 @@ async function proxyToNiagaAI(
     );
 
     const responseHeaders = new Headers();
-    responseHeaders.set("Cache-Control", "no-store");
+    const upstreamCacheControl =
+      config.kind === "marketplace_config" ? upstreamRes.headers.get("Cache-Control") : null;
+    responseHeaders.set("Cache-Control", upstreamCacheControl || "no-store");
     responseHeaders.set("X-Request-Id", requestId);
 
     const contentType = upstreamRes.headers.get("Content-Type");
@@ -879,7 +882,7 @@ export default {
         env,
         {
           kind: "marketplace_config",
-          allowedQueryKeys: ALLOWED_QUERY_NONE,
+          allowedQueryKeys: ALLOWED_QUERY_MARKETPLACE_CONFIG,
           requireIdempotencyKey: false,
           hasBody: false,
           principalRateLimit: RATE_LIMITS.discoveryPerPrincipal,

@@ -38,10 +38,12 @@ import {
   computeExplorerSummary,
 } from "@/lib/personalization";
 import { normalizeTownId } from "@/lib/pricing";
+import { resolveTownSelection } from "@/lib/town-compatibility";
 import type {
   Category,
   EditorialCollection,
   MalaysiaState,
+  MarketplaceCompatibility,
   MarketplaceFreePlanOffer,
   Merchant,
   MerchantOutletCard,
@@ -58,6 +60,7 @@ interface HomeClientProps {
   merchantCards: MerchantOutletCard[];
   products: ProductWithOutlet[];
   freePlanOffer?: MarketplaceFreePlanOffer | null;
+  compatibility?: MarketplaceCompatibility | null;
   source?: "live" | "supabase" | "seed";
   initialLiveSyncError?: string;
 }
@@ -70,6 +73,7 @@ export function HomeClient({
   merchantCards: initialMerchantCards,
   products: initialProducts,
   freePlanOffer: initialFreePlanOffer,
+  compatibility: initialCompatibility,
   initialLiveSyncError,
 }: HomeClientProps) {
   const router = useRouter();
@@ -79,6 +83,7 @@ export function HomeClient({
     t,
     townId,
     towns: appTowns,
+    compatibility: appCompatibility,
     syncMarketplaceMeta,
     syncLiveTownCatalog,
     expireLiveTownCatalog,
@@ -114,15 +119,33 @@ export function HomeClient({
       towns: initialTowns,
       categories: initialCategories,
       freePlanOffer: initialFreePlanOffer,
+      compatibility: initialCompatibility,
     });
-  }, [initialStates, initialTowns, initialCategories, initialFreePlanOffer, syncMarketplaceMeta]);
+  }, [
+    initialStates,
+    initialTowns,
+    initialCategories,
+    initialFreePlanOffer,
+    initialCompatibility,
+    syncMarketplaceMeta,
+  ]);
 
   const effectiveTowns = towns.length > 0 ? towns : appTowns;
   const effectiveCategories = categories;
+  const effectiveCompatibility = initialCompatibility ?? appCompatibility;
 
   const normalizedTownId = normalizeTownId(townId);
-  const activeTown = resolveKnownTown(normalizedTownId, effectiveTowns);
-  const isTownActive = activeTown.status === "active";
+  const townSelection = resolveTownSelection(
+    normalizedTownId,
+    effectiveTowns,
+    effectiveCompatibility
+  );
+  const postalParentContext = townSelection.kind === "postal_parent" ? townSelection : null;
+  const activeTown =
+    townSelection.kind === "canonical"
+      ? townSelection.town
+      : resolveKnownTown(normalizedTownId, effectiveTowns);
+  const isTownActive = !postalParentContext && activeTown.status === "active";
 
   // Automatically load/revalidate catalog whenever the selected town changes
   useEffect(() => {
@@ -370,7 +393,7 @@ export function HomeClient({
 
         {!isTownActive ? (
           <>
-            <TownStatusCard town={activeTown} />
+            <TownStatusCard town={activeTown} postalParentContext={postalParentContext} />
             <AskHiTownAi
               activeTownId={activeTown.id}
               activeTownName={activeTownName}

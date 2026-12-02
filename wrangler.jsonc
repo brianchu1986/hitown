@@ -27,7 +27,7 @@
     "NEXT_PUBLIC_SUPABASE_URL": "https://fgbjokhxdhbrcdlxeuhw.supabase.co",
     "NEXT_PUBLIC_APP_URL": "https://hitown-pwa.brianchu1986.workers.dev",
     "HITOWN_WEBHOOKS_ENABLED": "false",
-    "HITOWN_REQUIRE_AUTHORITATIVE_CONFIG": "false",
+    "HITOWN_REQUIRE_AUTHORITATIVE_CONFIG": "true",
     "HITOWN_AI_ENABLED": "false",
     "AI_PROVIDER": "deepseek"
   }

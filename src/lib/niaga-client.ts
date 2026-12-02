@@ -75,6 +75,7 @@ export interface NiagaMerchantOutlet {
   outlet_name: string;
   town_id: string;
   category: string;
+  marketplace_category_id?: string | null;
   description: string | null;
   logo_url: string | null;
   cover_image_url: string | null;
@@ -104,6 +105,11 @@ export interface NiagaMarketplaceConfigResponse {
   categories?: Array<Record<string, unknown>>;
   free_plan_offer?: Record<string, unknown> | null;
   merchant_onboarding?: Record<string, unknown> | null;
+  compatibility?: {
+    town_ids?: Record<string, { town_id?: string | null; postal_parent_id?: string | null }>;
+    category_ids?: Record<string, string>;
+  } | null;
+  next_cursor?: string | null;
 }
 
 export interface NiagaCategory {
@@ -145,6 +151,7 @@ export interface NiagaCatalogPage {
   outlet_id: string;
   currency: "MYR";
   catalog_version: string;
+  marketplace_category_id?: string | null;
   categories: NiagaCategory[];
   items: NiagaCatalogItem[];
   next_cursor: string | null;
@@ -343,13 +350,21 @@ async function fetchWithTimeout(
 // ============================================================================
 
 export type GatewayMarketplaceConfigResult =
-  | { status: 200; config: NiagaMarketplaceConfigResponse; etag: string | null }
-  | { status: 304; etag: string | null }
+  | {
+      status: 200;
+      config: NiagaMarketplaceConfigResponse;
+      etag: string | null;
+      cacheControl?: string | null;
+    }
+  | { status: 304; etag: string | null; cacheControl?: string | null }
   | { status: 404 | 501; code: NiagaErrorCode }
   | { status: number; code: NiagaErrorCode; message: string; retryAfterSeconds?: number };
 
 export async function fetchGatewayMarketplaceConfig(params?: {
   ifNoneMatch?: string;
+  state?: string;
+  limit?: number;
+  cursor?: string | null;
 }): Promise<GatewayMarketplaceConfigResult> {
   const { baseUrl, authToken } = getGatewayConfig();
   if (!authToken) {
@@ -360,7 +375,23 @@ export async function fetchGatewayMarketplaceConfig(params?: {
     };
   }
 
-  const url = `${baseUrl}/v1/hitown/marketplace-config`;
+  const queryParts: string[] = [];
+  if (params?.state && params.state.trim()) {
+    queryParts.push(`state=${encodeURIComponent(normalizeTownId(params.state))}`);
+  }
+  if (typeof params?.limit === "number" && Number.isFinite(params.limit)) {
+    const clampedLimit = Math.max(1, Math.min(100, Math.floor(params.limit)));
+    queryParts.push(`limit=${clampedLimit}`);
+  }
+  if (params?.cursor && params.cursor.trim()) {
+    queryParts.push(`cursor=${encodeURIComponent(params.cursor.trim())}`);
+  }
+
+  // Omit limit by default so the gateway sends a clean empty query string for full-snapshot retrieval.
+  const url =
+    queryParts.length > 0
+      ? `${baseUrl}/v1/hitown/marketplace-config?${queryParts.join("&")}`
+      : `${baseUrl}/v1/hitown/marketplace-config`;
   try {
     const res = await fetchWithTimeout(url, {
       method: "GET",
@@ -368,8 +399,9 @@ export async function fetchGatewayMarketplaceConfig(params?: {
     });
 
     const etag = res.headers.get("ETag");
+    const cacheControl = res.headers.get("Cache-Control");
     if (res.status === 304) {
-      return { status: 304, etag };
+      return { status: 304, etag, cacheControl };
     }
 
     const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
@@ -393,6 +425,7 @@ export async function fetchGatewayMarketplaceConfig(params?: {
       status: 200,
       config: body as unknown as NiagaMarketplaceConfigResponse,
       etag,
+      cacheControl,
     };
   } catch {
     return {
@@ -401,6 +434,143 @@ export async function fetchGatewayMarketplaceConfig(params?: {
       message: "Unable to reach Hi!Town gateway for marketplace configuration.",
     };
   }
+}
+
+const MAX_MARKETPLACE_CONFIG_PAGES = 25;
+
+/**
+ * Retrieves a complete nationwide marketplace configuration snapshot.
+ *
+ * - Default mode omits `limit` to request the full snapshot in one call and revalidates
+ *   with strong `If-None-Match` (`304 Not Modified`).
+ * - If upstream returns a paginated response (`next_cursor != null`), scans all remaining
+ *   pages until `next_cursor === null` and verifies an identical `version` on every page.
+ *   Never returns a partial or mixed-version snapshot.
+ */
+export async function fetchCompleteMarketplaceConfig(
+  fetchPage: (params?: {
+    ifNoneMatch?: string;
+    state?: string;
+    limit?: number;
+    cursor?: string | null;
+  }) => Promise<GatewayMarketplaceConfigResult> = fetchGatewayMarketplaceConfig,
+  params?: {
+    ifNoneMatch?: string;
+    state?: string;
+    limit?: number;
+  }
+): Promise<GatewayMarketplaceConfigResult> {
+  const first = await fetchPage({
+    ifNoneMatch: params?.ifNoneMatch,
+    state: params?.state,
+    limit: params?.limit,
+  });
+
+  if (first.status !== 200 || !("config" in first)) {
+    return first;
+  }
+
+  const nextCursor =
+    typeof first.config.next_cursor === "string" && first.config.next_cursor.trim()
+      ? first.config.next_cursor.trim()
+      : null;
+
+  if (!nextCursor) {
+    return first;
+  }
+
+  const expectedVersion =
+    (typeof first.config.version === "string" && first.config.version.trim()) ||
+    (typeof first.config.config_version === "string" && first.config.config_version.trim()) ||
+    "";
+
+  if (!expectedVersion) {
+    return {
+      status: 502,
+      code: "TEMPORARILY_UNAVAILABLE",
+      message: "Paginated marketplace configuration is missing a snapshot version.",
+    };
+  }
+
+  const combinedTowns: Array<Record<string, unknown>> = Array.isArray(first.config.towns)
+    ? [...first.config.towns]
+    : [];
+  const seenCursors = new Set<string>([nextCursor]);
+  let cursor: string | null = nextCursor;
+  let pagesFetched = 1;
+
+  while (cursor) {
+    if (pagesFetched >= MAX_MARKETPLACE_CONFIG_PAGES) {
+      return {
+        status: 502,
+        code: "TEMPORARILY_UNAVAILABLE",
+        message: "Marketplace configuration pagination exceeded safe page cap.",
+      };
+    }
+
+    const pageRes = await fetchPage({
+      state: params?.state,
+      limit: params?.limit,
+      cursor,
+    });
+
+    if (pageRes.status !== 200 || !("config" in pageRes)) {
+      return pageRes.status === 304
+        ? {
+            status: 502,
+            code: "TEMPORARILY_UNAVAILABLE",
+            message: "Unexpected 304 while scanning paginated marketplace configuration.",
+          }
+        : pageRes;
+    }
+
+    const pageVersion =
+      (typeof pageRes.config.version === "string" && pageRes.config.version.trim()) ||
+      (typeof pageRes.config.config_version === "string" && pageRes.config.config_version.trim()) ||
+      "";
+
+    if (!pageVersion || pageVersion !== expectedVersion) {
+      return {
+        status: 409,
+        code: "CATALOG_CHANGED",
+        message: "Marketplace configuration version changed during paginated snapshot scan.",
+      };
+    }
+
+    if (Array.isArray(pageRes.config.towns)) {
+      combinedTowns.push(...pageRes.config.towns);
+    }
+
+    pagesFetched += 1;
+    const followingCursor =
+      typeof pageRes.config.next_cursor === "string" && pageRes.config.next_cursor.trim()
+        ? pageRes.config.next_cursor.trim()
+        : null;
+
+    if (followingCursor && seenCursors.has(followingCursor)) {
+      return {
+        status: 502,
+        code: "TEMPORARILY_UNAVAILABLE",
+        message: "Marketplace configuration pagination returned a repeated cursor.",
+      };
+    }
+    if (followingCursor) {
+      seenCursors.add(followingCursor);
+    }
+    cursor = followingCursor;
+  }
+
+  return {
+    status: 200,
+    config: {
+      ...first.config,
+      towns: combinedTowns,
+      next_cursor: null,
+    },
+    // Multi-page stitched snapshot cannot reuse a single page ETag for full-snapshot revalidation
+    etag: null,
+    cacheControl: first.cacheControl ?? null,
+  };
 }
 
 // ============================================================================

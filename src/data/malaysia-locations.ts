@@ -973,8 +973,9 @@ export function computeDuplicateTownNameSet(towns: Town[]): Set<string> {
 
 export interface TownSearchResult {
   town: Town;
-  matchedBy: "postcode" | "town" | "state";
+  matchedBy: "postcode" | "town" | "alias" | "district" | "state";
   matchedPostcode?: string;
+  matchedAlias?: string;
   isDuplicateName: boolean;
 }
 
@@ -1060,6 +1061,36 @@ export function searchMalaysiaTowns(
       continue;
     }
 
+    const aliases = town.aliases || [];
+    const exactAlias = aliases.find((a) => a.toLowerCase() === qLower);
+    const prefixAlias = !exactAlias ? aliases.find((a) => a.toLowerCase().startsWith(qLower)) : undefined;
+    const includesAlias =
+      !exactAlias && !prefixAlias ? aliases.find((a) => a.toLowerCase().includes(qLower)) : undefined;
+    const matchedAlias = exactAlias || prefixAlias || includesAlias;
+    if (matchedAlias) {
+      const activeBoost = town.status === "active" ? 5 : 0;
+      results.push({
+        town,
+        matchedBy: "alias",
+        matchedAlias,
+        isDuplicateName,
+        score: (exactAlias ? 84 : prefixAlias ? 68 : 50) + activeBoost,
+      });
+      continue;
+    }
+
+    const districtLower = (town.district || "").toLowerCase();
+    if (districtLower && districtLower.includes(qLower)) {
+      const activeBoost = town.status === "active" ? 5 : 0;
+      results.push({
+        town,
+        matchedBy: "district",
+        isDuplicateName,
+        score: (districtLower === qLower ? 62 : districtLower.startsWith(qLower) ? 52 : 42) + activeBoost,
+      });
+      continue;
+    }
+
     const stateLower = town.state.toLowerCase();
     const stateCodeLower = town.state_code.toLowerCase();
     if (stateLower.includes(qLower) || stateCodeLower === qLower) {
@@ -1075,13 +1106,15 @@ export function searchMalaysiaTowns(
 
   results.sort((a, b) => {
     if (b.score !== a.score) return b.score - a.score;
-    return a.town.sort_order - b.town.sort_order;
+    if (a.town.sort_order !== b.town.sort_order) return a.town.sort_order - b.town.sort_order;
+    return a.town.name.en.localeCompare(b.town.name.en);
   });
 
-  return results.map(({ town, matchedBy, matchedPostcode, isDuplicateName }) => ({
+  return results.map(({ town, matchedBy, matchedPostcode, matchedAlias, isDuplicateName }) => ({
     town,
     matchedBy,
     matchedPostcode,
+    matchedAlias,
     isDuplicateName,
   }));
 }
@@ -1110,7 +1143,8 @@ export function groupTownsByState(
       const stateTowns = [...(byStateCode.get(state.code.toUpperCase()) || [])].sort((a, b) => {
         if (a.status === "active" && b.status !== "active") return -1;
         if (b.status === "active" && a.status !== "active") return 1;
-        return a.sort_order - b.sort_order;
+        if (a.sort_order !== b.sort_order) return a.sort_order - b.sort_order;
+        return a.name.en.localeCompare(b.name.en);
       });
       return {
         state,

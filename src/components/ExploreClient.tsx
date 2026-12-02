@@ -27,12 +27,15 @@ import { TopHeader } from "@/components/TopHeader";
 import { TownStatusCard } from "@/components/TownStatusCard";
 import { useCatalogFreshness } from "@/components/useCatalogFreshness";
 import { pickLocalized } from "@/lib/i18n";
+import { resolveCategoryFilterId } from "@/lib/marketplace-categories";
 import { buildBecomeMerchantHref, resolveKnownTown } from "@/lib/merchant-onboarding";
 import { normalizeTownId } from "@/lib/pricing";
+import { resolveTownSelection } from "@/lib/town-compatibility";
 import type {
   Category,
   FulfillmentMode,
   MalaysiaState,
+  MarketplaceCompatibility,
   Merchant,
   MerchantOutletCard,
   Outlet,
@@ -46,6 +49,7 @@ interface ExploreClientProps {
   initialCategories: Category[];
   initialMerchantCards: MerchantOutletCard[];
   initialProducts: ProductWithOutlet[];
+  initialCompatibility?: MarketplaceCompatibility | null;
   initialLiveSyncError?: string;
 }
 
@@ -57,6 +61,7 @@ export function ExploreClient({
   initialCategories,
   initialMerchantCards,
   initialProducts,
+  initialCompatibility,
   initialLiveSyncError,
 }: ExploreClientProps) {
   const searchParams = useSearchParams();
@@ -65,6 +70,7 @@ export function ExploreClient({
     t,
     townId,
     towns: appTowns,
+    compatibility: appCompatibility,
     syncMarketplaceMeta,
     syncLiveTownCatalog,
     expireLiveTownCatalog,
@@ -79,18 +85,28 @@ export function ExploreClient({
       states: initialStates,
       towns: initialTowns,
       categories: initialCategories,
+      compatibility: initialCompatibility,
     });
-  }, [initialStates, initialTowns, initialCategories, syncMarketplaceMeta]);
+  }, [initialStates, initialTowns, initialCategories, initialCompatibility, syncMarketplaceMeta]);
 
   const effectiveTowns = towns.length > 0 ? towns : appTowns;
   const effectiveCategories = categories;
+  const effectiveCompatibility = initialCompatibility ?? appCompatibility;
 
   const [viewMode, setViewMode] = useState<"products" | "shops">(
     searchParams.get("view") === "shops" ? "shops" : "products"
   );
-  const [selectedCategory, setSelectedCategory] = useState<string>(
-    searchParams.get("category") || "all"
-  );
+  const [selectedCategory, setSelectedCategory] = useState<string>(() => {
+    const rawCat = searchParams.get("category");
+    if (!rawCat || rawCat === "all") return "all";
+    return (
+      resolveCategoryFilterId(
+        rawCat,
+        initialCategories,
+        initialCompatibility?.category_ids
+      ) ?? rawCat
+    );
+  });
   const [fulfillment, setFulfillment] = useState<FulfillmentMode | "all">("all");
   const [query, setQuery] = useState<string>(searchParams.get("q") || "");
   const [debouncedQuery, setDebouncedQuery] = useState<string>(searchParams.get("q") || "");
@@ -116,9 +132,18 @@ export function ExploreClient({
   } | null>(null);
 
   const normalizedTownId = normalizeTownId(townId);
-  const activeTown = resolveKnownTown(normalizedTownId, effectiveTowns);
+  const townSelection = resolveTownSelection(
+    normalizedTownId,
+    effectiveTowns,
+    effectiveCompatibility
+  );
+  const postalParentContext = townSelection.kind === "postal_parent" ? townSelection : null;
+  const activeTown =
+    townSelection.kind === "canonical"
+      ? townSelection.town
+      : resolveKnownTown(normalizedTownId, effectiveTowns);
   const activeTownName = pickLocalized(activeTown.name, locale);
-  const isTownActive = activeTown.status === "active";
+  const isTownActive = !postalParentContext && activeTown.status === "active";
 
   // Debounce search typing to avoid redundant API requests on every keystroke
   useEffect(() => {
@@ -298,7 +323,7 @@ export function ExploreClient({
 
         {!isTownActive ? (
           <>
-            <TownStatusCard town={activeTown} />
+            <TownStatusCard town={activeTown} postalParentContext={postalParentContext} />
             <AskHiTownAi
               activeTownId={activeTown.id}
               activeTownName={activeTownName}

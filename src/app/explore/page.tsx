@@ -16,6 +16,7 @@ export default async function ExplorePage() {
         initialCategories={catalog.categories}
         initialMerchantCards={catalog.merchantCards}
         initialProducts={catalog.products}
+        initialCompatibility={catalog.compatibility ?? null}
         initialLiveSyncError={catalog.liveSyncError}
       />
     </Suspense>

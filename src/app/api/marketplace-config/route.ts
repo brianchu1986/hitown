@@ -15,6 +15,7 @@ export async function GET(request: NextRequest) {
       towns: config.towns,
       categories: config.categories,
       freePlanOffer: config.free_plan_offer ?? null,
+      compatibility: config.compatibility ?? null,
     });
 
   const ifNoneMatch = request.headers.get("If-None-Match");
@@ -48,6 +49,7 @@ export async function GET(request: NextRequest) {
     towns: config.towns,
     categories: config.categories,
     free_plan_offer: config.free_plan_offer ?? null,
+    compatibility: config.compatibility ?? null,
   };
 
   return NextResponse.json(publicConfig, {

@@ -30,7 +30,13 @@ import {
   resolveKnownTown,
 } from "@/lib/merchant-onboarding";
 import { normalizeTownId } from "@/lib/pricing";
-import type { MalaysiaState, MarketplaceFreePlanOffer, Town } from "@/types/hitown";
+import { resolveTownSelection } from "@/lib/town-compatibility";
+import type {
+  MalaysiaState,
+  MarketplaceCompatibility,
+  MarketplaceFreePlanOffer,
+  Town,
+} from "@/types/hitown";
 
 const BENEFIT_ICONS: Record<string, React.ComponentType<{ className?: string }>> = {
   "zero-commission": BadgePercent,
@@ -44,12 +50,14 @@ interface BecomeMerchantClientProps {
   initialStates?: MalaysiaState[];
   initialTowns?: Town[];
   initialFreePlanOffer?: MarketplaceFreePlanOffer | null;
+  initialCompatibility?: MarketplaceCompatibility | null;
 }
 
 export function BecomeMerchantClient({
   initialStates,
   initialTowns,
   initialFreePlanOffer,
+  initialCompatibility,
 }: BecomeMerchantClientProps = {}) {
   const searchParams = useSearchParams();
   const {
@@ -58,6 +66,7 @@ export function BecomeMerchantClient({
     setTownId,
     towns: appTowns,
     freePlanOffer: appFreePlanOffer,
+    compatibility: appCompatibility,
     syncMarketplaceMeta,
     openTownPicker,
     t,
@@ -68,14 +77,20 @@ export function BecomeMerchantClient({
   const queryState = searchParams.get("state");
 
   useEffect(() => {
-    if (initialStates || initialTowns || initialFreePlanOffer !== undefined) {
+    if (
+      initialStates ||
+      initialTowns ||
+      initialFreePlanOffer !== undefined ||
+      initialCompatibility !== undefined
+    ) {
       syncMarketplaceMeta({
         states: initialStates,
         towns: initialTowns,
         freePlanOffer: initialFreePlanOffer,
+        compatibility: initialCompatibility,
       });
     }
-  }, [initialStates, initialTowns, initialFreePlanOffer, syncMarketplaceMeta]);
+  }, [initialStates, initialTowns, initialFreePlanOffer, initialCompatibility, syncMarketplaceMeta]);
 
   useEffect(() => {
     if (queryTown) {
@@ -84,13 +99,24 @@ export function BecomeMerchantClient({
   }, [queryTown, setTownId]);
 
   const effectiveTowns = initialTowns && initialTowns.length > 0 ? initialTowns : appTowns;
-  const activeTown = resolveKnownTown(townId, effectiveTowns);
+  const effectiveCompatibility = initialCompatibility ?? appCompatibility;
+  const townSelection = resolveTownSelection(townId, effectiveTowns, effectiveCompatibility);
+  const postalParentNotice = townSelection.kind === "postal_parent" ? townSelection : null;
+  const activeTown =
+    townSelection.kind === "canonical"
+      ? townSelection.town
+      : townSelection.kind === "postal_parent" && townSelection.postalParentTown
+      ? townSelection.postalParentTown
+      : resolveKnownTown(townId, effectiveTowns);
   const activeTownName = pickLocalized(activeTown.name, locale);
   const freePlanOffer = initialFreePlanOffer ?? appFreePlanOffer;
   const registerUrl = buildMerchantRegisterUrl(activeTown.id, {
-    state: queryState && normalizeTownId(queryTown || "") === normalizeTownId(activeTown.id)
-      ? queryState
-      : activeTown.state_slug,
+    state:
+      !postalParentNotice &&
+      queryState &&
+      normalizeTownId(queryTown || "") === normalizeTownId(activeTown.id)
+        ? queryState
+        : activeTown.state_slug,
     towns: effectiveTowns,
   });
   const m = t.merchant;
@@ -195,13 +221,22 @@ export function BecomeMerchantClient({
           </div>
 
           <div className="rounded-2xl bg-[#FFF7E8]/70 border border-[#FF6500]/15 p-3 space-y-1">
-            <p className="text-xs font-semibold text-[#003D2B] leading-relaxed">
-              {activeTown.status === "active"
-                ? m.townLiveNotice(activeTownName)
-                : activeTown.status === "suspended"
-                ? t.nationwide.townSuspendedNotice(activeTownName)
-                : m.townComingSoonNotice(activeTownName)}
-            </p>
+            {postalParentNotice ? (
+              <p className="text-xs font-semibold text-[#D94E00] leading-relaxed">
+                {t.nationwide.postalParentMerchantNotice(
+                  pickLocalized(postalParentNotice.starterName, locale),
+                  activeTownName
+                )}
+              </p>
+            ) : (
+              <p className="text-xs font-semibold text-[#003D2B] leading-relaxed">
+                {activeTown.status === "active"
+                  ? m.townLiveNotice(activeTownName)
+                  : activeTown.status === "suspended"
+                  ? t.nationwide.townSuspendedNotice(activeTownName)
+                  : m.townComingSoonNotice(activeTownName)}
+              </p>
+            )}
             <p className="text-[11px] text-[#667085]">{m.townPickerHint}</p>
           </div>
         </section>
@@ -246,6 +281,12 @@ export function BecomeMerchantClient({
                 <li className="flex items-center gap-2">
                   <CheckCircle2 className="h-4 w-4 text-[#FF6500] shrink-0" />
                   <span>{t.nationwide.freePlanCashier}</span>
+                </li>
+              )}
+              {freePlanOffer.includes_direct_ordering && (
+                <li className="flex items-center gap-2">
+                  <CheckCircle2 className="h-4 w-4 text-[#FF6500] shrink-0" />
+                  <span>{t.nationwide.freePlanDirectOrdering}</span>
                 </li>
               )}
               {freePlanOffer.commission_rate_pct === 0 && (

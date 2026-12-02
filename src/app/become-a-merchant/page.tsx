@@ -21,6 +21,7 @@ export default async function BecomeMerchantPage() {
         initialStates={config.states}
         initialTowns={config.towns}
         initialFreePlanOffer={config.free_plan_offer ?? null}
+        initialCompatibility={config.compatibility ?? null}
       />
     </Suspense>
   );

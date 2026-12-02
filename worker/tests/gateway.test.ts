@@ -420,7 +420,7 @@ describe("hitown-edge-gateway runtime alignment (v1.1)", () => {
     assert.equal(((await res503.json()) as { error: { code: string } }).error.code, "TEMPORARILY_UNAVAILABLE");
   });
 
-  it("signs GET /v1/hitown/marketplace-config with If-None-Match/304 pass-through and rejects POST/query params", async () => {
+  it("signs GET /v1/hitown/marketplace-config with state/limit/cursor, If-None-Match/304, Cache-Control, and rejects unsupported params", async () => {
     const { env } = createTestEnv();
 
     // Reject POST with 405
@@ -434,7 +434,7 @@ describe("hitown-edge-gateway runtime alignment (v1.1)", () => {
     assert.equal(postRes.status, 405);
     assert.equal(postRes.headers.get("Allow"), "GET");
 
-    // Reject unsupported query params with 400
+    // Reject unsupported query params and bare ? with 400
     const badQueryRes = await worker.fetch(
       new Request("https://gateway.hitown.my/v1/hitown/marketplace-config?foo=bar", {
         method: "GET",
@@ -444,9 +444,76 @@ describe("hitown-edge-gateway runtime alignment (v1.1)", () => {
     );
     assert.equal(badQueryRes.status, 400);
 
-    // Preserve 304 Not Modified and forward If-None-Match + ETag
+    const bareQueryRes = await worker.fetch(
+      new Request("https://gateway.hitown.my/v1/hitown/marketplace-config?", {
+        method: "GET",
+        headers: { ...gatewayAuthHeader, "CF-Connecting-IP": "198.51.100.77" },
+      }),
+      env
+    );
+    assert.equal(bareQueryRes.status, 400);
+
+    // Full snapshot with omitted query preserves clean URL, strong ETag, Cache-Control, and X-Request-Id
+    nextUpstreamStatus = 200;
+    nextUpstreamHeaders = {
+      "Content-Type": "application/json",
+      ETag: '"strong-cfg-v1"',
+      "Cache-Control": "private, max-age=60, must-revalidate, no-transform",
+      "X-Request-Id": "req_upstream_cfg_1",
+    };
+    const res200 = await worker.fetch(
+      new Request("https://gateway.hitown.my/v1/hitown/marketplace-config", {
+        method: "GET",
+        headers: { ...gatewayAuthHeader, "CF-Connecting-IP": "198.51.100.77" },
+      }),
+      env
+    );
+    assert.equal(res200.status, 200);
+    assert.equal(res200.headers.get("ETag"), '"strong-cfg-v1"');
+    assert.equal(
+      res200.headers.get("Cache-Control"),
+      "private, max-age=60, must-revalidate, no-transform"
+    );
+    assert.ok(res200.headers.get("X-Request-Id"));
+    assert.equal(res200.headers.get("X-Upstream-Request-Id"), "req_upstream_cfg_1");
+    assert.equal(capturedFetches[0].url, "https://niaga-mock.internal/v1/hitown/marketplace-config");
+
+    // Supports allowed state, limit, cursor query parameters with exact raw-query HMAC signing
+    const rawQuery = "state=johor&limit=50&cursor=cur_abc%5F1";
+    const resPaged = await worker.fetch(
+      new Request(`https://gateway.hitown.my/v1/hitown/marketplace-config?${rawQuery}`, {
+        method: "GET",
+        headers: { ...gatewayAuthHeader, "CF-Connecting-IP": "198.51.100.77" },
+      }),
+      env
+    );
+    assert.equal(resPaged.status, 200);
+    assert.equal(
+      capturedFetches[1].url,
+      `https://niaga-mock.internal/v1/hitown/marketplace-config?${rawQuery}`
+    );
+    const pagedHdrs = new Headers(capturedFetches[1].init.headers);
+    const pagedCanonical = [
+      "GET",
+      "/v1/hitown/marketplace-config",
+      rawQuery,
+      pagedHdrs.get("X-HiTown-Timestamp"),
+      pagedHdrs.get("X-HiTown-Nonce"),
+      env.OUTBOUND_KEY_ID,
+      "",
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    ].join("\n");
+    const expectedSig = createHmac("sha256", Buffer.from(env.NIAGA_SIGNING_KEY_HEX, "hex"))
+      .update(pagedCanonical)
+      .digest("hex");
+    assert.equal(pagedHdrs.get("X-HiTown-Signature"), `sha256=${expectedSig}`);
+
+    // Preserve 304 Not Modified and forward If-None-Match + ETag + Cache-Control
     nextUpstreamStatus = 304;
-    nextUpstreamHeaders = { ETag: '"cfg-v2"' };
+    nextUpstreamHeaders = {
+      ETag: '"cfg-v2"',
+      "Cache-Control": "private, max-age=60, must-revalidate, no-transform",
+    };
     const res304 = await worker.fetch(
       new Request("https://gateway.hitown.my/v1/hitown/marketplace-config", {
         method: "GET",
@@ -460,9 +527,13 @@ describe("hitown-edge-gateway runtime alignment (v1.1)", () => {
     );
     assert.equal(res304.status, 304);
     assert.equal(res304.headers.get("ETag"), '"cfg-v2"');
-    assert.equal(capturedFetches.length, 1);
-    assert.equal(capturedFetches[0].url, "https://niaga-mock.internal/v1/hitown/marketplace-config");
-    const hdrs = new Headers(capturedFetches[0].init.headers);
+    assert.equal(
+      res304.headers.get("Cache-Control"),
+      "private, max-age=60, must-revalidate, no-transform"
+    );
+    assert.equal(capturedFetches.length, 3);
+    assert.equal(capturedFetches[2].url, "https://niaga-mock.internal/v1/hitown/marketplace-config");
+    const hdrs = new Headers(capturedFetches[2].init.headers);
     assert.equal(hdrs.get("If-None-Match"), '"cfg-v2"');
     assert.equal(hdrs.get("Authorization"), "Bearer " + env.NIAGA_API_KEY);
     assert.ok(hdrs.get("X-HiTown-Signature")?.startsWith("sha256="));

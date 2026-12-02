@@ -6,6 +6,7 @@ import { ChevronDown, MapPin } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
 import { pickLocalized } from "@/lib/i18n";
 import { resolveKnownTown } from "@/lib/merchant-onboarding";
+import { resolveTownSelection } from "@/lib/town-compatibility";
 import type { Locale, Town } from "@/types/hitown";
 
 interface TopHeaderProps {
@@ -20,9 +21,18 @@ const LOCALES: Array<{ id: Locale; label: string }> = [
 ];
 
 export function TopHeader({ surface = "cream", towns: propTowns }: TopHeaderProps) {
-  const { locale, setLocale, townId, towns: appTowns, openTownPicker, t } = useApp();
+  const { locale, setLocale, townId, towns: appTowns, compatibility, openTownPicker, t } = useApp();
   const effectiveTowns = propTowns && propTowns.length > 0 ? propTowns : appTowns;
-  const activeTown = resolveKnownTown(townId, effectiveTowns);
+  const townSelection = resolveTownSelection(townId, effectiveTowns, compatibility);
+  const displayTownName =
+    townSelection.kind === "postal_parent"
+      ? pickLocalized(townSelection.starterName, locale)
+      : pickLocalized(
+          townSelection.kind === "canonical"
+            ? townSelection.town.name
+            : resolveKnownTown(townId, effectiveTowns).name,
+          locale
+        );
 
   return (
     <header
@@ -49,7 +59,7 @@ export function TopHeader({ surface = "cream", towns: propTowns }: TopHeaderProp
         <div className="hidden lg:flex items-center gap-2 min-w-0">
           <span className="inline-flex h-2 w-2 rounded-full bg-[#FF6500] shrink-0" />
           <span className="truncate text-xs font-extrabold text-[#003D2B]">
-            {pickLocalized(activeTown.name, locale)}
+            {displayTownName}
           </span>
           <span className="text-xs font-medium text-[#667085] truncate">
             · {t.tagline}
@@ -65,7 +75,7 @@ export function TopHeader({ surface = "cream", towns: propTowns }: TopHeaderProp
             className="inline-flex min-h-[38px] items-center gap-1 rounded-full bg-white border border-[#003D2B]/12 px-2.5 sm:px-3 py-1.5 text-xs font-bold text-[#003D2B] shadow-xs hover:border-[#FF6500]/50 active:scale-95 transition-all max-w-[116px] min-[390px]:max-w-[140px] sm:max-w-[220px] min-w-0"
           >
             <MapPin className="h-3.5 w-3.5 text-[#FF6500] shrink-0" />
-            <span className="truncate">{pickLocalized(activeTown.name, locale)}</span>
+            <span className="truncate">{displayTownName}</span>
             <ChevronDown className="h-3 w-3 text-[#667085] shrink-0" />
           </button>
 
