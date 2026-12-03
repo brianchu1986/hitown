@@ -8,6 +8,7 @@ import type {
   LocalizedText,
   MerchantInquiryStatus,
   NiagaErrorCode,
+  OutletAccessibilityKey,
 } from "@/types/hitown";
 
 export const PRIVACY_NOTICE_VERSION = "2026-11-v1";
@@ -629,6 +630,60 @@ export interface Dictionary {
     categories: Record<EventCategory, string>;
     timeframes: Record<EventTimeframeFilter, string>;
     rankingTiers: Record<EventRankingTier, string>;
+  };
+  location: {
+    findNearby: string;
+    nearbyActive: string;
+    useMyLocation: string;
+    refreshLocation: string;
+    clearLocation: string;
+    locating: string;
+    tryAgain: string;
+    browseManually: string;
+    discoverMode: string;
+    nearbyMode: string;
+    nearbyModeTitle: (townName: string) => string;
+    nearbyModePromptTitle: string;
+    nearbyModePromptBody: (townName: string) => string;
+    sessionPrivacyNote: string;
+    approximateNote: string;
+    distanceFilterLabel: string;
+    withinKm: (km: number) => string;
+    anyDistance: string;
+    lowAccuracyNote: (accuracyMeters: number) => string;
+    staleLocationNote: string;
+    unknownLocationSectionTitle: string;
+    unknownLocationSectionNote: string;
+    unknownLocationBadge: string;
+    noOutletsWithinRadius: (km: number, townName: string) => string;
+    showAnyDistance: string;
+    errorDenied: string;
+    errorUnavailable: string;
+    errorTimeout: string;
+    errorUnsupported: string;
+    errorOffline: string;
+    areYouNearTown: (townName: string, distanceKm: number) => string;
+    switchTownCta: (townName: string) => string;
+    stayHereCta: string;
+    suggestedTownComingSoonNote: (townName: string) => string;
+    suggestedTownSuspendedNote: (townName: string) => string;
+    locationSectionTitle: string;
+    addressUnavailable: string;
+    getDirections: string;
+    directionsUnavailable: string;
+    verificationUnverified: string;
+    verificationMerchantDeclared: string;
+    verificationIndependentlyVerified: string;
+    addressVerifiedCoordsMissingNote: string;
+    recordedOn: (date: string) => string;
+    accessibilitySectionTitle: string;
+    accessibilityDisclaimer: string;
+    accessibilityYes: string;
+    accessibilityNo: string;
+    accessibilityUnknown: string;
+    accessibilityNoneDisclosed: string;
+    accessibilityUndisclosedToggle: (count: number) => string;
+    accessibilityLabels: Record<OutletAccessibilityKey, string>;
   };
   deliveryStates: Record<DeliveryState, { label: string; description: string }>;
   merchantStatuses: Record<MerchantInquiryStatus, { label: string; description: string }>;
@@ -1537,6 +1592,85 @@ const en: Dictionary = {
       ended: "Ended",
     },
   },
+  location: {
+    findNearby: "Find nearby",
+    nearbyActive: "Nearby on",
+    useMyLocation: "Use my location",
+    refreshLocation: "Refresh location",
+    clearLocation: "Clear location",
+    locating: "Checking location…",
+    tryAgain: "Try again",
+    browseManually: "Browse manually",
+    discoverMode: "Discover",
+    nearbyMode: "Nearby",
+    nearbyModeTitle: (townName) => `Nearby in ${townName}`,
+    nearbyModePromptTitle: "Find shops closer to you",
+    nearbyModePromptBody: (townName) =>
+      `Share your current location for this session to sort ${townName} outlets by approximate straight-line distance.`,
+    sessionPrivacyNote:
+      "Used only in this browser session to calculate approximate distances. Never saved or shared.",
+    approximateNote: "Approximate straight-line distance",
+    distanceFilterLabel: "Distance",
+    withinKm: (km) => `Within ${km} km`,
+    anyDistance: "Any distance",
+    lowAccuracyNote: (accuracyMeters) =>
+      `Location accuracy is approximate (~${Math.round(accuracyMeters)} m). Distances may vary slightly.`,
+    staleLocationNote:
+      "Your location reading is over 10 minutes old. Tap Refresh location for an updated distance.",
+    unknownLocationSectionTitle: "Outlets without published coordinates",
+    unknownLocationSectionNote:
+      "These outlets are still active in this town, but their exact map pin is not published yet.",
+    unknownLocationBadge: "Distance unavailable",
+    noOutletsWithinRadius: (km, townName) =>
+      `No outlets with published coordinates were found within ${km} km in ${townName}.`,
+    showAnyDistance: "Show any distance",
+    errorDenied:
+      "Location permission was not granted. You can keep browsing manually or enable location access in your browser settings.",
+    errorUnavailable:
+      "We couldn't get a location fix right now. Try moving near a window or browse shops manually.",
+    errorTimeout:
+      "Checking your location took too long. Tap Try again or continue browsing manually.",
+    errorUnsupported:
+      "Location services aren't available in this browser. You can still browse all shops by town.",
+    errorOffline:
+      "You appear to be offline. Reconnect or try again when signal improves.",
+    areYouNearTown: (townName, distanceKm) =>
+      `Are you near ${townName}? (~${Math.max(1, Math.round(distanceKm))} km away)`,
+    switchTownCta: (townName) => `Switch to ${townName}`,
+    stayHereCta: "Stay here",
+    suggestedTownComingSoonNote: (townName) =>
+      `${townName} is listed as Coming Soon — live local shops are not open there yet.`,
+    suggestedTownSuspendedNote: (townName) =>
+      `${townName} is temporarily paused for live browsing right now.`,
+    locationSectionTitle: "Location & Directions",
+    addressUnavailable: "Public street address has not been provided for this outlet yet.",
+    getDirections: "Get Directions",
+    directionsUnavailable: "Directions are unavailable until a public address or map pin is published.",
+    verificationUnverified: "Unverified",
+    verificationMerchantDeclared: "Merchant declared",
+    verificationIndependentlyVerified: "Independently verified",
+    addressVerifiedCoordsMissingNote:
+      "Public address is recorded, but exact map pin coordinates are not published yet.",
+    recordedOn: (date) => `Updated ${date}`,
+    accessibilitySectionTitle: "Accessibility",
+    accessibilityDisclaimer:
+      "Shown from merchant declarations or independent checks when available. Information may change — please confirm specific needs directly with the outlet.",
+    accessibilityYes: "Yes",
+    accessibilityNo: "No",
+    accessibilityUnknown: "Information not provided",
+    accessibilityNoneDisclosed:
+      "Accessibility information has not been provided for this outlet yet.",
+    accessibilityUndisclosedToggle: (count) => `${count} items without information provided`,
+    accessibilityLabels: {
+      wheelchair_accessible_entrance: "Wheelchair-accessible entrance",
+      wheelchair_accessible_seating: "Wheelchair-accessible seating",
+      accessible_toilet: "Accessible toilet",
+      step_free_access: "Step-free access",
+      oku_parking: "OKU parking",
+      family_friendly_facilities: "Family-friendly facilities",
+      baby_changing_facilities: "Baby changing facilities",
+    },
+  },
 };
 
 const bm: Dictionary = {
@@ -2440,6 +2574,85 @@ const bm: Dictionary = {
       ended: "Tamat",
     },
   },
+  location: {
+    findNearby: "Cari berhampiran",
+    nearbyActive: "Berhampiran aktif",
+    useMyLocation: "Guna lokasi saya",
+    refreshLocation: "Kemas kini lokasi",
+    clearLocation: "Kosongkan lokasi",
+    locating: "Menyemak lokasi…",
+    tryAgain: "Cuba lagi",
+    browseManually: "Layari secara manual",
+    discoverMode: "Teroka",
+    nearbyMode: "Berhampiran",
+    nearbyModeTitle: (townName) => `Berhampiran di ${townName}`,
+    nearbyModePromptTitle: "Cari kedai lebih dekat dengan anda",
+    nearbyModePromptBody: (townName) =>
+      `Kongsi lokasi semasa anda untuk sesi ini bagi menyusun cawangan ${townName} mengikut anggaran jarak garis lurus.`,
+    sessionPrivacyNote:
+      "Digunakan hanya dalam sesi pelayar ini untuk mengira anggaran jarak. Tidak disimpan atau dikongsi.",
+    approximateNote: "Anggaran jarak garis lurus",
+    distanceFilterLabel: "Jarak",
+    withinKm: (km) => `Dalam ${km} km`,
+    anyDistance: "Sebarang jarak",
+    lowAccuracyNote: (accuracyMeters) =>
+      `Ketepatan lokasi adalah anggaran (~${Math.round(accuracyMeters)} m). Jarak mungkin berbeza sedikit.`,
+    staleLocationNote:
+      "Bacaan lokasi anda melebihi 10 minit. Tekan Kemas kini lokasi untuk jarak terkini.",
+    unknownLocationSectionTitle: "Cawangan tanpa koordinat peta diterbitkan",
+    unknownLocationSectionNote:
+      "Cawangan ini masih aktif di bandar ini, tetapi pin peta tepat belum diterbitkan lagi.",
+    unknownLocationBadge: "Jarak tidak tersedia",
+    noOutletsWithinRadius: (km, townName) =>
+      `Tiada cawangan dengan koordinat diterbitkan ditemui dalam lingkungan ${km} km di ${townName}.`,
+    showAnyDistance: "Papar sebarang jarak",
+    errorDenied:
+      "Kebenaran lokasi tidak diberikan. Anda masih boleh melayari secara manual atau aktifkan akses lokasi dalam tetapan pelayar.",
+    errorUnavailable:
+      "Kami tidak dapat mengesan lokasi sekarang. Cuba bergerak ke ruang terbuka atau layari kedai secara manual.",
+    errorTimeout:
+      "Semakan lokasi mengambil masa terlalu lama. Tekan Cuba lagi atau teruskan melayari secara manual.",
+    errorUnsupported:
+      "Perkhidmatan lokasi tidak disokong dalam pelayar ini. Anda masih boleh melayari semua kedai mengikut bandar.",
+    errorOffline:
+      "Anda kelihatan di luar talian. Sambung semula internet atau cuba lagi apabila isyarat stabil.",
+    areYouNearTown: (townName, distanceKm) =>
+      `Adakah anda berhampiran ${townName}? (~${Math.max(1, Math.round(distanceKm))} km)`,
+    switchTownCta: (townName) => `Tukar ke ${townName}`,
+    stayHereCta: "Kekal di sini",
+    suggestedTownComingSoonNote: (townName) =>
+      `${townName} disenaraikan sebagai Akan Datang — kedai langsung belum dibuka di sana lagi.`,
+    suggestedTownSuspendedNote: (townName) =>
+      `${townName} dijeda sementara untuk paparan langsung buat masa ini.`,
+    locationSectionTitle: "Lokasi & Arah",
+    addressUnavailable: "Alamat jalan awam belum disediakan untuk cawangan ini.",
+    getDirections: "Dapatkan Arah",
+    directionsUnavailable: "Arah tidak tersedia sehingga alamat awam atau pin peta diterbitkan.",
+    verificationUnverified: "Belum disahkan",
+    verificationMerchantDeclared: "Diisytihar peniaga",
+    verificationIndependentlyVerified: "Disahkan secara bebas",
+    addressVerifiedCoordsMissingNote:
+      "Alamat awam telah direkodkan, tetapi koordinat pin peta tepat belum diterbitkan.",
+    recordedOn: (date) => `Dikemas kini ${date}`,
+    accessibilitySectionTitle: "Kebolehcapaian",
+    accessibilityDisclaimer:
+      "Dipaparkan berdasarkan pengisytiharan peniaga atau semakan bebas apabila tersedia. Maklumat boleh berubah — sila sahkan keperluan khusus terus dengan cawangan.",
+    accessibilityYes: "Ya",
+    accessibilityNo: "Tidak",
+    accessibilityUnknown: "Maklumat tidak disediakan",
+    accessibilityNoneDisclosed:
+      "Maklumat kebolehcapaian belum disediakan untuk cawangan ini.",
+    accessibilityUndisclosedToggle: (count) => `${count} perkara tanpa maklumat disediakan`,
+    accessibilityLabels: {
+      wheelchair_accessible_entrance: "Laluan masuk mesra kerusi roda",
+      wheelchair_accessible_seating: "Tempat duduk mesra kerusi roda",
+      accessible_toilet: "Tandas mesra OKU",
+      step_free_access: "Akses tanpa tangga",
+      oku_parking: "Parkir OKU",
+      family_friendly_facilities: "Kemudahan mesra keluarga",
+      baby_changing_facilities: "Kemudahan tukar lampin bayi",
+    },
+  },
 };
 
 const zh: Dictionary = {
@@ -3286,6 +3499,84 @@ const zh: Dictionary = {
       coming_up_7d: "即将到来",
       upcoming: "近期活动",
       ended: "已结束",
+    },
+  },
+  location: {
+    findNearby: "找附近",
+    nearbyActive: "已定位",
+    useMyLocation: "使用我的位置",
+    refreshLocation: "刷新位置",
+    clearLocation: "清除位置",
+    locating: "正在获取位置…",
+    tryAgain: "重试",
+    browseManually: "手动浏览",
+    discoverMode: "发现",
+    nearbyMode: "附近",
+    nearbyModeTitle: (townName) => `${townName} 附近门店`,
+    nearbyModePromptTitle: "查找离您更近的门店",
+    nearbyModePromptBody: (townName) =>
+      `仅在本次会话中共享当前位置，按大约直线距离为您排列 ${townName} 门店。`,
+    sessionPrivacyNote:
+      "仅在当前浏览器会话中用于估算距离，不会被保存或上传共享。",
+    approximateNote: "大约直线距离",
+    distanceFilterLabel: "距离",
+    withinKm: (km) => `${km} 公里内`,
+    anyDistance: "不限距离",
+    lowAccuracyNote: (accuracyMeters) =>
+      `当前定位精度较低（约 ${Math.round(accuracyMeters)} 米），估算距离可能略有偏差。`,
+    staleLocationNote:
+      "您的定位已超过 10 分钟，点击“刷新位置”获取最新估算距离。",
+    unknownLocationSectionTitle: "暂未公布地图坐标的门店",
+    unknownLocationSectionNote:
+      "这些门店仍在当前城镇正常营业，但暂未公布精确地图坐标。",
+    unknownLocationBadge: "距离暂不可用",
+    noOutletsWithinRadius: (km, townName) =>
+      `在 ${townName} 距离 ${km} 公里内未找到已公布坐标的门店。`,
+    showAnyDistance: "显示不限距离",
+    errorDenied:
+      "未授予位置权限。您可以继续手动浏览，或在浏览器设置中开启位置权限。",
+    errorUnavailable:
+      "目前无法获取定位，请稍后重试或手动浏览附近门店。",
+    errorTimeout:
+      "获取位置超时，请点击重试或继续手动浏览。",
+    errorUnsupported:
+      "当前浏览器不支持定位服务，您仍可按城镇浏览所有门店。",
+    errorOffline:
+      "您当前似乎处于离线状态，请在网络恢复后重试。",
+    areYouNearTown: (townName, distanceKm) =>
+      `您在 ${townName} 附近吗？（约 ${Math.max(1, Math.round(distanceKm))} 公里）`,
+    switchTownCta: (townName) => `切换到 ${townName}`,
+    stayHereCta: "留在当前城镇",
+    suggestedTownComingSoonNote: (townName) =>
+      `${townName} 目前为即将上线城镇，暂未开放本地门店浏览。`,
+    suggestedTownSuspendedNote: (townName) =>
+      `${townName} 目前暂停在线浏览，请稍后再试。`,
+    locationSectionTitle: "位置与导航",
+    addressUnavailable: "该门店暂未提供公开街道地址。",
+    getDirections: "导航前往",
+    directionsUnavailable: "门店公布公开地址或地图坐标后即可使用导航。",
+    verificationUnverified: "未验证",
+    verificationMerchantDeclared: "商家申报",
+    verificationIndependentlyVerified: "独立核实",
+    addressVerifiedCoordsMissingNote:
+      "已记录公开地址，但精确地图坐标尚未公布。",
+    recordedOn: (date) => `更新于 ${date}`,
+    accessibilitySectionTitle: "无障碍设施",
+    accessibilityDisclaimer:
+      "信息来自商家申报或独立核实记录，实际情况可能变动，如有特殊需求请直接向门店确认。",
+    accessibilityYes: "有",
+    accessibilityNo: "无",
+    accessibilityUnknown: "未提供信息",
+    accessibilityNoneDisclosed: "该门店暂未提供无障碍设施信息。",
+    accessibilityUndisclosedToggle: (count) => `另有 ${count} 项未提供信息`,
+    accessibilityLabels: {
+      wheelchair_accessible_entrance: "轮椅无障碍入口",
+      wheelchair_accessible_seating: "轮椅无障碍座位",
+      accessible_toilet: "无障碍洗手间",
+      step_free_access: "无台阶通道",
+      oku_parking: "残障人士（OKU）停车位",
+      family_friendly_facilities: "家庭友好设施",
+      baby_changing_facilities: "母婴护理台",
     },
   },
 };

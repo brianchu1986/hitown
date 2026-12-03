@@ -7,6 +7,10 @@ import {
   AlertCircle,
   ArrowRight,
   Bike,
+  Compass,
+  Loader2,
+  LocateFixed,
+  MapPin,
   RefreshCw,
   Search,
   ShoppingBag,
@@ -27,6 +31,10 @@ import { TopHeader } from "@/components/TopHeader";
 import { TownStatusCard } from "@/components/TownStatusCard";
 import { useCatalogFreshness } from "@/components/useCatalogFreshness";
 import { pickLocalized } from "@/lib/i18n";
+import {
+  evaluateSessionGpsQuality,
+  rankMerchantCardsByDistance,
+} from "@/lib/location";
 import {
   isEventsCategoryId,
   resolveCategoryFilterId,
@@ -78,6 +86,12 @@ export function ExploreClient({
     syncMarketplaceMeta,
     syncLiveTownCatalog,
     expireLiveTownCatalog,
+    requestTownChange,
+    sessionLocation,
+    townSuggestion,
+    requestSessionLocation,
+    clearSessionLocation,
+    dismissTownSuggestion,
     addItemToCart,
   } = useApp();
 
@@ -100,8 +114,14 @@ export function ExploreClient({
   );
   const effectiveCompatibility = initialCompatibility ?? appCompatibility;
 
+  const initialNearbyMode = searchParams.get("mode") === "nearby";
+  const [discoveryMode, setDiscoveryMode] = useState<"discover" | "nearby">(
+    initialNearbyMode ? "nearby" : "discover"
+  );
+  const [maxRadiusKm, setMaxRadiusKm] = useState<number | null>(null);
+  const [gpsCheckNowMs, setGpsCheckNowMs] = useState<number>(() => Date.now());
   const [viewMode, setViewMode] = useState<"products" | "shops">(
-    searchParams.get("view") === "shops" ? "shops" : "products"
+    initialNearbyMode || searchParams.get("view") === "shops" ? "shops" : "products"
   );
   const [selectedCategory, setSelectedCategory] = useState<string>(() => {
     const rawCat = searchParams.get("category");
@@ -288,19 +308,74 @@ export function ExploreClient({
     [merchantCards, initialMerchantCards, addItemToCart]
   );
 
+  // Periodically check stale GPS age (no browser geolocation polling; pure clock check)
+  useEffect(() => {
+    if (sessionLocation.status !== "granted") return;
+    setGpsCheckNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setGpsCheckNowMs(Date.now());
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [sessionLocation.status, sessionLocation.observedAtMs]);
+
+  const gpsQuality = useMemo(
+    () => evaluateSessionGpsQuality(sessionLocation, gpsCheckNowMs),
+    [sessionLocation, gpsCheckNowMs]
+  );
+
+  const nearbyRanking = useMemo(
+    () =>
+      rankMerchantCardsByDistance(
+        merchantCards,
+        sessionLocation.status === "granted" ? sessionLocation.coordinates : null,
+        {
+          townId: normalizedTownId,
+          maxDistanceKm: discoveryMode === "nearby" ? maxRadiusKm : null,
+        }
+      ),
+    [merchantCards, sessionLocation.status, sessionLocation.coordinates, normalizedTownId, discoveryMode, maxRadiusKm]
+  );
+
+  const distanceByOutletId = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const item of nearbyRanking.withDistance) {
+      if (item.distanceMeters !== null) {
+        map.set(item.card.outlet.id, item.distanceMeters);
+      }
+    }
+    return map;
+  }, [nearbyRanking.withDistance]);
+
+  const exploreLocationErrorMessage =
+    sessionLocation.status === "denied"
+      ? t.location.errorDenied
+      : sessionLocation.status === "unavailable"
+      ? t.location.errorUnavailable
+      : sessionLocation.status === "timeout"
+      ? t.location.errorTimeout
+      : sessionLocation.status === "unsupported"
+      ? t.location.errorUnsupported
+      : sessionLocation.status === "offline"
+      ? t.location.errorOffline
+      : null;
+
   const resetFilters = () => {
     setSelectedCategory("all");
     setFulfillment("all");
     setQuery("");
     setDebouncedQuery("");
+    setMaxRadiusKm(null);
   };
 
   const hasActiveFilters =
-    selectedCategory !== "all" || fulfillment !== "all" || query.trim().length > 0;
+    selectedCategory !== "all" ||
+    fulfillment !== "all" ||
+    query.trim().length > 0 ||
+    (discoveryMode === "nearby" && maxRadiusKm !== null);
 
   const activeCount = useMemo(
-    () => (viewMode === "products" ? products.length : merchantCards.length),
-    [viewMode, products.length, merchantCards.length]
+    () => (discoveryMode === "discover" && viewMode === "products" ? products.length : merchantCards.length),
+    [discoveryMode, viewMode, products.length, merchantCards.length]
   );
 
   const isInitialLoading = fetchState === "initial_loading";
@@ -313,18 +388,66 @@ export function ExploreClient({
       <TopHeader surface="white" towns={effectiveTowns} />
 
       <div className="mx-auto w-full max-w-[1440px] px-4 sm:px-5 lg:px-8 pt-4 lg:pt-6 space-y-4 lg:space-y-5 pb-10">
-        <div className="flex items-start justify-between gap-2">
-          <div>
-            <h1 className="text-xl lg:text-2xl font-extrabold text-[#003D2B]">
-              {t.explore.title} · {activeTownName}
-            </h1>
-            <p className="text-xs sm:text-sm text-[#667085]">{t.explore.subtitle}</p>
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h1 className="text-xl lg:text-2xl font-extrabold text-[#003D2B]">
+                {discoveryMode === "nearby"
+                  ? t.location.nearbyModeTitle(activeTownName)
+                  : `${t.explore.title} · ${activeTownName}`}
+              </h1>
+              <p className="text-xs sm:text-sm text-[#667085]">{t.explore.subtitle}</p>
+            </div>
+            {isBackgroundRefreshing && (
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#E8F3EC] px-2.5 py-1 text-[10px] font-extrabold text-[#003D2B]">
+                <RefreshCw className="h-3 w-3 animate-spin" />
+                {t.states.backgroundRefreshing}
+              </span>
+            )}
           </div>
-          {isBackgroundRefreshing && (
-            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#E8F3EC] px-2.5 py-1 text-[10px] font-extrabold text-[#003D2B]">
-              <RefreshCw className="h-3 w-3 animate-spin" />
-              {t.states.backgroundRefreshing}
-            </span>
+
+          {isTownActive && (
+            <div
+              role="tablist"
+              aria-label="Discovery mode"
+              className="grid grid-cols-2 rounded-2xl bg-[#E8F3EC] p-1 border border-[#003D2B]/10 sm:w-[240px] shrink-0"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={discoveryMode === "discover"}
+                onClick={() => setDiscoveryMode("discover")}
+                className={`flex min-h-[36px] items-center justify-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-extrabold transition-all ${
+                  discoveryMode === "discover"
+                    ? "bg-white text-[#003D2B] shadow-xs"
+                    : "text-[#003D2B]/75"
+                }`}
+              >
+                <Compass className="h-3.5 w-3.5 text-[#FF6500]" />
+                <span>{t.location.discoverMode}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={discoveryMode === "nearby"}
+                onClick={() => {
+                  setDiscoveryMode("nearby");
+                  setViewMode("shops");
+                }}
+                className={`flex min-h-[36px] items-center justify-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-extrabold transition-all ${
+                  discoveryMode === "nearby"
+                    ? "bg-[#003D2B] text-white shadow-xs"
+                    : "text-[#003D2B]/75"
+                }`}
+              >
+                <LocateFixed
+                  className={`h-3.5 w-3.5 ${
+                    discoveryMode === "nearby" ? "text-[#FFC400]" : "text-[#FF6500]"
+                  }`}
+                />
+                <span>{t.location.nearbyMode}</span>
+              </button>
+            </div>
           )}
         </div>
 
@@ -345,6 +468,179 @@ export function ExploreClient({
               activeTownName={activeTownName}
               variant="explore"
             />
+
+            {/* HT-LOC02 Nearby Location Controls & Radius Filter (explicit user-triggered GPS only) */}
+            {(discoveryMode === "nearby" || sessionLocation.status === "granted") && (
+              <div className="rounded-3xl bg-white p-4 border border-[#003D2B]/10 shadow-xs space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="text-xs font-extrabold text-[#003D2B] flex items-center gap-1.5">
+                      <LocateFixed className="h-3.5 w-3.5 text-[#FF6500]" />
+                      <span>
+                        {sessionLocation.status === "granted"
+                          ? t.location.nearbyModeTitle(activeTownName)
+                          : t.location.nearbyModePromptTitle}
+                      </span>
+                    </p>
+                    <p className="mt-0.5 text-[11px] text-[#667085] leading-relaxed">
+                      {sessionLocation.status === "granted"
+                        ? t.location.approximateNote
+                        : t.location.nearbyModePromptBody(activeTownName)}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      disabled={sessionLocation.status === "locating"}
+                      onClick={requestSessionLocation}
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-extrabold btn-tactile-orange disabled:opacity-60"
+                    >
+                      {sessionLocation.status === "locating" ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <LocateFixed className="h-3.5 w-3.5" />
+                      )}
+                      <span>
+                        {sessionLocation.status === "locating"
+                          ? t.location.locating
+                          : sessionLocation.status === "granted"
+                          ? t.location.refreshLocation
+                          : t.location.useMyLocation}
+                      </span>
+                    </button>
+
+                    {sessionLocation.status === "granted" && (
+                      <button
+                        type="button"
+                        onClick={clearSessionLocation}
+                        className="inline-flex min-h-[36px] items-center gap-1 rounded-xl border border-[#003D2B]/12 bg-[#FFF7E8] px-3 py-1.5 text-xs font-bold text-[#003D2B] hover:border-[#FF6500] transition-colors"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                        <span>{t.location.clearLocation}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Friendly non-technical GPS error state with retry & manual fallback */}
+                {exploreLocationErrorMessage && (
+                  <div className="rounded-2xl bg-[#FFF7E8] border border-[#FF6500]/25 px-3.5 py-2.5 space-y-2">
+                    <p className="text-xs font-semibold text-[#003D2B] leading-relaxed">
+                      {exploreLocationErrorMessage}
+                    </p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={requestSessionLocation}
+                        className="inline-flex min-h-[34px] items-center gap-1 rounded-xl bg-[#003D2B] px-3 py-1 text-[11px] font-extrabold text-white"
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                        <span>{t.location.tryAgain}</span>
+                      </button>
+                      {discoveryMode === "nearby" && (
+                        <button
+                          type="button"
+                          onClick={() => setDiscoveryMode("discover")}
+                          className="inline-flex min-h-[34px] items-center rounded-xl bg-white border border-[#003D2B]/12 px-3 py-1 text-[11px] font-bold text-[#003D2B]"
+                        >
+                          {t.location.browseManually}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* Low-accuracy and stale reading notices */}
+                {sessionLocation.status === "granted" &&
+                  (gpsQuality.isLowAccuracy || gpsQuality.isStale) && (
+                    <div className="space-y-1.5">
+                      {gpsQuality.isLowAccuracy && sessionLocation.accuracyMeters !== null && (
+                        <p className="rounded-xl bg-[#FFF7E8] border border-[#FFC400]/50 px-3 py-2 text-[11px] font-semibold text-[#003D2B]">
+                          {t.location.lowAccuracyNote(sessionLocation.accuracyMeters)}
+                        </p>
+                      )}
+                      {gpsQuality.isStale && (
+                        <p className="rounded-xl bg-[#FFF7E8] border border-[#FF6500]/25 px-3 py-2 text-[11px] font-semibold text-[#003D2B]">
+                          {t.location.staleLocationNote}
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                {/* Confirmation-only town suggestion (never auto-switches) */}
+                {townSuggestion && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[#E8F3EC] border border-[#003D2B]/15 px-3.5 py-2.5 text-xs">
+                    <div className="min-w-0 space-y-0.5">
+                      <p className="font-extrabold text-[#003D2B]">
+                        {t.location.areYouNearTown(
+                          pickLocalized(townSuggestion.town.name, locale),
+                          townSuggestion.distanceKm
+                        )}
+                      </p>
+                      {townSuggestion.town.status === "coming_soon" && (
+                        <p className="text-[11px] font-semibold text-[#003D2B]/80">
+                          {t.location.suggestedTownComingSoonNote(
+                            pickLocalized(townSuggestion.town.name, locale)
+                          )}
+                        </p>
+                      )}
+                      {townSuggestion.town.status === "suspended" && (
+                        <p className="text-[11px] font-semibold text-amber-900">
+                          {t.location.suggestedTownSuspendedNote(
+                            pickLocalized(townSuggestion.town.name, locale)
+                          )}
+                        </p>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => requestTownChange(townSuggestion.town.id)}
+                        className="min-h-[34px] rounded-xl bg-[#003D2B] px-3 py-1.5 text-[11px] font-extrabold text-white"
+                      >
+                        {t.location.switchTownCta(pickLocalized(townSuggestion.town.name, locale))}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={dismissTownSuggestion}
+                        className="min-h-[34px] rounded-xl bg-white border border-[#003D2B]/12 px-2.5 py-1.5 text-[11px] font-bold text-[#003D2B]"
+                      >
+                        {t.location.stayHereCta}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Optional radius filter chips when GPS is active in Nearby mode */}
+                {discoveryMode === "nearby" && sessionLocation.status === "granted" && (
+                  <div className="flex items-center gap-2 overflow-x-auto pb-0.5 no-scrollbar">
+                    <span className="shrink-0 text-[11px] font-extrabold text-[#667085]">
+                      {t.location.distanceFilterLabel}:
+                    </span>
+                    {([null, 1, 3, 5, 10] as const).map((km) => {
+                      const active = maxRadiusKm === km;
+                      return (
+                        <button
+                          key={km === null ? "any" : `km-${km}`}
+                          type="button"
+                          onClick={() => setMaxRadiusKm(km)}
+                          className={`inline-flex min-h-[34px] shrink-0 items-center rounded-full px-3 py-1 text-xs font-extrabold border transition-all ${
+                            active
+                              ? "bg-[#003D2B] text-white border-[#003D2B]"
+                              : "bg-[#FFF7E8] text-[#003D2B] border-[#003D2B]/12 hover:border-[#FF6500]"
+                          }`}
+                        >
+                          {km === null ? t.location.anyDistance : t.location.withinKm(km)}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <p className="text-[11px] text-[#667085]">{t.location.sessionPrivacyNote}</p>
+              </div>
+            )}
 
             {/* Search & Products/Shops Toggle (side-by-side on desktop) */}
             <div className="flex flex-col md:flex-row md:items-center gap-3">
@@ -373,31 +669,33 @@ export function ExploreClient({
                 )}
               </div>
 
-              {/* Products vs Shops segmented toggle */}
-              <div className="grid grid-cols-2 rounded-2xl bg-[#E8F3EC] p-1 border border-[#003D2B]/10 md:w-[320px] shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setViewMode("products")}
-                  className={`flex items-center justify-center gap-1.5 rounded-xl py-2.5 text-xs font-extrabold transition-all ${
-                    viewMode === "products"
-                      ? "bg-white text-[#003D2B] shadow-xs"
-                      : "text-[#003D2B]/70"
-                  }`}
-                >
-                  <Utensils className="h-3.5 w-3.5" />
-                  {t.explore.productsTab} ({products.length})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setViewMode("shops")}
-                  className={`flex items-center justify-center gap-1.5 rounded-xl py-2.5 text-xs font-extrabold transition-all ${
-                    viewMode === "shops" ? "bg-white text-[#003D2B] shadow-xs" : "text-[#003D2B]/70"
-                  }`}
-                >
-                  <Store className="h-3.5 w-3.5" />
-                  {t.explore.shopsTab} ({merchantCards.length})
-                </button>
-              </div>
+              {/* Products vs Shops segmented toggle (shown in Discover mode) */}
+              {discoveryMode === "discover" && (
+                <div className="grid grid-cols-2 rounded-2xl bg-[#E8F3EC] p-1 border border-[#003D2B]/10 md:w-[320px] shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setViewMode("products")}
+                    className={`flex items-center justify-center gap-1.5 rounded-xl py-2.5 text-xs font-extrabold transition-all ${
+                      viewMode === "products"
+                        ? "bg-white text-[#003D2B] shadow-xs"
+                        : "text-[#003D2B]/70"
+                    }`}
+                  >
+                    <Utensils className="h-3.5 w-3.5" />
+                    {t.explore.productsTab} ({products.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setViewMode("shops")}
+                    className={`flex items-center justify-center gap-1.5 rounded-xl py-2.5 text-xs font-extrabold transition-all ${
+                      viewMode === "shops" ? "bg-white text-[#003D2B] shadow-xs" : "text-[#003D2B]/70"
+                    }`}
+                  >
+                    <Store className="h-3.5 w-3.5" />
+                    {t.explore.shopsTab} ({merchantCards.length})
+                  </button>
+                </div>
+              )}
             </div>
 
             {/* Dynamic Category Filter Chips (with All Categories) */}
@@ -586,7 +884,60 @@ export function ExploreClient({
                   </>
                 )}
               </div>
-            ) : viewMode === "products" ? (
+            ) : discoveryMode === "nearby" && sessionLocation.status === "granted" ? (
+              <div className="space-y-5">
+                {nearbyRanking.withDistance.length > 0 ? (
+                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
+                    {nearbyRanking.withDistance.map((item) => (
+                      <ShopCard
+                        key={item.card.outlet.id}
+                        card={item.card}
+                        distanceMeters={item.distanceMeters}
+                      />
+                    ))}
+                  </div>
+                ) : maxRadiusKm !== null && nearbyRanking.excludedByRadiusCount > 0 ? (
+                  <div className="rounded-3xl bg-white p-6 text-center border border-[#003D2B]/10 space-y-2.5">
+                    <p className="text-sm font-extrabold text-[#003D2B]">
+                      {t.location.noOutletsWithinRadius(maxRadiusKm, activeTownName)}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setMaxRadiusKm(null)}
+                      className="inline-flex min-h-[38px] items-center rounded-2xl px-4 py-2 text-xs font-extrabold btn-tactile-orange"
+                    >
+                      {t.location.showAnyDistance}
+                    </button>
+                  </div>
+                ) : null}
+
+                {nearbyRanking.withoutCoordinates.length > 0 && (
+                  <section className="space-y-2.5">
+                    <div className="flex items-start gap-2">
+                      <MapPin className="h-4 w-4 text-[#667085] shrink-0 mt-0.5" />
+                      <div>
+                        <h2 className="text-sm font-extrabold text-[#003D2B]">
+                          {t.location.unknownLocationSectionTitle} (
+                          {nearbyRanking.withoutCoordinates.length})
+                        </h2>
+                        <p className="text-xs text-[#667085]">
+                          {t.location.unknownLocationSectionNote}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
+                      {nearbyRanking.withoutCoordinates.map((card) => (
+                        <ShopCard
+                          key={card.outlet.id}
+                          card={card}
+                          showUnknownDistance
+                        />
+                      ))}
+                    </div>
+                  </section>
+                )}
+              </div>
+            ) : viewMode === "products" && discoveryMode === "discover" ? (
               <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-3.5">
                 {products.map((product) => (
                   <ProductCard
@@ -599,7 +950,11 @@ export function ExploreClient({
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
                 {merchantCards.map((card) => (
-                  <ShopCard key={card.outlet.id} card={card} />
+                  <ShopCard
+                    key={card.outlet.id}
+                    card={card}
+                    distanceMeters={distanceByOutletId.get(card.outlet.id) ?? null}
+                  />
                 ))}
               </div>
             )}

@@ -10,7 +10,27 @@ import {
   DiscoveryCacheManager,
   mapNiagaCatalogItems,
   mapNiagaMerchantOutlet,
+  mergeOutletWithCatalogSnapshot,
 } from "@/lib/catalog";
+import {
+  buildOutletDirectionsUrl,
+  classifyGeolocationError,
+  computeHaversineDistanceMeters,
+  evaluateSessionGpsQuality,
+  formatApproximateDistance,
+  formatCompactApproximateDistance,
+  getOutletCoordinates,
+  GPS_LOW_ACCURACY_THRESHOLD_METERS,
+  GPS_STALE_THRESHOLD_MS,
+  normalizeOutletAccessibility,
+  normalizeOutletLocation,
+  normalizeOutletNearbyFacilities,
+  OUTLET_ACCESSIBILITY_KEYS,
+  rankMerchantCardsByDistance,
+  suggestNearestAuthoritativeTown,
+  summarizeOutletAccessibility,
+  validateCoordinates,
+} from "@/lib/location";
 import {
   INQUIRY_RETRY_WINDOW_MS,
   buildGatewayHeaders,
@@ -6246,5 +6266,514 @@ describe("HT-AI01E — OpenAI Agents SDK Cloudflare workerd Runtime Compatibilit
     assert.ok(wranglerRaw.includes('"HITOWN_REQUIRE_AUTHORITATIVE_CONFIG": "true"'));
     assert.ok(wranglerRaw.includes('"HITOWN_WEBHOOKS_ENABLED": "false"'));
     assert.ok(wranglerRaw.includes('"DEEPSEEK_MODEL": "deepseek-flash"'));
+  });
+});
+
+describe("HT-LOC02 — Hi!Town GPS, Nearby Merchant Discovery & Location Awareness", () => {
+  it("validates coordinate pairs strictly (treating 0 as valid) and normalizes HT-LOC01 location, accessibility & nearby_facilities", () => {
+    // 0,0 is valid; partial, NaN, Infinity, strings, and out-of-range pairs are rejected
+    assert.deepEqual(validateCoordinates({ latitude: 0, longitude: 0 }), {
+      latitude: 0,
+      longitude: 0,
+    });
+    assert.deepEqual(validateCoordinates({ latitude: -90, longitude: 180 }), {
+      latitude: -90,
+      longitude: 180,
+    });
+    assert.equal(validateCoordinates({ latitude: 1.85, longitude: null }), null);
+    assert.equal(validateCoordinates({ latitude: null, longitude: 102.93 }), null);
+    assert.equal(validateCoordinates({ latitude: Number.NaN, longitude: 102.93 }), null);
+    assert.equal(validateCoordinates({ latitude: 1.85, longitude: Number.POSITIVE_INFINITY }), null);
+    assert.equal(validateCoordinates({ latitude: 90.001, longitude: 102.93 }), null);
+    assert.equal(validateCoordinates({ latitude: 1.85, longitude: -180.001 }), null);
+    assert.equal(validateCoordinates({ latitude: "1.85", longitude: "102.93" }), null);
+
+    // OpenAPI 1.3 explicit coordinates: null MUST NOT be backfilled from legacy address coordinates
+    const removedCoordsLoc = normalizeOutletLocation(
+      {
+        public_address: "12 Jalan Rahmat, Batu Pahat",
+        coordinates: null,
+        verification_status: "independently_verified",
+        source: "independently_verified",
+        last_verified_at: "2026-12-03T08:00:00Z",
+      },
+      {
+        display_address: "Old Address",
+        latitude: 1.8548,
+        longitude: 102.9325,
+      }
+    );
+    assert.equal(removedCoordsLoc.public_address, "12 Jalan Rahmat, Batu Pahat");
+    assert.equal(removedCoordsLoc.coordinates, null);
+    assert.equal(removedCoordsLoc.verification_status, "independently_verified");
+    assert.equal(removedCoordsLoc.source, "independently_verified");
+    assert.equal(removedCoordsLoc.last_verified_at, "2026-12-03T08:00:00.000Z");
+
+    // Unverified location always strips source & last_verified_at
+    const unverifiedLoc = normalizeOutletLocation({
+      public_address: "Jalan Kluang",
+      coordinates: { latitude: 1.86, longitude: 102.94 },
+      verification_status: "unverified",
+      source: "merchant_declared",
+      last_verified_at: "2026-12-03T08:00:00Z",
+    });
+    assert.equal(unverifiedLoc.verification_status, "unverified");
+    assert.equal(unverifiedLoc.source, null);
+    assert.equal(unverifiedLoc.last_verified_at, null);
+    assert.deepEqual(unverifiedLoc.coordinates, { latitude: 1.86, longitude: 102.94 });
+
+    // Accessibility: all 7 attributes preserved; unknown NEVER becomes yes/no & strips source/date
+    const acc = normalizeOutletAccessibility({
+      wheelchair_accessible_entrance: {
+        status: "yes",
+        source: "independently_verified",
+        last_verified_at: "2026-12-02T10:00:00Z",
+      },
+      accessible_toilet: {
+        status: "no",
+        source: "merchant_declared",
+        last_verified_at: "2026-12-01T09:00:00Z",
+      },
+      step_free_access: {
+        status: "unknown",
+        source: "merchant_declared",
+        last_verified_at: "2026-12-01T09:00:00Z",
+      },
+    });
+    assert.equal(OUTLET_ACCESSIBILITY_KEYS.length, 7);
+    assert.equal(acc.wheelchair_accessible_entrance.status, "yes");
+    assert.equal(acc.wheelchair_accessible_entrance.source, "independently_verified");
+    assert.equal(acc.accessible_toilet.status, "no");
+    assert.equal(acc.accessible_toilet.source, "merchant_declared");
+    assert.equal(acc.step_free_access.status, "unknown");
+    assert.equal(acc.step_free_access.source, null);
+    assert.equal(acc.step_free_access.last_verified_at, null);
+    assert.equal(acc.oku_parking.status, "unknown");
+
+    const accSummary = summarizeOutletAccessibility(acc);
+    assert.equal(accSummary.hasAnyDisclosed, true);
+    assert.equal(accSummary.disclosed.length, 2);
+    assert.equal(accSummary.undisclosed.length, 5);
+
+    // Nearby facilities: deduplicated to max 1 per allowed type (max 5); empty stays empty
+    assert.deepEqual(normalizeOutletNearbyFacilities([]), []);
+    const facs = normalizeOutletNearbyFacilities([
+      {
+        type: "onsite_surau",
+        name: "Surau Tingkat 1",
+        coordinates: { latitude: 1.855, longitude: 102.933 },
+        source: "merchant_declared",
+        last_verified_at: "2026-12-02T00:00:00Z",
+      },
+      {
+        type: "onsite_surau",
+        name: "Duplicate Surau Ignored",
+        coordinates: null,
+        source: "merchant_declared",
+        last_verified_at: null,
+      },
+      {
+        type: "public_parking",
+        name: "Majlis Perbandaran Lot",
+        coordinates: null,
+        source: "independently_verified",
+        last_verified_at: "2026-12-03T00:00:00Z",
+      },
+      {
+        type: "invalid_type",
+        name: "Should be ignored",
+      },
+    ]);
+    assert.equal(facs.length, 2);
+    assert.equal(facs[0].name, "Surau Tingkat 1");
+    assert.equal(facs[1].type, "public_parking");
+  });
+
+  it("computes accurate Haversine distances, formats EN/BM/ZH approximations, and ranks outlets deterministically within town boundaries", () => {
+    const bpOrigin = { latitude: 1.8548, longitude: 102.9325 };
+    const muarPoint = { latitude: 2.0442, longitude: 102.5689 };
+    const bpToMuarKm = (computeHaversineDistanceMeters(bpOrigin, muarPoint) ?? 0) / 1000;
+    assert.ok(bpToMuarKm > 44 && bpToMuarKm < 47, `Unexpected BP->Muar km: ${bpToMuarKm}`);
+
+    // Short ~350 m distance
+    const nearbyPoint = { latitude: 1.85795, longitude: 102.9325 };
+    const shortMeters = computeHaversineDistanceMeters(bpOrigin, nearbyPoint)!;
+    assert.ok(shortMeters >= 340 && shortMeters <= 360, `Unexpected short meters: ${shortMeters}`);
+
+    // Approximate formatting in EN, BM, ZH (never driving routes or travel times)
+    assert.equal(formatApproximateDistance(350, "en"), "About 350 m away");
+    assert.equal(formatApproximateDistance(1240, "en"), "About 1.2 km away");
+    assert.equal(formatApproximateDistance(350, "bm"), "Kira-kira 350 m dari sini");
+    assert.equal(formatApproximateDistance(1240, "bm"), "Kira-kira 1.2 km dari sini");
+    assert.equal(formatApproximateDistance(350, "zh"), "距离约 350 米");
+    assert.equal(formatApproximateDistance(1240, "zh"), "距离约 1.2 公里");
+    assert.equal(formatCompactApproximateDistance(350, "en"), "~350 m");
+    assert.equal(formatCompactApproximateDistance(1240, "zh"), "约 1.2 公里");
+
+    const makeCard = (
+      outletId: string,
+      merchantId: string,
+      townId: string,
+      coords: { latitude: number; longitude: number } | null
+    ) => {
+      const mapped = mapNiagaMerchantOutlet({
+        merchant_id: merchantId,
+        outlet_id: outletId,
+        merchant_name: `Shop ${merchantId}`,
+        outlet_name: `Outlet ${outletId}`,
+        town_id: townId,
+        category: "coffee_tea",
+        description: null,
+        logo_url: null,
+        cover_image_url: null,
+        address: { display_address: "Batu Pahat", latitude: null, longitude: null },
+        location: {
+          public_address: "Batu Pahat",
+          coordinates: coords,
+          verification_status: coords ? "merchant_declared" : "unverified",
+          source: coords ? "merchant_declared" : null,
+          last_verified_at: null,
+        },
+        is_open: true,
+        accepting_inquiries: true,
+        next_open_at: null,
+        operating_hours: [],
+        fulfillment_modes: ["self_pickup"],
+        delivery: null,
+        contact_channels: { whatsapp: "60123456789", phone: null },
+        catalog_version: "cat_v1",
+        updated_at: "2026-12-03T00:00:00Z",
+      });
+      return {
+        merchant: mapped.merchant,
+        outlet: mapped.outlet,
+        product_count: 1,
+        highlight_price_sen: 800,
+      };
+    };
+
+    const cards = [
+      // Multi-outlet merchant: outlet_b closer than outlet_a
+      makeCard("out_b", "m_multi", "batu_pahat", { latitude: 1.857, longitude: 102.9325 }), // ~245m
+      makeCard("out_a", "m_multi", "batu_pahat", { latitude: 1.89, longitude: 102.9325 }), // ~3.9km
+      // Exact tie on coordinates -> stable outlet.id tie-breaker (out_tie_1 before out_tie_2)
+      makeCard("out_tie_2", "m_tie2", "batu_pahat", { latitude: 1.86, longitude: 102.9325 }),
+      makeCard("out_tie_1", "m_tie1", "batu_pahat", { latitude: 1.86, longitude: 102.9325 }),
+      // Unknown coordinates -> stays visible in withoutCoordinates
+      makeCard("out_unknown", "m_unk", "batu_pahat", null),
+      // Different town -> MUST NEVER cross town boundaries silently even if very close!
+      makeCard("out_other_town", "m_other", "yong_peng", { latitude: 1.8549, longitude: 102.9325 }),
+    ];
+
+    const rankedAll = rankMerchantCardsByDistance(cards, bpOrigin, {
+      townId: "batu_pahat",
+      maxDistanceKm: null,
+    });
+    assert.deepEqual(
+      rankedAll.withDistance.map((r) => r.card.outlet.id),
+      ["out_b", "out_tie_1", "out_tie_2", "out_a"]
+    );
+    assert.deepEqual(
+      rankedAll.withoutCoordinates.map((c) => c.outlet.id),
+      ["out_unknown"]
+    );
+    assert.equal(rankedAll.excludedByRadiusCount, 0);
+
+    // Within 1 km radius filter excludes out_a (~3.9 km), keeps out_b + tie pair, keeps out_unknown separate
+    const ranked1km = rankMerchantCardsByDistance(cards, bpOrigin, {
+      townId: "batu_pahat",
+      maxDistanceKm: 1,
+    });
+    assert.deepEqual(
+      ranked1km.withDistance.map((r) => r.card.outlet.id),
+      ["out_b", "out_tie_1", "out_tie_2"]
+    );
+    assert.equal(ranked1km.excludedByRadiusCount, 1);
+    assert.equal(ranked1km.withoutCoordinates.length, 1);
+  });
+
+  it("propagates location/accessibility updates, invalidates removed coordinates, and restarts cleanly on 409 CATALOG_CHANGED", async () => {
+    const cache = new CatalogSnapshotCache();
+    const t0 = 1_775_000_000_000;
+
+    // 1. Initial sync has verified coordinates
+    const initialMapped = mapNiagaMerchantOutlet({
+      merchant_id: "m_loc",
+      outlet_id: "out_loc",
+      merchant_name: "Kedai Kopi Rahmat",
+      outlet_name: "Jalan Rahmat",
+      town_id: "batu_pahat",
+      category: "coffee_tea",
+      description: null,
+      logo_url: null,
+      cover_image_url: null,
+      address: { display_address: "10 Jalan Rahmat", latitude: 1.8548, longitude: 102.9325 },
+      location: {
+        public_address: "10 Jalan Rahmat, Batu Pahat",
+        coordinates: { latitude: 1.8548, longitude: 102.9325 },
+        verification_status: "merchant_declared",
+        source: "merchant_declared",
+        last_verified_at: "2026-12-01T00:00:00Z",
+      },
+      is_open: true,
+      accepting_inquiries: true,
+      next_open_at: null,
+      operating_hours: [],
+      fulfillment_modes: ["self_pickup"],
+      delivery: null,
+      contact_channels: { whatsapp: "60123456789", phone: null },
+      catalog_version: "cat_v1",
+      updated_at: "2026-12-01T00:00:00Z",
+    });
+    assert.deepEqual(getOutletCoordinates(initialMapped.outlet), {
+      latitude: 1.8548,
+      longitude: 102.9325,
+    });
+
+    // 2. Catalog sync hits 409 CATALOG_CHANGED mid-pagination and restarts on v2 where coordinates were REMOVED (null)
+    let callCount = 0;
+    const syncRes = await cache.syncCatalog(
+      "m_loc",
+      "out_loc",
+      async ({ cursor }) => {
+        callCount += 1;
+        if (callCount === 1) {
+          return {
+            status: 200,
+            catalog_version: "cat_v1",
+            etag: '"v1"',
+            items: [],
+            next_cursor: "cur_2",
+            location: normalizeOutletLocation({
+              public_address: "Old Stale Address",
+              coordinates: { latitude: 1.8548, longitude: 102.9325 },
+              verification_status: "merchant_declared",
+              source: "merchant_declared",
+              last_verified_at: "2026-12-01T00:00:00Z",
+            }),
+          };
+        }
+        if (callCount === 2 && cursor === "cur_2") {
+          return { status: 409, error_code: "CATALOG_CHANGED" };
+        }
+        return {
+          status: 200,
+          catalog_version: "cat_v2",
+          etag: '"v2"',
+          items: [],
+          next_cursor: null,
+          location: normalizeOutletLocation({
+            public_address: "22 Jalan Rugayah, Batu Pahat",
+            coordinates: null,
+            verification_status: "independently_verified",
+            source: "independently_verified",
+            last_verified_at: "2026-12-03T06:00:00Z",
+          }),
+          accessibility: normalizeOutletAccessibility({
+            wheelchair_accessible_entrance: {
+              status: "yes",
+              source: "independently_verified",
+              last_verified_at: "2026-12-03T06:00:00Z",
+            },
+          }),
+        };
+      },
+      { nowMs: t0 }
+    );
+
+    assert.equal(syncRes.status, "updated");
+    if (syncRes.status === "updated") {
+      assert.equal(syncRes.restarts, 1);
+      assert.equal(syncRes.snapshot.catalogVersion, "cat_v2");
+      const mergedOutlet = mergeOutletWithCatalogSnapshot(initialMapped.outlet, syncRes.snapshot);
+      // Stale v1 coordinates MUST be invalidated to null (never retained!)
+      assert.equal(getOutletCoordinates(mergedOutlet), null);
+      assert.equal(mergedOutlet.location?.public_address, "22 Jalan Rugayah, Batu Pahat");
+      assert.equal(mergedOutlet.address_line, "22 Jalan Rugayah, Batu Pahat");
+      assert.equal(mergedOutlet.accessibility?.wheelchair_accessible_entrance.status, "yes");
+    }
+  });
+
+  it("handles confirmation-only town suggestions, GPS error/quality states, privacy-safe directions URLs, and session-only privacy invariants", () => {
+    // 1. Town suggestion skips null-coordinate towns and preserves coming_soon/suspended status honestly
+    const authoritativeTowns = [
+      {
+        id: "batu_pahat",
+        name: { en: "Batu Pahat", bm: "Batu Pahat", zh: "峇株巴辖" },
+        state: "Johor",
+        state_code: "JHR",
+        state_slug: "johor",
+        status: "active" as const,
+        is_active: true,
+        is_coming_soon: false,
+        sort_order: 1,
+        center_lat: 1.8548,
+        center_lng: 102.9325,
+      },
+      {
+        id: "muar",
+        name: { en: "Muar", bm: "Muar", zh: "麻坡" },
+        state: "Johor",
+        state_code: "JHR",
+        state_slug: "johor",
+        status: "coming_soon" as const,
+        is_active: false,
+        is_coming_soon: true,
+        sort_order: 2,
+        center_lat: 2.0442,
+        center_lng: 102.5689,
+      },
+      {
+        id: "no_coords_town",
+        name: { en: "No Coords", bm: "No Coords", zh: "无坐标" },
+        state: "Johor",
+        state_code: "JHR",
+        state_slug: "johor",
+        status: "active" as const,
+        is_active: true,
+        is_coming_soon: false,
+        sort_order: 3,
+        center_lat: null,
+        center_lng: null,
+      },
+    ];
+
+    const suggestion = suggestNearestAuthoritativeTown(
+      authoritativeTowns,
+      { latitude: 2.045, longitude: 102.57 },
+      "batu_pahat"
+    );
+    assert.ok(suggestion);
+    assert.equal(suggestion.town.id, "muar");
+    assert.equal(suggestion.isDifferentFromCurrent, true);
+    assert.equal(suggestion.isActive, false);
+
+    // When all towns lack coordinates, returns null without inventing coordinates
+    assert.equal(
+      suggestNearestAuthoritativeTown([authoritativeTowns[2]], { latitude: 2.045, longitude: 102.57 }, "batu_pahat"),
+      null
+    );
+
+    // 2. GPS error classification + low-accuracy (> 500m) and stale (> 10 min) checks
+    assert.equal(classifyGeolocationError(1, true), "denied");
+    assert.equal(classifyGeolocationError(3, true), "timeout");
+    assert.equal(classifyGeolocationError(2, true), "unavailable");
+    assert.equal(classifyGeolocationError(2, false), "offline");
+
+    const nowMs = 1_775_000_000_000;
+    const goodQuality = evaluateSessionGpsQuality(
+      {
+        status: "granted",
+        coordinates: { latitude: 1.8548, longitude: 102.9325 },
+        accuracyMeters: 45,
+        observedAtMs: nowMs - 60_000,
+      },
+      nowMs
+    );
+    assert.equal(goodQuality.isLowAccuracy, false);
+    assert.equal(goodQuality.isStale, false);
+
+    const poorStaleQuality = evaluateSessionGpsQuality(
+      {
+        status: "granted",
+        coordinates: { latitude: 1.8548, longitude: 102.9325 },
+        accuracyMeters: GPS_LOW_ACCURACY_THRESHOLD_METERS + 150,
+        observedAtMs: nowMs - GPS_STALE_THRESHOLD_MS - 1_000,
+      },
+      nowMs
+    );
+    assert.equal(poorStaleQuality.isLowAccuracy, true);
+    assert.equal(poorStaleQuality.isStale, true);
+
+    // 3. Directions URL uses ONLY outlet coordinates or public address — NEVER customer origin
+    const coordDirUrl = buildOutletDirectionsUrl({
+      outlet_name: "MUU TEA",
+      address_line: "Jalan Rahmat",
+      location: {
+        public_address: "Jalan Rahmat, Batu Pahat",
+        coordinates: { latitude: 1.8548, longitude: 102.9325 },
+        verification_status: "merchant_declared",
+        source: "merchant_declared",
+        last_verified_at: null,
+      },
+    });
+    assert.ok(coordDirUrl);
+    assert.equal(coordDirUrl.includes("destination=1.8548%2C102.9325"), true);
+    assert.equal(coordDirUrl.includes("origin="), false);
+
+    const addrDirUrl = buildOutletDirectionsUrl({
+      outlet_name: "Kopi Lama",
+      address_line: "12 Jalan Penggaram, Batu Pahat",
+      location: {
+        public_address: "12 Jalan Penggaram, Batu Pahat",
+        coordinates: null,
+        verification_status: "unverified",
+        source: null,
+        last_verified_at: null,
+      },
+    });
+    assert.ok(addrDirUrl);
+    assert.equal(addrDirUrl.includes("origin="), false);
+    assert.equal(addrDirUrl.includes(encodeURIComponent("Kopi Lama, 12 Jalan Penggaram, Batu Pahat")), true);
+
+    assert.equal(
+      buildOutletDirectionsUrl({
+        outlet_name: "No Location Outlet",
+        address_line: "",
+        location: {
+          public_address: null,
+          coordinates: null,
+          verification_status: "unverified",
+          source: null,
+          last_verified_at: null,
+        },
+      }),
+      null
+    );
+
+    // 4. Privacy & UI invariants: no watchPosition, no persisted coordinates, 5-tab nav & 7-part Home order intact
+    const appProviderSrc = fs.readFileSync(path.join(process.cwd(), "src/components/AppProvider.tsx"), "utf8");
+    const homeSrc = fs.readFileSync(path.join(process.cwd(), "src/components/HomeClient.tsx"), "utf8");
+    const exploreSrc = fs.readFileSync(path.join(process.cwd(), "src/components/ExploreClient.tsx"), "utf8");
+    const townSheetSrc = fs.readFileSync(path.join(process.cwd(), "src/components/TownSelectorSheet.tsx"), "utf8");
+    const consumerSyncSrc = fs.readFileSync(path.join(process.cwd(), "src/lib/consumer-sync.ts"), "utf8");
+
+    for (const src of [appProviderSrc, homeSrc, exploreSrc, townSheetSrc]) {
+      assert.equal(
+        /geolocation\s*\.\s*watchPosition/.test(src),
+        false,
+        "Must NEVER call continuous geolocation.watchPosition"
+      );
+    }
+    assert.equal(appProviderSrc.includes("sessionLocation") && appProviderSrc.includes("localStorage.setItem(\"hitown_location"), false);
+    assert.equal(consumerSyncSrc.includes("sessionLocation"), false);
+    assert.equal(PRIMARY_NAV_ITEMS.length, 5);
+
+    // Verify 7-part Home order preserved (Happening in Town -> Ask Hi!Town AI -> Explore your town -> Shops in Town)
+    const idxEvents = homeSrc.indexOf("<HappeningInTownSection");
+    const idxAi = homeSrc.indexOf("4. Ask Hi!Town AI");
+    const idxExploreCats = homeSrc.indexOf('data-testid="explore-your-town-section"');
+    const idxShops = homeSrc.indexOf("Merchant-First Shelf: Shops in Town");
+    assert.ok(idxEvents > 0 && idxEvents < idxAi && idxAi < idxExploreCats && idxExploreCats < idxShops);
+
+    // All EN / BM / ZH location & accessibility dictionary keys populated
+    for (const locale of ["en", "bm", "zh"] as const) {
+      const loc = DICTIONARIES[locale].location;
+      assert.ok(loc.findNearby.length > 0);
+      assert.ok(loc.useMyLocation.length > 0);
+      assert.ok(loc.refreshLocation.length > 0);
+      assert.ok(loc.clearLocation.length > 0);
+      assert.ok(loc.errorDenied.length > 0);
+      assert.ok(loc.errorTimeout.length > 0);
+      assert.ok(loc.errorUnavailable.length > 0);
+      assert.ok(loc.errorUnsupported.length > 0);
+      assert.ok(loc.errorOffline.length > 0);
+      assert.ok(loc.verificationIndependentlyVerified.length > 0);
+      assert.ok(loc.verificationMerchantDeclared.length > 0);
+      assert.ok(loc.accessibilityUnknown.length > 0);
+      for (const key of OUTLET_ACCESSIBILITY_KEYS) {
+        assert.ok(loc.accessibilityLabels[key].length > 0);
+      }
+    }
   });
 });

@@ -14,6 +14,11 @@ import {
   resolveMarketplaceCategoryId,
   type ResolveCategoryOptions,
 } from "@/lib/marketplace-categories";
+import {
+  normalizeOutletAccessibility,
+  normalizeOutletLocation,
+  normalizeOutletNearbyFacilities,
+} from "@/lib/location";
 import { getMarketplaceConfig } from "@/lib/marketplace-config";
 import {
   fetchGatewayCatalogPage,
@@ -43,6 +48,9 @@ import type {
   Merchant,
   MerchantOutletCard,
   Outlet,
+  OutletAccessibility,
+  OutletLocation,
+  OutletNearbyFacility,
   Product,
   ProductOption,
   ProductOptionGroup,
@@ -235,6 +243,9 @@ export interface CatalogPageResult {
   etag?: string | null;
   items?: Product[];
   next_cursor?: string | null;
+  location?: OutletLocation;
+  accessibility?: OutletAccessibility;
+  nearby_facilities?: OutletNearbyFacility[];
 }
 
 export type CatalogPageFetcher = (params: {
@@ -251,6 +262,9 @@ export interface CachedCatalogSnapshot {
   catalogVersion: string;
   etag: string | null;
   products: Product[];
+  location?: OutletLocation;
+  accessibility?: OutletAccessibility;
+  nearby_facilities?: OutletNearbyFacility[];
   lastValidatedAt: number;
 }
 
@@ -307,6 +321,9 @@ export class CatalogSnapshotCache {
       let cursor: string | null = null;
       let expectedVersion: string | null = null;
       let generationEtag: string | null = null;
+      let generationLocation: OutletLocation | undefined = undefined;
+      let generationAccessibility: OutletAccessibility | undefined = undefined;
+      let generationNearbyFacilities: OutletNearbyFacility[] | undefined = undefined;
       const collected: Product[] = [];
       let needsRestart = false;
 
@@ -356,6 +373,15 @@ export class CatalogSnapshotCache {
         if (page.items) {
           collected.push(...page.items);
         }
+        if (page.location !== undefined) {
+          generationLocation = page.location;
+        }
+        if (page.accessibility !== undefined) {
+          generationAccessibility = page.accessibility;
+        }
+        if (page.nearby_facilities !== undefined) {
+          generationNearbyFacilities = page.nearby_facilities;
+        }
 
         if (page.next_cursor === null || page.next_cursor === undefined) {
           const snapshot: CachedCatalogSnapshot = {
@@ -364,6 +390,13 @@ export class CatalogSnapshotCache {
             catalogVersion: expectedVersion,
             etag: generationEtag,
             products: collected,
+            ...(generationLocation !== undefined ? { location: generationLocation } : {}),
+            ...(generationAccessibility !== undefined
+              ? { accessibility: generationAccessibility }
+              : {}),
+            ...(generationNearbyFacilities !== undefined
+              ? { nearby_facilities: generationNearbyFacilities }
+              : {}),
             lastValidatedAt: nowMs,
           };
           this.snapshots.set(k, snapshot);
@@ -454,13 +487,22 @@ export function mapNiagaMerchantOutlet(
     preferred: raw.contact_channels.whatsapp ? "whatsapp" : "phone",
   };
 
+  const legacyAddress = raw.address?.display_address ?? "";
+  const normalizedLocation = normalizeOutletLocation(raw.location, raw.address);
+  const normalizedAccessibility = normalizeOutletAccessibility(raw.accessibility);
+  const normalizedNearbyFacilities = normalizeOutletNearbyFacilities(raw.nearby_facilities);
+  const effectiveAddress = normalizedLocation.public_address ?? legacyAddress;
+
   const outlet: Outlet = {
     id: raw.outlet_id,
     merchant_id: raw.merchant_id,
     town_id: normalizeTownId(raw.town_id),
     outlet_name: raw.outlet_name,
-    address_line: raw.address.display_address,
-    area_label: raw.address.display_address,
+    address_line: effectiveAddress,
+    area_label: effectiveAddress,
+    location: normalizedLocation,
+    accessibility: normalizedAccessibility,
+    nearby_facilities: normalizedNearbyFacilities,
     is_open: raw.is_open,
     accepting_inquiries: raw.accepting_inquiries,
     next_open_at: raw.next_open_at,
@@ -715,6 +757,36 @@ async function purgeOutletCatalogInSupabase(outletId: string, nowIso: string): P
 // Live Gateway Sync Orchestration (NEVER falls back to fictional seed in live mode)
 // ============================================================================
 
+export function mergeOutletWithCatalogSnapshot(
+  outlet: Outlet,
+  catSnapshot: CachedCatalogSnapshot | null
+): Outlet {
+  if (!catSnapshot) return outlet;
+  const nextLocation = catSnapshot.location ?? outlet.location;
+  const nextAddress =
+    catSnapshot.location !== undefined
+      ? catSnapshot.location.public_address ?? ""
+      : outlet.address_line;
+  const nextArea =
+    catSnapshot.location !== undefined
+      ? catSnapshot.location.public_address ?? ""
+      : outlet.area_label;
+
+  return {
+    ...outlet,
+    catalog_version: catSnapshot.catalogVersion,
+    address_line: nextAddress,
+    area_label: nextArea,
+    ...(nextLocation !== undefined ? { location: nextLocation } : {}),
+    ...(catSnapshot.accessibility !== undefined
+      ? { accessibility: catSnapshot.accessibility }
+      : {}),
+    ...(catSnapshot.nearby_facilities !== undefined
+      ? { nearby_facilities: catSnapshot.nearby_facilities }
+      : {}),
+  };
+}
+
 async function syncLiveOutletCatalog(
   merchant: Merchant,
   outlet: Outlet,
@@ -778,12 +850,30 @@ async function syncLiveOutletCatalog(
         items: res.page.items,
       });
 
+      const normalizedLocation =
+        res.page.location !== undefined
+          ? normalizeOutletLocation(res.page.location)
+          : undefined;
+      const normalizedAccessibility =
+        res.page.accessibility !== undefined
+          ? normalizeOutletAccessibility(res.page.accessibility)
+          : undefined;
+      const normalizedNearbyFacilities =
+        res.page.nearby_facilities !== undefined
+          ? normalizeOutletNearbyFacilities(res.page.nearby_facilities)
+          : undefined;
+
       return {
         status: 200,
         catalog_version: res.page.catalog_version,
         etag: res.etag,
         items: mappedItems,
         next_cursor: res.page.next_cursor,
+        ...(normalizedLocation !== undefined ? { location: normalizedLocation } : {}),
+        ...(normalizedAccessibility !== undefined ? { accessibility: normalizedAccessibility } : {}),
+        ...(normalizedNearbyFacilities !== undefined
+          ? { nearby_facilities: normalizedNearbyFacilities }
+          : {}),
       };
     },
     { limit: CATALOG_DEFAULT_LIMIT, nowMs }
@@ -903,11 +993,10 @@ async function loadLiveCatalogSnapshot(
           categoryResolveOptions
         ),
   }));
-  const outlets = fresh.map((f) => f.outlet);
-
   const catalogSnapshots = await Promise.all(
     fresh.map(({ merchant, outlet }) => syncLiveOutletCatalog(merchant, outlet, nowMs, config))
   );
+  const outlets = fresh.map((f, idx) => mergeOutletWithCatalogSnapshot(f.outlet, catalogSnapshots[idx]));
   const products = catalogSnapshots.flatMap((snap) => (snap ? snap.products : []));
 
   return {
@@ -1340,10 +1429,7 @@ export async function getOutletCatalog(merchantId: string, outletId?: string) {
       return null;
     }
 
-    const outletWithVersion: Outlet = {
-      ...found.outlet,
-      catalog_version: catSnapshot.catalogVersion,
-    };
+    const outletWithVersion = mergeOutletWithCatalogSnapshot(found.outlet, catSnapshot);
 
     const category = config.categories.find((c) => c.id === found!.merchant.category_id);
 

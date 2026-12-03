@@ -2,19 +2,26 @@
 
 import React from "react";
 import Link from "next/link";
-import { Bike, Clock, MapPin, ShoppingBag, ChevronRight } from "lucide-react";
+import { Bike, Clock, LocateFixed, MapPin, ShoppingBag, ChevronRight } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
 import { CategoryIcon } from "@/components/CategoryIcon";
 import { SaveButton } from "@/components/SaveButton";
 import { hasDistinctOutletName } from "@/lib/catalog-freshness";
 import { formatMYR, pickLocalized } from "@/lib/i18n";
+import { formatCompactApproximateDistance } from "@/lib/location";
 import type { MerchantOutletCard } from "@/types/hitown";
 
 interface ShopCardProps {
   card: MerchantOutletCard;
+  distanceMeters?: number | null;
+  showUnknownDistance?: boolean;
 }
 
-export const ShopCard = React.memo(function ShopCard({ card }: ShopCardProps) {
+export const ShopCard = React.memo(function ShopCard({
+  card,
+  distanceMeters,
+  showUnknownDistance = false,
+}: ShopCardProps) {
   const { locale, t, categories, isMerchantSaved, toggleFavouriteMerchant } = useApp();
   const { merchant, outlet } = card;
   const saved = isMerchantSaved(merchant.id, outlet.id);
@@ -94,6 +101,19 @@ export const ShopCard = React.memo(function ShopCard({ card }: ShopCardProps) {
                 </span>
               </span>
             )}
+            {distanceMeters != null && Number.isFinite(distanceMeters) ? (
+              <span
+                title={t.location.approximateNote}
+                className="inline-flex items-center gap-1 rounded-full bg-[#E8F3EC] border border-[#003D2B]/15 px-2 py-0.5 text-[10px] font-extrabold text-[#003D2B]"
+              >
+                <LocateFixed className="h-2.5 w-2.5 text-[#FF6500]" />
+                <span>{formatCompactApproximateDistance(distanceMeters, locale)}</span>
+              </span>
+            ) : showUnknownDistance ? (
+              <span className="inline-flex items-center gap-1 rounded-full bg-gray-100 border border-gray-200 px-2 py-0.5 text-[10px] font-bold text-[#667085]">
+                {t.location.unknownLocationBadge}
+              </span>
+            ) : null}
           </div>
 
           <p className="mt-1 line-clamp-1 text-xs text-[#667085]">

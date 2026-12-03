@@ -3,14 +3,21 @@
 import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
+  Accessibility,
   ArrowLeft,
   Bike,
+  CheckCircle2,
   Clock,
+  ExternalLink,
   Info,
+  LocateFixed,
   MapPin,
+  Navigation,
   Plus,
+  ShieldCheck,
   ShoppingBag,
   SlidersHorizontal,
+  XCircle,
 } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
 import { CategoryIcon } from "@/components/CategoryIcon";
@@ -19,6 +26,14 @@ import { FloatingRequestBar } from "@/components/FloatingRequestBar";
 import { SaveButton } from "@/components/SaveButton";
 import { hasDistinctOutletName } from "@/lib/catalog-freshness";
 import { formatMYR, pickLocalized } from "@/lib/i18n";
+import {
+  buildOutletDirectionsUrl,
+  computeHaversineDistanceMeters,
+  formatApproximateDistance,
+  formatVerificationDateMYT,
+  getOutletCoordinates,
+  summarizeOutletAccessibility,
+} from "@/lib/location";
 import type { Category, Merchant, Outlet, Product } from "@/types/hitown";
 
 interface OutletCatalogClientProps {
@@ -38,6 +53,7 @@ export function OutletCatalogClient({
     locale,
     t,
     categories,
+    sessionLocation,
     addItemToCart,
     markOutletVisited,
     markProductViewed,
@@ -67,6 +83,28 @@ export function OutletCatalogClient({
     }
     return Array.from(map.entries());
   }, [products]);
+
+  const outletCoords = useMemo(() => getOutletCoordinates(outlet), [outlet]);
+  const distanceMeters = useMemo(() => {
+    if (sessionLocation.status !== "granted" || !sessionLocation.coordinates || !outletCoords) {
+      return null;
+    }
+    return computeHaversineDistanceMeters(sessionLocation.coordinates, outletCoords);
+  }, [sessionLocation.status, sessionLocation.coordinates, outletCoords]);
+
+  const effectivePublicAddress =
+    outlet.location?.public_address ?? (outlet.address_line?.trim() || null);
+  const directionsUrl = useMemo(() => buildOutletDirectionsUrl(outlet), [outlet]);
+  const locationVerificationStatus = outlet.location?.verification_status ?? "unverified";
+  const locationVerifiedDate = formatVerificationDateMYT(outlet.location?.last_verified_at, locale);
+  const showAddressWithoutCoordsNote =
+    Boolean(effectivePublicAddress) &&
+    !outletCoords &&
+    locationVerificationStatus !== "unverified";
+  const accessibilitySummary = useMemo(
+    () => summarizeOutletAccessibility(outlet.accessibility),
+    [outlet.accessibility]
+  );
 
   const statusPill = outlet.is_open
     ? { label: t.common.open, cls: "bg-[#E8F3EC] text-[#003D2B] border-[#003D2B]/15" }
@@ -227,6 +265,185 @@ export function OutletCatalogClient({
             <Info className="h-4 w-4 shrink-0 mt-0.5 text-[#003D2B]" />
             <p className="leading-relaxed">{pickLocalized(outlet.delivery_note, locale)}</p>
           </div>
+        </div>
+
+        {/* HT-LOC02 Lightweight Location & Accessibility Cards */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+          {/* Location & Directions Card */}
+          <section
+            aria-label={t.location.locationSectionTitle}
+            className="rounded-3xl bg-white p-4 border border-[#003D2B]/10 shadow-xs space-y-3"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-extrabold text-[#003D2B] flex items-center gap-1.5">
+                <MapPin className="h-4 w-4 text-[#FF6500]" />
+                <span>{t.location.locationSectionTitle}</span>
+              </h2>
+              {distanceMeters !== null && (
+                <span
+                  title={t.location.approximateNote}
+                  className="inline-flex items-center gap-1 rounded-full bg-[#E8F3EC] border border-[#003D2B]/15 px-2.5 py-0.5 text-[11px] font-extrabold text-[#003D2B]"
+                >
+                  <LocateFixed className="h-3 w-3 text-[#FF6500]" />
+                  <span>{formatApproximateDistance(distanceMeters, locale)}</span>
+                </span>
+              )}
+            </div>
+
+            {effectivePublicAddress ? (
+              <p className="text-xs font-medium text-[#202520] leading-relaxed">
+                {effectivePublicAddress}
+              </p>
+            ) : (
+              <p className="text-xs text-[#667085] leading-relaxed">
+                {t.location.addressUnavailable}
+              </p>
+            )}
+
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span
+                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-extrabold border ${
+                  locationVerificationStatus === "independently_verified"
+                    ? "bg-[#E8F3EC] text-[#003D2B] border-[#003D2B]/20"
+                    : locationVerificationStatus === "merchant_declared"
+                    ? "bg-[#FFF7E8] text-[#003D2B] border-[#FFC400]"
+                    : "bg-gray-100 text-[#667085] border-gray-200"
+                }`}
+              >
+                <ShieldCheck className="h-3 w-3 text-[#FF6500]" />
+                <span>
+                  {locationVerificationStatus === "independently_verified"
+                    ? t.location.verificationIndependentlyVerified
+                    : locationVerificationStatus === "merchant_declared"
+                    ? t.location.verificationMerchantDeclared
+                    : t.location.verificationUnverified}
+                </span>
+              </span>
+              {locationVerifiedDate && (
+                <span className="text-[11px] font-semibold text-[#667085]">
+                  {t.location.recordedOn(locationVerifiedDate)}
+                </span>
+              )}
+            </div>
+
+            {showAddressWithoutCoordsNote && (
+              <p className="rounded-xl bg-[#FFF7E8] border border-[#003D2B]/10 px-3 py-2 text-[11px] font-medium text-[#667085] leading-relaxed">
+                {t.location.addressVerifiedCoordsMissingNote}
+              </p>
+            )}
+
+            {directionsUrl ? (
+              <div className="pt-0.5 flex flex-wrap items-center justify-between gap-2">
+                <a
+                  href={directionsUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-2xl bg-[#003D2B] px-4 py-2 text-xs font-extrabold text-white hover:bg-[#004D36] active:scale-95 transition-all"
+                >
+                  <Navigation className="h-3.5 w-3.5 text-[#FFC400]" />
+                  <span>{t.location.getDirections}</span>
+                  <ExternalLink className="h-3 w-3 opacity-80" />
+                </a>
+                {distanceMeters !== null && (
+                  <span className="text-[10px] font-semibold text-[#667085]">
+                    {t.location.approximateNote}
+                  </span>
+                )}
+              </div>
+            ) : (
+              <p className="text-[11px] font-medium text-[#667085]">
+                {t.location.directionsUnavailable}
+              </p>
+            )}
+          </section>
+
+          {/* Accessibility Card */}
+          <section
+            aria-label={t.location.accessibilitySectionTitle}
+            className="rounded-3xl bg-white p-4 border border-[#003D2B]/10 shadow-xs space-y-3"
+          >
+            <h2 className="text-sm font-extrabold text-[#003D2B] flex items-center gap-1.5">
+              <Accessibility className="h-4 w-4 text-[#FF6500]" />
+              <span>{t.location.accessibilitySectionTitle}</span>
+            </h2>
+
+            {accessibilitySummary.disclosed.length > 0 ? (
+              <div className="space-y-2">
+                <ul className="space-y-1.5">
+                  {accessibilitySummary.disclosed.map(({ key, assertion }) => {
+                    const verifiedDate = formatVerificationDateMYT(
+                      assertion.last_verified_at,
+                      locale
+                    );
+                    const provenanceLabel =
+                      assertion.source === "independently_verified"
+                        ? t.location.verificationIndependentlyVerified
+                        : t.location.verificationMerchantDeclared;
+                    return (
+                      <li
+                        key={key}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[#FFF7E8]/70 border border-[#003D2B]/8 px-3 py-2 text-xs"
+                      >
+                        <span className="inline-flex items-center gap-1.5 font-bold text-[#003D2B]">
+                          {assertion.status === "yes" ? (
+                            <CheckCircle2 className="h-3.5 w-3.5 text-[#003D2B] shrink-0" />
+                          ) : (
+                            <XCircle className="h-3.5 w-3.5 text-[#667085] shrink-0" />
+                          )}
+                          <span>{t.location.accessibilityLabels[key]}</span>
+                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-extrabold ${
+                              assertion.status === "yes"
+                                ? "bg-[#E8F3EC] text-[#003D2B]"
+                                : "bg-gray-100 text-[#667085]"
+                            }`}
+                          >
+                            {assertion.status === "yes"
+                              ? t.location.accessibilityYes
+                              : t.location.accessibilityNo}
+                          </span>
+                          <span className="rounded-full bg-white border border-[#003D2B]/12 px-2 py-0.5 text-[10px] font-bold text-[#667085]">
+                            {provenanceLabel}
+                            {verifiedDate ? ` · ${verifiedDate}` : ""}
+                          </span>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+
+                {accessibilitySummary.undisclosed.length > 0 && (
+                  <details className="rounded-2xl bg-[#FFF7E8]/50 border border-[#003D2B]/8 px-3 py-2 text-[11px] text-[#667085]">
+                    <summary className="cursor-pointer font-bold text-[#003D2B]">
+                      {t.location.accessibilityUndisclosedToggle(
+                        accessibilitySummary.undisclosed.length
+                      )}
+                    </summary>
+                    <ul className="mt-2 space-y-1">
+                      {accessibilitySummary.undisclosed.map((key) => (
+                        <li key={key} className="flex items-center justify-between gap-2">
+                          <span>{t.location.accessibilityLabels[key]}</span>
+                          <span className="font-semibold text-[#667085]">
+                            {t.location.accessibilityUnknown}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
+              </div>
+            ) : (
+              <p className="rounded-2xl bg-[#FFF7E8]/60 border border-[#003D2B]/8 px-3 py-2.5 text-xs font-medium text-[#667085]">
+                {t.location.accessibilityNoneDisclosed}
+              </p>
+            )}
+
+            <p className="text-[11px] text-[#667085] leading-relaxed">
+              {t.location.accessibilityDisclaimer}
+            </p>
+          </section>
         </div>
 
         {/* Pre-order / Paused notice */}

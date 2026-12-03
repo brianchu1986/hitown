@@ -11,12 +11,15 @@ import {
   Heart,
   History,
   LayoutGrid,
+  Loader2,
+  LocateFixed,
   MapPin,
   RefreshCw,
   Search,
   Sparkles,
   Store,
   WifiOff,
+  X,
 } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
 import { AskHiTownAi } from "@/components/AskHiTownAi";
@@ -32,6 +35,7 @@ import { TopHeader } from "@/components/TopHeader";
 import { TownStatusCard } from "@/components/TownStatusCard";
 import { useCatalogFreshness } from "@/components/useCatalogFreshness";
 import { pickLocalized } from "@/lib/i18n";
+import { computeHaversineDistanceMeters, getOutletCoordinates } from "@/lib/location";
 import {
   getDynamicCategoryTileStyle,
   isEventsCategoryActive,
@@ -102,6 +106,12 @@ export function HomeClient({
     expireLiveTownCatalog,
     fetchLiveTownCatalog,
     openTownPicker,
+    requestTownChange,
+    sessionLocation,
+    townSuggestion,
+    requestSessionLocation,
+    clearSessionLocation,
+    dismissTownSuggestion,
     personalization,
     authUser,
     addItemToCart,
@@ -419,6 +429,36 @@ export function HomeClient({
     effectiveTowns
   );
 
+  const outletDistanceById = useMemo(() => {
+    const map = new Map<string, number>();
+    if (sessionLocation.status !== "granted" || !sessionLocation.coordinates) {
+      return map;
+    }
+    for (const card of townMerchants) {
+      const coords = getOutletCoordinates(card.outlet);
+      if (coords) {
+        const dist = computeHaversineDistanceMeters(sessionLocation.coordinates, coords);
+        if (dist !== null) {
+          map.set(card.outlet.id, dist);
+        }
+      }
+    }
+    return map;
+  }, [sessionLocation.status, sessionLocation.coordinates, townMerchants]);
+
+  const homeLocationErrorMessage =
+    sessionLocation.status === "denied"
+      ? t.location.errorDenied
+      : sessionLocation.status === "unavailable"
+      ? t.location.errorUnavailable
+      : sessionLocation.status === "timeout"
+      ? t.location.errorTimeout
+      : sessionLocation.status === "unsupported"
+      ? t.location.errorUnsupported
+      : sessionLocation.status === "offline"
+      ? t.location.errorOffline
+      : null;
+
   return (
     <div className="min-h-dvh bg-[#FFF7E8]">
       <TopHeader surface="cream" towns={effectiveTowns} />
@@ -433,7 +473,7 @@ export function HomeClient({
               </h1>
               <p className="mt-1 text-xs sm:text-sm font-semibold text-[#667085]">{t.tagline}</p>
             </div>
-            <div className="flex items-center justify-between gap-2 lg:justify-end">
+            <div className="flex flex-wrap items-center gap-2 lg:justify-end">
               <button
                 type="button"
                 onClick={openTownPicker}
@@ -442,8 +482,114 @@ export function HomeClient({
                 <MapPin className="h-3.5 w-3.5 text-[#FF6500]" />
                 <span>{activeTown.state}</span>
               </button>
+
+              {sessionLocation.status === "granted" ? (
+                <div className="inline-flex items-center gap-1">
+                  <Link
+                    href="/explore?mode=nearby"
+                    className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-full bg-[#003D2B] px-3 py-1.5 text-[11px] font-extrabold text-white hover:bg-[#004D36] active:scale-95 transition-all"
+                  >
+                    <LocateFixed className="h-3.5 w-3.5 text-[#FFC400]" />
+                    <span>{t.location.nearbyActive}</span>
+                  </Link>
+                  <button
+                    type="button"
+                    onClick={clearSessionLocation}
+                    aria-label={t.location.clearLocation}
+                    className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-white border border-[#003D2B]/12 text-[#667085] hover:text-[#003D2B] transition-colors"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={sessionLocation.status === "locating"}
+                  onClick={requestSessionLocation}
+                  className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-full bg-white border border-[#003D2B]/12 px-3 py-1.5 text-[11px] font-extrabold text-[#003D2B] hover:border-[#FF6500] active:scale-95 disabled:opacity-60 transition-all"
+                >
+                  {sessionLocation.status === "locating" ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[#FF6500]" />
+                  ) : (
+                    <LocateFixed className="h-3.5 w-3.5 text-[#FF6500]" />
+                  )}
+                  <span>
+                    {sessionLocation.status === "locating"
+                      ? t.location.locating
+                      : t.location.findNearby}
+                  </span>
+                </button>
+              )}
             </div>
           </div>
+
+          {townSuggestion && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[#E8F3EC] border border-[#003D2B]/15 px-3.5 py-2.5 text-xs">
+              <div className="min-w-0 space-y-0.5">
+                <p className="font-extrabold text-[#003D2B]">
+                  {t.location.areYouNearTown(
+                    pickLocalized(townSuggestion.town.name, locale),
+                    townSuggestion.distanceKm
+                  )}
+                </p>
+                {townSuggestion.town.status === "coming_soon" && (
+                  <p className="text-[11px] font-semibold text-[#003D2B]/80">
+                    {t.location.suggestedTownComingSoonNote(
+                      pickLocalized(townSuggestion.town.name, locale)
+                    )}
+                  </p>
+                )}
+                {townSuggestion.town.status === "suspended" && (
+                  <p className="text-[11px] font-semibold text-amber-900">
+                    {t.location.suggestedTownSuspendedNote(
+                      pickLocalized(townSuggestion.town.name, locale)
+                    )}
+                  </p>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => requestTownChange(townSuggestion.town.id)}
+                  className="min-h-[34px] rounded-xl bg-[#003D2B] px-3 py-1.5 text-[11px] font-extrabold text-white hover:bg-[#004D36] transition-colors"
+                >
+                  {t.location.switchTownCta(pickLocalized(townSuggestion.town.name, locale))}
+                </button>
+                <button
+                  type="button"
+                  onClick={dismissTownSuggestion}
+                  className="min-h-[34px] rounded-xl bg-white/85 border border-[#003D2B]/12 px-2.5 py-1.5 text-[11px] font-bold text-[#003D2B]"
+                >
+                  {t.location.stayHereCta}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {homeLocationErrorMessage && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-white border border-[#FF6500]/25 px-3.5 py-2 text-xs text-[#003D2B]">
+              <p className="font-semibold text-[#667085] leading-snug flex-1 min-w-[200px]">
+                {homeLocationErrorMessage}
+              </p>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={requestSessionLocation}
+                  className="font-extrabold text-[#FF6500] hover:underline"
+                >
+                  {t.location.tryAgain}
+                </button>
+                <button
+                  type="button"
+                  onClick={clearSessionLocation}
+                  aria-label={t.location.clearLocation}
+                  className="text-[#667085] hover:text-[#003D2B]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
 
           <form onSubmit={handleSearchSubmit} className="relative max-w-2xl">
             <Search className="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 h-4.5 w-4.5 text-[#667085]" />
@@ -975,7 +1121,11 @@ export function HomeClient({
                   )}
                   <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
                     {townMerchants.map((card) => (
-                      <ShopCard key={card.outlet.id} card={card} />
+                      <ShopCard
+                        key={card.outlet.id}
+                        card={card}
+                        distanceMeters={outletDistanceById.get(card.outlet.id) ?? null}
+                      />
                     ))}
                   </div>
                 </div>

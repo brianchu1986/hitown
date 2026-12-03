@@ -176,6 +176,60 @@ export interface Merchant {
   is_active: boolean;
 }
 
+export interface OutletCoordinates {
+  latitude: number;
+  longitude: number;
+}
+
+export type OutletLocationSource = "merchant_declared" | "independently_verified" | null;
+
+export type OutletLocationVerificationStatus =
+  | "unverified"
+  | "merchant_declared"
+  | "independently_verified";
+
+export interface OutletLocation {
+  public_address: string | null;
+  coordinates: OutletCoordinates | null;
+  verification_status: OutletLocationVerificationStatus;
+  source: OutletLocationSource;
+  last_verified_at: string | null;
+}
+
+export type OutletAccessibilityStatus = "yes" | "no" | "unknown";
+
+export interface OutletAccessibilityAssertion {
+  status: OutletAccessibilityStatus;
+  source: OutletLocationSource;
+  last_verified_at: string | null;
+}
+
+export type OutletAccessibilityKey =
+  | "wheelchair_accessible_entrance"
+  | "wheelchair_accessible_seating"
+  | "accessible_toilet"
+  | "step_free_access"
+  | "oku_parking"
+  | "family_friendly_facilities"
+  | "baby_changing_facilities";
+
+export type OutletAccessibility = Record<OutletAccessibilityKey, OutletAccessibilityAssertion>;
+
+export type OutletNearbyFacilityType =
+  | "onsite_surau"
+  | "nearby_surau"
+  | "public_parking"
+  | "accessible_parking"
+  | "nearby_public_toilets";
+
+export interface OutletNearbyFacility {
+  type: OutletNearbyFacilityType;
+  name: string;
+  coordinates: OutletCoordinates | null;
+  source: OutletLocationSource;
+  last_verified_at: string | null;
+}
+
 export interface Outlet {
   id: string;
   merchant_id: string;
@@ -193,6 +247,9 @@ export interface Outlet {
   operating_hours_text: string;
   prep_time_label: string;
   contact_channels: ContactChannels;
+  location?: OutletLocation;
+  accessibility?: OutletAccessibility;
+  nearby_facilities?: OutletNearbyFacility[];
   is_active: boolean;
 }
 

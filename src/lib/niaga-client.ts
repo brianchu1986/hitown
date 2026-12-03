@@ -68,6 +68,43 @@ export interface NiagaDeliveryInfo {
   fee_note: string | null;
 }
 
+export interface NiagaOutletLocation {
+  public_address: string | null;
+  coordinates: { latitude: number; longitude: number } | null;
+  verification_status: "unverified" | "merchant_declared" | "independently_verified";
+  source: "merchant_declared" | "independently_verified" | null;
+  last_verified_at: string | null;
+}
+
+export interface NiagaAccessibilityAssertion {
+  status: "yes" | "no" | "unknown";
+  source: "merchant_declared" | "independently_verified" | null;
+  last_verified_at: string | null;
+}
+
+export interface NiagaOutletAccessibility {
+  wheelchair_accessible_entrance?: NiagaAccessibilityAssertion;
+  wheelchair_accessible_seating?: NiagaAccessibilityAssertion;
+  accessible_toilet?: NiagaAccessibilityAssertion;
+  step_free_access?: NiagaAccessibilityAssertion;
+  oku_parking?: NiagaAccessibilityAssertion;
+  family_friendly_facilities?: NiagaAccessibilityAssertion;
+  baby_changing_facilities?: NiagaAccessibilityAssertion;
+}
+
+export interface NiagaNearbyFacility {
+  type:
+    | "onsite_surau"
+    | "nearby_surau"
+    | "public_parking"
+    | "accessible_parking"
+    | "nearby_public_toilets";
+  name: string;
+  coordinates: { latitude: number; longitude: number } | null;
+  source: "merchant_declared" | "independently_verified" | null;
+  last_verified_at: string | null;
+}
+
 export interface NiagaMerchantOutlet {
   merchant_id: string;
   outlet_id: string;
@@ -80,6 +117,9 @@ export interface NiagaMerchantOutlet {
   logo_url: string | null;
   cover_image_url: string | null;
   address: NiagaAddress;
+  location?: NiagaOutletLocation | null;
+  accessibility?: NiagaOutletAccessibility | null;
+  nearby_facilities?: NiagaNearbyFacility[] | null;
   is_open: boolean;
   accepting_inquiries: boolean;
   next_open_at: string | null;
@@ -152,6 +192,9 @@ export interface NiagaCatalogPage {
   currency: "MYR";
   catalog_version: string;
   marketplace_category_id?: string | null;
+  location?: NiagaOutletLocation | null;
+  accessibility?: NiagaOutletAccessibility | null;
+  nearby_facilities?: NiagaNearbyFacility[] | null;
   categories: NiagaCategory[];
   items: NiagaCatalogItem[];
   next_cursor: string | null;

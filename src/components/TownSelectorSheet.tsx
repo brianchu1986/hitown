@@ -13,11 +13,11 @@ import {
   X,
 } from "lucide-react";
 import {
-  findNearestMalaysiaTown,
   groupTownsByState,
   searchMalaysiaTowns,
 } from "@/data/malaysia-locations";
 import { pickLocalized } from "@/lib/i18n";
+import type { SessionGpsState, TownSuggestionResult } from "@/lib/location";
 import { normalizeTownId } from "@/lib/pricing";
 import { matchPostalParentByQuery } from "@/lib/town-compatibility";
 import type { Dictionary } from "@/lib/i18n";
@@ -34,6 +34,10 @@ interface TownSelectorSheetProps {
   locale: Locale;
   t: Dictionary;
   onSelectTown: (townId: string) => void;
+  sessionLocation?: SessionGpsState;
+  nearestTownMatch?: TownSuggestionResult | null;
+  onRequestLocation?: () => void;
+  onClearLocation?: () => void;
 }
 
 export function TownSelectorSheet({
@@ -47,26 +51,25 @@ export function TownSelectorSheet({
   locale,
   t,
   onSelectTown,
+  sessionLocation,
+  nearestTownMatch,
+  onRequestLocation,
+  onClearLocation,
 }: TownSelectorSheetProps) {
   const [query, setQuery] = useState("");
   const [expandedStateCode, setExpandedStateCode] = useState<string | null>(() => {
     const active = towns.find((item) => normalizeTownId(item.id) === normalizeTownId(currentTownId));
     return active?.state_code || "JHR";
   });
-  const [locating, setLocating] = useState(false);
-  const [geoMessage, setGeoMessage] = useState<string | null>(null);
-  const [geoSuggestion, setGeoSuggestion] = useState<{ town: Town; distanceKm: number } | null>(
-    null
-  );
+  const [requestedInSheet, setRequestedInSheet] = useState(false);
 
   const normalizedCurrent = normalizeTownId(currentTownId);
 
-  // Reset transient search query and geolocation hint whenever the sheet closes/reopens
+  // Reset transient search query whenever the sheet closes/reopens
   useEffect(() => {
     if (!open) {
       setQuery("");
-      setGeoMessage(null);
-      setGeoSuggestion(null);
+      setRequestedInSheet(false);
       return;
     }
     const active = towns.find((item) => normalizeTownId(item.id) === normalizedCurrent);
@@ -101,32 +104,32 @@ export function TownSelectorSheet({
     onClose();
   };
 
-  const handleUseMyLocation = () => {
-    setGeoMessage(null);
-    setGeoSuggestion(null);
-    if (typeof navigator === "undefined" || !("geolocation" in navigator)) {
-      setGeoMessage(t.nationwide.locationUnsupported);
-      return;
-    }
+  const locating = sessionLocation?.status === "locating";
 
-    setLocating(true);
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        setLocating(false);
-        const match = findNearestMalaysiaTown(towns, pos.coords.latitude, pos.coords.longitude);
-        if (!match) {
-          setGeoMessage(t.nationwide.locationNotInMalaysia);
-          return;
-        }
-        setGeoSuggestion(match);
-      },
-      () => {
-        setLocating(false);
-        setGeoMessage(t.nationwide.locationDenied);
-      },
-      { enableHighAccuracy: false, timeout: 8000, maximumAge: 120_000 }
-    );
+  const handleUseMyLocation = () => {
+    setRequestedInSheet(true);
+    onRequestLocation?.();
   };
+
+  const geoMessage = (() => {
+    if (!sessionLocation) return null;
+    if (sessionLocation.status === "denied") return t.location.errorDenied;
+    if (sessionLocation.status === "unavailable") return t.location.errorUnavailable;
+    if (sessionLocation.status === "timeout") return t.location.errorTimeout;
+    if (sessionLocation.status === "unsupported") return t.location.errorUnsupported;
+    if (sessionLocation.status === "offline") return t.location.errorOffline;
+    if (sessionLocation.status === "granted" && !nearestTownMatch && requestedInSheet) {
+      return t.nationwide.locationNotInMalaysia;
+    }
+    return null;
+  })();
+
+  const geoSuggestion =
+    sessionLocation?.status === "granted" &&
+    nearestTownMatch &&
+    (requestedInSheet || nearestTownMatch.isDifferentFromCurrent)
+      ? nearestTownMatch
+      : null;
 
   const renderStatusBadge = (town: Town) => {
     if (town.status === "active") {
@@ -209,46 +212,86 @@ export function TownSelectorSheet({
           </div>
 
           {/* Explicit user-triggered geolocation suggestion (never runs automatically) */}
-          <div className="mt-2.5 flex items-center justify-between gap-2">
-            <button
-              type="button"
-              disabled={locating}
-              onClick={handleUseMyLocation}
-              className="inline-flex items-center gap-1.5 rounded-full bg-white border border-[#003D2B]/12 px-3 py-1.5 text-xs font-extrabold text-[#003D2B] hover:border-[#FF6500] disabled:opacity-60 transition-colors"
-            >
-              {locating ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#FF6500]" />
-              ) : (
-                <LocateFixed className="h-3.5 w-3.5 text-[#FF6500]" />
+          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={locating}
+                onClick={handleUseMyLocation}
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full bg-white border border-[#003D2B]/12 px-3 py-1.5 text-xs font-extrabold text-[#003D2B] hover:border-[#FF6500] disabled:opacity-60 transition-colors"
+              >
+                {locating ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#FF6500]" />
+                ) : (
+                  <LocateFixed className="h-3.5 w-3.5 text-[#FF6500]" />
+                )}
+                <span>
+                  {locating
+                    ? t.location.locating
+                    : sessionLocation?.status === "granted"
+                    ? t.location.refreshLocation
+                    : t.location.useMyLocation}
+                </span>
+              </button>
+              {sessionLocation?.status === "granted" && onClearLocation && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRequestedInSheet(false);
+                    onClearLocation();
+                  }}
+                  className="inline-flex min-h-[36px] items-center rounded-full bg-white/80 border border-[#003D2B]/10 px-2.5 py-1.5 text-[11px] font-bold text-[#667085] hover:text-[#003D2B] transition-colors"
+                >
+                  {t.location.clearLocation}
+                </button>
               )}
-              <span>{locating ? t.nationwide.locatingCta : t.nationwide.useMyLocationCta}</span>
-            </button>
+            </div>
             <span className="text-[11px] font-semibold text-[#667085]">
               {states.length} · {towns.length} MY
             </span>
           </div>
 
           {geoSuggestion && (
-            <div className="mt-2.5 flex items-center justify-between gap-2 rounded-2xl bg-[#E8F3EC] border border-[#003D2B]/15 px-3 py-2">
-              <p className="text-xs font-bold text-[#003D2B] leading-snug">
-                {t.nationwide.locationSuggestedLabel(
-                  pickLocalized(geoSuggestion.town.name, locale),
-                  geoSuggestion.town.state,
-                  geoSuggestion.distanceKm
+            <div className="mt-2.5 rounded-2xl bg-[#E8F3EC] border border-[#003D2B]/15 px-3 py-2.5 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-bold text-[#003D2B] leading-snug">
+                  {t.nationwide.locationSuggestedLabel(
+                    pickLocalized(geoSuggestion.town.name, locale),
+                    geoSuggestion.town.state,
+                    geoSuggestion.distanceKm
+                  )}
+                </p>
+                {geoSuggestion.isDifferentFromCurrent && (
+                  <button
+                    type="button"
+                    onClick={() => handleChooseTown(geoSuggestion.town.id)}
+                    className="shrink-0 rounded-xl bg-[#003D2B] px-3 py-1.5 text-[11px] font-extrabold text-white"
+                  >
+                    {t.nationwide.useSuggestedCta}
+                  </button>
                 )}
-              </p>
-              <button
-                type="button"
-                onClick={() => handleChooseTown(geoSuggestion.town.id)}
-                className="shrink-0 rounded-xl bg-[#003D2B] px-3 py-1.5 text-[11px] font-extrabold text-white"
-              >
-                {t.nationwide.useSuggestedCta}
-              </button>
+              </div>
+              {geoSuggestion.town.status === "coming_soon" && (
+                <p className="text-[11px] font-semibold text-[#003D2B]/80">
+                  {t.location.suggestedTownComingSoonNote(
+                    pickLocalized(geoSuggestion.town.name, locale)
+                  )}
+                </p>
+              )}
+              {geoSuggestion.town.status === "suspended" && (
+                <p className="text-[11px] font-semibold text-amber-900">
+                  {t.location.suggestedTownSuspendedNote(
+                    pickLocalized(geoSuggestion.town.name, locale)
+                  )}
+                </p>
+              )}
             </div>
           )}
 
           {geoMessage && (
-            <p className="mt-2 text-[11px] font-semibold text-[#667085]">{geoMessage}</p>
+            <p className="mt-2 text-[11px] font-semibold text-[#667085] leading-relaxed">
+              {geoMessage}
+            </p>
           )}
         </div>
 

@@ -34,6 +34,14 @@ import {
   pickGamificationText,
   type AuthoritativeGamificationSnapshot,
 } from "@/lib/gamification";
+import {
+  classifyGeolocationError,
+  createIdleSessionGpsState,
+  suggestNearestAuthoritativeTown,
+  validateCoordinates,
+  type SessionGpsState,
+  type TownSuggestionResult,
+} from "@/lib/location";
 import { DEFAULT_MARKETPLACE_CATEGORIES } from "@/lib/marketplace-categories";
 import { resolveKnownTown } from "@/lib/merchant-onboarding";
 import {
@@ -167,6 +175,13 @@ interface AppContextValue {
   townPickerOpen: boolean;
   openTownPicker: () => void;
   closeTownPicker: () => void;
+  // HT-LOC02 Session-only GPS & non-binding town suggestion (never persisted or synced)
+  sessionLocation: SessionGpsState;
+  nearestTownMatch: TownSuggestionResult | null;
+  townSuggestion: TownSuggestionResult | null;
+  requestSessionLocation: () => void;
+  clearSessionLocation: () => void;
+  dismissTownSuggestion: () => void;
   cart: RequestCart | null;
   cartItemCount: number;
   cartSubtotalSen: number;
@@ -289,6 +304,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [freePlanOffer, setFreePlanOffer] = useState<MarketplaceFreePlanOffer | null>(null);
   const [compatibility, setCompatibility] = useState<MarketplaceCompatibility | null>(null);
   const [townPickerOpen, setTownPickerOpen] = useState(false);
+
+  // HT-LOC02: Strictly session-only in-memory GPS state (NEVER persisted to storage, synced, or sent to APIs)
+  const [sessionLocation, setSessionLocation] = useState<SessionGpsState>(
+    createIdleSessionGpsState
+  );
+  const [dismissedSuggestedTownId, setDismissedSuggestedTownId] = useState<string | null>(null);
+  const locationRequestEpochRef = useRef<number>(0);
 
   const [cart, setCart] = useState<RequestCart | null>(null);
   const [guestInquiries, setGuestInquiries] = useState<LocalGuestInquirySummary[]>([]);
@@ -1337,6 +1359,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const normalized = normalizeTownId(next);
       townIdRef.current = normalized;
       setTownIdState(normalized);
+      setDismissedSuggestedTownId(null);
       const nextRecents = recordRecentTown(recentTownIdsRef.current, normalized);
       recentTownIdsRef.current = nextRecents;
       setRecentTownIds(nextRecents);
@@ -1550,6 +1573,124 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const openTownPicker = useCallback(() => setTownPickerOpen(true), []);
   const closeTownPicker = useCallback(() => setTownPickerOpen(false), []);
+
+  // Explicit user-triggered single-shot browser geolocation (never automatic, never watchPosition)
+  const requestSessionLocation = useCallback(() => {
+    locationRequestEpochRef.current += 1;
+    const reqEpoch = locationRequestEpochRef.current;
+    setDismissedSuggestedTownId(null);
+
+    if (typeof navigator === "undefined" || !("geolocation" in navigator)) {
+      setSessionLocation({
+        status: "unsupported",
+        coordinates: null,
+        accuracyMeters: null,
+        observedAtMs: null,
+      });
+      return;
+    }
+
+    if (navigator.onLine === false) {
+      setSessionLocation({
+        status: "offline",
+        coordinates: null,
+        accuracyMeters: null,
+        observedAtMs: null,
+      });
+      return;
+    }
+
+    setSessionLocation((prev) => ({
+      ...prev,
+      status: "locating",
+    }));
+
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        if (locationRequestEpochRef.current !== reqEpoch) return;
+        const coords = validateCoordinates({
+          latitude: pos.coords.latitude,
+          longitude: pos.coords.longitude,
+        });
+        if (!coords) {
+          setSessionLocation({
+            status: "unavailable",
+            coordinates: null,
+            accuracyMeters: null,
+            observedAtMs: null,
+          });
+          return;
+        }
+        const accuracy =
+          typeof pos.coords.accuracy === "number" &&
+          Number.isFinite(pos.coords.accuracy) &&
+          pos.coords.accuracy >= 0
+            ? pos.coords.accuracy
+            : null;
+        setSessionLocation({
+          status: "granted",
+          coordinates: coords,
+          accuracyMeters: accuracy,
+          observedAtMs: Date.now(),
+        });
+      },
+      (err) => {
+        if (locationRequestEpochRef.current !== reqEpoch) return;
+        const status = classifyGeolocationError(
+          err?.code,
+          typeof navigator === "undefined" ? true : navigator.onLine !== false
+        );
+        setSessionLocation({
+          status,
+          coordinates: null,
+          accuracyMeters: null,
+          observedAtMs: null,
+        });
+      },
+      {
+        enableHighAccuracy: false,
+        timeout: 10_000,
+        maximumAge: 60_000,
+      }
+    );
+  }, []);
+
+  const clearSessionLocation = useCallback(() => {
+    locationRequestEpochRef.current += 1;
+    setSessionLocation(createIdleSessionGpsState());
+    setDismissedSuggestedTownId(null);
+  }, []);
+
+  const dismissTownSuggestion = useCallback(() => {
+    const match = suggestNearestAuthoritativeTown(
+      towns,
+      sessionLocation.coordinates,
+      townIdRef.current
+    );
+    if (match) {
+      setDismissedSuggestedTownId(normalizeTownId(match.town.id));
+    }
+  }, [towns, sessionLocation.coordinates]);
+
+  const nearestTownMatch = useMemo(() => {
+    if (sessionLocation.status !== "granted" || !sessionLocation.coordinates) {
+      return null;
+    }
+    return suggestNearestAuthoritativeTown(towns, sessionLocation.coordinates, townId);
+  }, [sessionLocation.status, sessionLocation.coordinates, towns, townId]);
+
+  const townSuggestion = useMemo(() => {
+    if (!nearestTownMatch || !nearestTownMatch.isDifferentFromCurrent) {
+      return null;
+    }
+    if (
+      dismissedSuggestedTownId &&
+      normalizeTownId(nearestTownMatch.town.id) === dismissedSuggestedTownId
+    ) {
+      return null;
+    }
+    return nearestTownMatch;
+  }, [nearestTownMatch, dismissedSuggestedTownId]);
 
   const registerOpenModal = useCallback(() => {
     setExternalModalCount((c) => c + 1);
@@ -2337,10 +2478,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     syncedUserIdRef.current = null;
     setAuthUser(null);
     setIsPasswordRecovery(false);
+    clearSessionLocation();
     resetLocalConsumerStateForGuest({ preserveUserIdQueue: prevUserId });
     setSyncStatus(typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "local_only");
     showToast(DICTIONARIES[locale].account.signedOutToast);
-  }, [bumpSessionEpoch, locale, resetLocalConsumerStateForGuest, showToast]);
+  }, [bumpSessionEpoch, clearSessionLocation, locale, resetLocalConsumerStateForGuest, showToast]);
 
   const deleteAccountAndData = useCallback(async (): Promise<{ ok: boolean; error?: string }> => {
     const token = accessTokenRef.current;
@@ -2371,6 +2513,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       syncedUserIdRef.current = null;
       setAuthUser(null);
       setIsPasswordRecovery(false);
+      clearSessionLocation();
       resetLocalConsumerStateForGuest({ clearDeletedUserIdQueue: prevUserId });
       setSyncStatus(
         typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "local_only"
@@ -2380,7 +2523,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     } catch {
       return { ok: false, error: DICTIONARIES[locale].account.errorGeneric };
     }
-  }, [bumpSessionEpoch, locale, resetLocalConsumerStateForGuest, showToast]);
+  }, [bumpSessionEpoch, clearSessionLocation, locale, resetLocalConsumerStateForGuest, showToast]);
 
   const authMode: ConsumerAuthMode = authUser ? "authenticated" : "guest_local";
   const pendingSyncCount = pendingSyncOps.length;
@@ -2438,6 +2581,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       townPickerOpen,
       openTownPicker,
       closeTownPicker,
+      sessionLocation,
+      nearestTownMatch,
+      townSuggestion,
+      requestSessionLocation,
+      clearSessionLocation,
+      dismissTownSuggestion,
       cart,
       cartItemCount,
       cartSubtotalSen,
@@ -2510,6 +2659,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       townPickerOpen,
       openTownPicker,
       closeTownPicker,
+      sessionLocation,
+      nearestTownMatch,
+      townSuggestion,
+      requestSessionLocation,
+      clearSessionLocation,
+      dismissTownSuggestion,
       cart,
       cartItemCount,
       cartSubtotalSen,
@@ -2586,6 +2741,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         locale={locale}
         t={t}
         onSelectTown={requestTownChange}
+        sessionLocation={sessionLocation}
+        nearestTownMatch={nearestTownMatch}
+        onRequestLocation={requestSessionLocation}
+        onClearLocation={clearSessionLocation}
       />
 
       {/* Single-outlet confirmation modal */}
