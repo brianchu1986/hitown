@@ -83,7 +83,7 @@ export function HappeningInTownSection({
               <span>{t.events.happeningInTownTitle}</span>
             </h2>
             {previewMode && (
-              <span className="rounded-full bg-[#FFC400]/30 px-2 py-0.5 text-[10px] font-extrabold text-[#003D2B]">
+              <span className="shrink-0 whitespace-nowrap rounded-full bg-[#FFC400]/30 px-2.5 py-0.5 text-[10px] font-extrabold text-[#003D2B]">
                 {t.events.devPreviewBadge}
               </span>
             )}

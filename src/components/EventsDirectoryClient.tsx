@@ -481,11 +481,13 @@ export function EventsDirectoryClient({
 
                     {/* Date Range Inputs (Asia/Kuala_Lumpur inclusive window) */}
                     <div className="grid grid-cols-2 gap-2 lg:w-[340px] shrink-0">
-                      <label className="flex flex-col gap-1">
+                      <label htmlFor="events-from-date" className="flex flex-col gap-1">
                         <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#667085]">
                           {t.events.dateFromLabel}
                         </span>
                         <input
+                          id="events-from-date"
+                          name="from"
                           type="date"
                           value={fromDate}
                           onChange={(e) => {
@@ -495,11 +497,13 @@ export function EventsDirectoryClient({
                           className="rounded-xl bg-[#FFF7E8]/60 border border-[#003D2B]/12 px-2.5 py-2 text-xs font-semibold text-[#003D2B] focus:border-[#FF6500] focus:bg-white focus:outline-none"
                         />
                       </label>
-                      <label className="flex flex-col gap-1">
+                      <label htmlFor="events-to-date" className="flex flex-col gap-1">
                         <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#667085]">
                           {t.events.dateToLabel}
                         </span>
                         <input
+                          id="events-to-date"
+                          name="to"
                           type="date"
                           value={toDate}
                           min={fromDate || undefined}

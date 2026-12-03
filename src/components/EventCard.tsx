@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+import React, { useState } from "react";
 import Link from "next/link";
 import { CalendarDays, Clock, MapPin, Tag } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
@@ -31,6 +31,7 @@ interface EventCardProps {
 
 export function EventCard({ event, compact = false }: EventCardProps) {
   const { locale, t } = useApp();
+  const [imageError, setImageError] = useState(false);
   const title = pickLocalized(event.title, locale);
   const dt = formatEventDateTimeMYT(event.starts_at, event.ends_at, locale);
   const fee = formatEventFeeDisplay(event.participation_fee_sen, {
@@ -50,12 +51,13 @@ export function EventCard({ event, compact = false }: EventCardProps) {
     >
       {/* Cover Image or Warm Branded Fallback */}
       <div className="relative h-36 sm:h-40 w-full overflow-hidden bg-gradient-to-br from-[#003D2B] via-[#0B5540] to-[#286E70]">
-        {event.cover_image_url ? (
+        {event.cover_image_url && !imageError ? (
           <img
             src={event.cover_image_url}
             alt={title}
             loading="lazy"
             decoding="async"
+            onError={() => setImageError(true)}
             className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03] motion-reduce:transition-none motion-reduce:transform-none"
           />
         ) : (

@@ -66,6 +66,7 @@ export function EventDetailClient({
   const { locale, t, syncMarketplaceMeta } = useApp();
   const [clockMs, setClockMs] = useState<number>(() => Date.now());
   const [copiedLink, setCopiedLink] = useState(false);
+  const [coverError, setCoverError] = useState(false);
 
   useEffect(() => {
     syncMarketplaceMeta({
@@ -273,12 +274,13 @@ export function EventDetailClient({
         {/* Hero Cover & Headline Card */}
         <div className="overflow-hidden rounded-3xl bg-white border border-[#003D2B]/10 shadow-[0_10px_30px_rgba(0,61,43,0.08)]">
           <div className="relative h-56 sm:h-72 lg:h-80 w-full overflow-hidden bg-gradient-to-br from-[#003D2B] via-[#0B5540] to-[#286E70]">
-            {event.cover_image_url ? (
+            {event.cover_image_url && !coverError ? (
               <img
                 src={event.cover_image_url}
                 alt={title}
                 loading="lazy"
                 decoding="async"
+                onError={() => setCoverError(true)}
                 className="h-full w-full object-cover"
               />
             ) : (

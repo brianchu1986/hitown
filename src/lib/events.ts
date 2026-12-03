@@ -133,7 +133,7 @@ export function buildDevPreviewEvents(nowMs: number = Date.now()): CommunityEven
       participation_fee_sen: 0,
       currency: "MYR",
       organizer_name: "Persatuan Komuniti Penggaram",
-      cover_image_url: "/images/local-eats.jpg",
+      cover_image_url: null,
       contact_channels: {
         phone: "+6074312200",
         whatsapp: "+60127890123",
@@ -179,7 +179,7 @@ export function buildDevPreviewEvents(nowMs: number = Date.now()): CommunityEven
             participation_fee_sen: 1500,
             currency: "MYR",
             organizer_name: "BP Urban Sketchers Collective",
-            cover_image_url: "/images/morning-rituals.jpg",
+            cover_image_url: null,
             contact_channels: {
               phone: null,
               whatsapp: "+60197765432",
@@ -225,7 +225,7 @@ export function buildDevPreviewEvents(nowMs: number = Date.now()): CommunityEven
       participation_fee_sen: 0,
       currency: "MYR",
       organizer_name: "Friends of Tasik Y Batu Pahat",
-      cover_image_url: "/images/local-lifestyle.jpg",
+      cover_image_url: null,
       contact_channels: {
         phone: null,
         whatsapp: null, // Intentionally empty to test missing public contacts state
@@ -265,7 +265,7 @@ export function buildDevPreviewEvents(nowMs: number = Date.now()): CommunityEven
       participation_fee_sen: null, // Intentionally null -> "Fee not specified"
       currency: "MYR",
       organizer_name: "Batu Pahat Cultural Guild",
-      cover_image_url: "/images/artisan-bakery.jpg",
+      cover_image_url: null,
       contact_channels: {
         phone: "+6074338811",
         whatsapp: "+60167008811",
