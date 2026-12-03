@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { usePathname } from "next/navigation";
 import {
   AlertCircle,
   ArrowRight,
@@ -11,11 +12,15 @@ import {
   Loader2,
   Lock,
   MapPin,
+  Mic,
+  MicOff,
   RefreshCw,
   RotateCcw,
   Send,
   Sparkles,
+  Square,
   Store,
+  Volume2,
   Wallet,
   X,
 } from "lucide-react";
@@ -25,40 +30,50 @@ import type {
   AiConversationTurn,
   AiDiscoveryResponse,
   AiDiscoverySuccessResponse,
+  AiSpeechSynthesisAdapter,
+  AiVoiceErrorCode,
   AiVoiceSearchAdapter,
 } from "@/lib/ai/types";
+import {
+  createBrowserSpeechRecognitionAdapter,
+  createBrowserSpeechSynthesisAdapter,
+} from "@/lib/ai/voice";
 import { formatMYR } from "@/lib/i18n";
+import type { Locale } from "@/types/hitown";
 
 interface AskHiTownAiProps {
   activeTownId: string;
   activeTownName: string;
   variant?: "home" | "explore";
-  /**
-   * Forward-compatible HT-AI02 voice search adapter hook.
-   * No microphone button is rendered in HT-AI01.
-   */
+  /** Optional injectable HT-AI02 speech recognition adapter (defaults to browser Web Speech API). */
   voiceAdapter?: AiVoiceSearchAdapter;
+  /** Optional injectable HT-AI02 speech synthesis adapter (defaults to browser speechSynthesis). */
+  speechAdapter?: AiSpeechSynthesisAdapter;
 }
 
 interface ChatExchange {
   id: string;
   userPrompt: string;
   budgetMaxRm: number | null;
+  responseLocale: Locale;
   response?: AiDiscoverySuccessResponse;
   error?: { code?: string; message: string; retryable: boolean };
 }
 
 const BUDGET_PRESETS = [15, 30, 50] as const;
+const VOICE_LOCALES: readonly Locale[] = ["en", "bm", "zh"] as const;
 
 export function AskHiTownAi({
   activeTownId,
   activeTownName,
   variant = "home",
-  // Reserved for HT-AI02 voice integration (intentionally unused in HT-AI01 UI)
-  voiceAdapter: _voiceAdapter,
+  voiceAdapter: injectedVoiceAdapter,
+  speechAdapter: injectedSpeechAdapter,
 }: AskHiTownAiProps) {
+  const pathname = usePathname();
   const { locale, t, personalization, authMode, authUser } = useApp();
   const ai = t.aiDiscovery;
+  const voiceCopy = ai.voice;
   const isRegisteredUser = authMode === "authenticated" && Boolean(authUser && !authUser.isAnonymous);
 
   const [aiEnabled, setAiEnabled] = useState<boolean | null>(null);
@@ -68,8 +83,35 @@ export function AskHiTownAi({
   const [exchanges, setExchanges] = useState<ChatExchange[]>([]);
   const [loading, setLoading] = useState(false);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+
+  // HT-AI02 Voice input & spoken reply playback state (strictly client-side, never auto-started)
+  const [spokenLocale, setSpokenLocale] = useState<Locale>(locale);
+  const [voiceAdapterReady, setVoiceAdapterReady] = useState(Boolean(injectedVoiceAdapter));
+  const [voiceSupported, setVoiceSupported] = useState(Boolean(injectedVoiceAdapter?.supported));
+  const [speechSupported, setSpeechSupported] = useState(Boolean(injectedSpeechAdapter?.supported));
+  const [voicesVersion, setVoicesVersion] = useState(0);
+  const [voiceDisclosureAccepted, setVoiceDisclosureAccepted] = useState(false);
+  const [showVoiceDisclosure, setShowVoiceDisclosure] = useState(false);
+  const [voiceListening, setVoiceListening] = useState(false);
+  const [liveTranscript, setLiveTranscript] = useState("");
+  const [voiceNotice, setVoiceNotice] = useState<{
+    kind: "info" | "error";
+    text: string;
+  } | null>(null);
+  const [speakingExchangeId, setSpeakingExchangeId] = useState<string | null>(null);
+  const [spokenExchangeIds, setSpokenExchangeIds] = useState<Record<string, true>>({});
+  const [playbackNoticeByExchangeId, setPlaybackNoticeByExchangeId] = useState<
+    Record<string, string>
+  >({});
+
   const abortRef = useRef<AbortController | null>(null);
   const lastSubmittedRef = useRef<{ prompt: string; budget: number | null } | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const voiceAdapterRef = useRef<AiVoiceSearchAdapter | null>(injectedVoiceAdapter ?? null);
+  const speechAdapterRef = useRef<AiSpeechSynthesisAdapter | null>(injectedSpeechAdapter ?? null);
+  const preListenInputRef = useRef<string>("");
+  const latestTranscriptRef = useRef<string>("");
+  const prevPathnameRef = useRef<string>(pathname);
 
   // Check server-side HITOWN_AI_ENABLED (and optional server-enforced controlled test-account
   // access for registered users) without triggering any paid model calls
@@ -103,21 +145,86 @@ export function AskHiTownAi({
     };
   }, [isRegisteredUser, authUser?.id]);
 
-  // Clean up any in-flight request on unmount
+  // Initialize browser speech adapters strictly on client after hydration (never starts mic or audio)
+  useEffect(() => {
+    const vAdapter = injectedVoiceAdapter ?? createBrowserSpeechRecognitionAdapter();
+    const sAdapter = injectedSpeechAdapter ?? createBrowserSpeechSynthesisAdapter();
+    voiceAdapterRef.current = vAdapter;
+    speechAdapterRef.current = sAdapter;
+    setVoiceSupported(vAdapter.supported);
+    setSpeechSupported(sAdapter.supported);
+    setVoiceAdapterReady(true);
+
+    const unsubscribeVoices = sAdapter.subscribeVoicesChanged?.(() => {
+      setVoicesVersion((v) => v + 1);
+    });
+
+    return () => {
+      unsubscribeVoices?.();
+      vAdapter.cancelListening?.();
+      if (!vAdapter.cancelListening) {
+        vAdapter.stopListening();
+      }
+      sAdapter.stop();
+    };
+  }, [injectedVoiceAdapter, injectedSpeechAdapter]);
+
+  // Keep spoken language aligned with UI language changes by default (user can still override independently)
+  useEffect(() => {
+    setSpokenLocale(locale);
+  }, [locale]);
+
+  const stopAllVoiceActivity = useCallback(() => {
+    const vAdapter = voiceAdapterRef.current;
+    if (vAdapter) {
+      if (vAdapter.cancelListening) {
+        vAdapter.cancelListening();
+      } else {
+        vAdapter.stopListening();
+      }
+    }
+    speechAdapterRef.current?.stop();
+    setVoiceListening(false);
+    setLiveTranscript("");
+    setSpeakingExchangeId(null);
+  }, []);
+
+  // Clean up any in-flight request or active voice session on unmount
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
+      voiceAdapterRef.current?.cancelListening?.();
+      speechAdapterRef.current?.stop();
     };
   }, []);
 
-  // Reset conversation when user signs out or switches accounts
+  // Stop listening & speech playback immediately on route navigation
+  useEffect(() => {
+    if (prevPathnameRef.current !== pathname) {
+      prevPathnameRef.current = pathname;
+      stopAllVoiceActivity();
+    }
+  }, [pathname, stopAllVoiceActivity]);
+
+  // Stop active voice session if panel collapses
+  useEffect(() => {
+    if (!expanded) {
+      stopAllVoiceActivity();
+    }
+  }, [expanded, stopAllVoiceActivity]);
+
+  // Reset conversation & stop voice when user signs out or switches accounts
   useEffect(() => {
     if (!isRegisteredUser) {
       abortRef.current?.abort();
+      stopAllVoiceActivity();
       setLoading(false);
       setExchanges([]);
+      setShowVoiceDisclosure(false);
+      setVoiceNotice(null);
+      setPlaybackNoticeByExchangeId({});
     }
-  }, [isRegisteredUser, authUser?.id]);
+  }, [isRegisteredUser, authUser?.id, stopAllVoiceActivity]);
 
   // Reset conversation notice when town changes
   useEffect(() => {
@@ -140,8 +247,13 @@ export function AskHiTownAi({
       const prompt = rawPrompt.trim();
       if (!prompt || loading || aiEnabled === false || !isRegisteredUser) return;
 
+      stopAllVoiceActivity();
+      setVoiceNotice(null);
+      setShowVoiceDisclosure(false);
+
       const effectiveBudget =
         overrideBudget !== undefined ? overrideBudget : budgetMaxRm;
+      const requestLocale: Locale = spokenLocale;
 
       abortRef.current?.abort();
       const controller = new AbortController();
@@ -158,7 +270,12 @@ export function AskHiTownAi({
 
       setExchanges((prev) => [
         ...prev.slice(-5),
-        { id: exchangeId, userPrompt: prompt, budgetMaxRm: effectiveBudget },
+        {
+          id: exchangeId,
+          userPrompt: prompt,
+          budgetMaxRm: effectiveBudget,
+          responseLocale: requestLocale,
+        },
       ]);
 
       try {
@@ -195,7 +312,7 @@ export function AskHiTownAi({
           body: JSON.stringify({
             prompt,
             townId: activeTownId,
-            locale,
+            locale: requestLocale,
             budgetMaxRm: effectiveBudget,
             history: historySnapshot,
             personalizationContext: {
@@ -276,12 +393,210 @@ export function AskHiTownAi({
       exchanges,
       isRegisteredUser,
       loading,
-      locale,
       personalization.favourite_merchants,
       personalization.favourite_products,
       personalization.recent_outlets,
+      spokenLocale,
+      stopAllVoiceActivity,
     ]
   );
+
+  const mapVoiceErrorMessage = useCallback(
+    (code: AiVoiceErrorCode): string => {
+      switch (code) {
+        case "unsupported":
+          return voiceCopy.unsupportedNotice;
+        case "permission_denied":
+          return voiceCopy.errorPermissionDenied;
+        case "no_microphone":
+          return voiceCopy.errorNoMicrophone;
+        case "no_speech":
+          return voiceCopy.errorNoSpeech;
+        case "timeout":
+          return voiceCopy.errorTimeout;
+        case "network":
+          return voiceCopy.errorNetwork;
+        case "language_not_supported":
+          return voiceCopy.errorLanguageNotSupported;
+        case "cancelled":
+          return voiceCopy.cancelledNotice;
+        case "interrupted":
+          return voiceCopy.errorInterrupted;
+        default:
+          return voiceCopy.errorGeneric;
+      }
+    },
+    [voiceCopy]
+  );
+
+  const beginVoiceRecognition = useCallback(() => {
+    const vAdapter = voiceAdapterRef.current;
+    if (!vAdapter || !vAdapter.supported) {
+      setVoiceNotice({ kind: "error", text: voiceCopy.unsupportedNotice });
+      return;
+    }
+    if (loading || aiEnabled === false || !isRegisteredUser) return;
+
+    // Never play TTS over an active microphone recording
+    speechAdapterRef.current?.stop();
+    setSpeakingExchangeId(null);
+
+    preListenInputRef.current = input;
+    latestTranscriptRef.current = "";
+    setLiveTranscript("");
+    setVoiceNotice(null);
+    setShowVoiceDisclosure(false);
+    setVoiceListening(true);
+
+    vAdapter.startListening({
+      locale: spokenLocale,
+      onStart: () => {
+        setVoiceListening(true);
+      },
+      onTranscript: (event) => {
+        const cleanText = event.transcript;
+        latestTranscriptRef.current = cleanText;
+        setLiveTranscript(cleanText);
+        if (cleanText) {
+          setInput(cleanText);
+        }
+      },
+      onError: (code) => {
+        setVoiceListening(false);
+        setLiveTranscript("");
+        if (code === "cancelled") {
+          setVoiceNotice({ kind: "info", text: voiceCopy.cancelledNotice });
+        } else {
+          setVoiceNotice({ kind: "error", text: mapVoiceErrorMessage(code) });
+        }
+      },
+      onEnd: (reason) => {
+        setVoiceListening(false);
+        setLiveTranscript("");
+        if (reason === "completed" && latestTranscriptRef.current.trim()) {
+          setInput(latestTranscriptRef.current.trim());
+          setVoiceNotice({ kind: "info", text: voiceCopy.reviewBeforeSendHint });
+          window.setTimeout(() => {
+            inputRef.current?.focus();
+          }, 0);
+        }
+      },
+    });
+  }, [
+    aiEnabled,
+    input,
+    isRegisteredUser,
+    loading,
+    mapVoiceErrorMessage,
+    spokenLocale,
+    voiceCopy.cancelledNotice,
+    voiceCopy.reviewBeforeSendHint,
+    voiceCopy.unsupportedNotice,
+  ]);
+
+  const handleMicToggle = () => {
+    if (loading || aiEnabled === false || !isRegisteredUser) return;
+
+    // Repeated tap while listening cleanly stops capture so user can review/edit transcript
+    if (voiceListening) {
+      voiceAdapterRef.current?.stopListening();
+      return;
+    }
+
+    if (!voiceSupported) {
+      setVoiceNotice({ kind: "info", text: voiceCopy.unsupportedNotice });
+      return;
+    }
+
+    if (!voiceDisclosureAccepted) {
+      setShowVoiceDisclosure(true);
+      setVoiceNotice(null);
+      return;
+    }
+
+    beginVoiceRecognition();
+  };
+
+  const handleAcceptVoiceDisclosureAndSpeak = () => {
+    setVoiceDisclosureAccepted(true);
+    setShowVoiceDisclosure(false);
+    beginVoiceRecognition();
+  };
+
+  const handleCancelVoiceListening = () => {
+    if (voiceAdapterRef.current?.cancelListening) {
+      voiceAdapterRef.current.cancelListening();
+    } else {
+      voiceAdapterRef.current?.stopListening();
+    }
+    latestTranscriptRef.current = "";
+    setVoiceListening(false);
+    setLiveTranscript("");
+    setInput(preListenInputRef.current);
+    setVoiceNotice({ kind: "info", text: voiceCopy.cancelledNotice });
+  };
+
+  const handleToggleReplyPlayback = (exchange: ChatExchange) => {
+    const replyText = exchange.response?.reply;
+    if (!replyText) return;
+    const sAdapter = speechAdapterRef.current;
+
+    // Pressing Stop while this exchange is speaking stops immediately
+    if (speakingExchangeId === exchange.id) {
+      sAdapter?.stop();
+      setSpeakingExchangeId(null);
+      return;
+    }
+
+    // Stop any active mic recording before speaking
+    if (voiceListening) {
+      handleCancelVoiceListening();
+    }
+
+    if (!sAdapter || !sAdapter.supported) {
+      setPlaybackNoticeByExchangeId((prev) => ({
+        ...prev,
+        [exchange.id]: voiceCopy.playbackUnavailableNotice,
+      }));
+      return;
+    }
+
+    const targetLocale = exchange.responseLocale;
+    const langLabel = voiceCopy.languageNames[targetLocale];
+    setPlaybackNoticeByExchangeId((prev) => {
+      const next = { ...prev };
+      delete next[exchange.id];
+      return next;
+    });
+
+    const started = sAdapter.speak({
+      text: replyText,
+      locale: targetLocale,
+      onStart: () => {
+        setSpeakingExchangeId(exchange.id);
+        setSpokenExchangeIds((prev) => ({ ...prev, [exchange.id]: true }));
+      },
+      onEnd: () => {
+        setSpeakingExchangeId((prev) => (prev === exchange.id ? null : prev));
+      },
+      onError: (errCode) => {
+        setSpeakingExchangeId((prev) => (prev === exchange.id ? null : prev));
+        if (errCode === "interrupted") return;
+        const msg =
+          errCode === "no_matching_voice"
+            ? voiceCopy.playbackNoMatchingVoiceNotice(langLabel)
+            : errCode === "unsupported"
+            ? voiceCopy.playbackUnavailableNotice
+            : voiceCopy.playbackErrorNotice;
+        setPlaybackNoticeByExchangeId((prev) => ({ ...prev, [exchange.id]: msg }));
+      },
+    });
+
+    if (started) {
+      setSpeakingExchangeId(exchange.id);
+      setSpokenExchangeIds((prev) => ({ ...prev, [exchange.id]: true }));
+    }
+  };
 
   const handleCancel = () => {
     abortRef.current?.abort();
@@ -289,9 +604,13 @@ export function AskHiTownAi({
 
   const handleResetChat = () => {
     abortRef.current?.abort();
+    stopAllVoiceActivity();
     setLoading(false);
     setExchanges([]);
     setStatusNotice(null);
+    setVoiceNotice(null);
+    setPlaybackNoticeByExchangeId({});
+    setSpokenExchangeIds({});
     setInput("");
   };
 
@@ -425,45 +744,227 @@ export function AskHiTownAi({
             </div>
           ) : (
             <>
-          {/* Prompt Input Form */}
+          {/* Prompt Input Form with Accessible Voice Input */}
           <form onSubmit={handleFormSubmit} className="flex flex-col sm:flex-row gap-2">
             <div className="relative flex-1 min-w-0">
               <input
+                ref={inputRef}
                 type="text"
                 name="ai_prompt"
                 maxLength={500}
                 value={input}
                 disabled={loading}
-                onChange={(e) => setInput(e.target.value)}
+                onChange={(e) => {
+                  setInput(e.target.value);
+                  if (voiceNotice?.kind === "info") {
+                    setVoiceNotice(null);
+                  }
+                }}
                 placeholder={ai.inputPlaceholder}
                 aria-label={ai.inputPlaceholder}
                 data-testid="ask-hitown-ai-input"
-                className="w-full min-h-[44px] rounded-2xl bg-[#FFF7E8]/75 border border-[#003D2B]/15 px-3.5 py-2.5 text-sm font-medium text-[#202520] placeholder:text-[#667085] focus:border-[#FF6500] focus:bg-white focus:ring-2 focus:ring-[#FF6500]/15 focus:outline-none disabled:opacity-60"
+                className="w-full min-h-[48px] rounded-2xl bg-[#FFF7E8]/75 border border-[#003D2B]/15 px-3.5 py-2.5 text-sm font-medium text-[#202520] placeholder:text-[#667085] focus:border-[#FF6500] focus:bg-white focus:ring-2 focus:ring-[#FF6500]/15 focus:outline-none disabled:opacity-60"
               />
             </div>
 
-            {loading ? (
+            <div className="flex items-center gap-2 shrink-0">
+              {!loading && (
+                <button
+                  type="button"
+                  onClick={handleMicToggle}
+                  disabled={!voiceAdapterReady}
+                  aria-pressed={voiceListening}
+                  aria-label={
+                    voiceListening
+                      ? voiceCopy.stopListeningCta
+                      : `${voiceCopy.speakCta} (${voiceCopy.languageNames[spokenLocale]})`
+                  }
+                  data-testid="ask-hitown-ai-mic"
+                  className={`inline-flex min-h-[48px] min-w-[48px] shrink-0 items-center justify-center gap-1.5 rounded-2xl border px-3.5 py-2.5 text-xs font-extrabold transition-all active:scale-95 disabled:opacity-50 ${
+                    voiceListening
+                      ? "bg-red-600 text-white border-red-600 shadow-sm"
+                      : voiceSupported
+                      ? "bg-[#E8F3EC] text-[#003D2B] border-[#003D2B]/15 hover:border-[#FF6500]"
+                      : "bg-gray-100 text-[#667085] border-gray-200"
+                  }`}
+                >
+                  {voiceListening ? (
+                    <Square className="h-4 w-4 fill-current" />
+                  ) : voiceSupported ? (
+                    <Mic className="h-4 w-4 text-[#FF6500]" />
+                  ) : (
+                    <MicOff className="h-4 w-4" />
+                  )}
+                  <span>
+                    {voiceListening ? voiceCopy.stopListeningCta : voiceCopy.speakCta}
+                  </span>
+                </button>
+              )}
+
+              {loading ? (
+                <button
+                  type="button"
+                  onClick={handleCancel}
+                  data-testid="ask-hitown-ai-cancel"
+                  className="inline-flex min-h-[48px] flex-1 sm:flex-initial shrink-0 items-center justify-center gap-1.5 rounded-2xl border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-extrabold text-red-700 hover:bg-red-100 transition-colors"
+                >
+                  <X className="h-4 w-4" />
+                  <span>{ai.cancelCta}</span>
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  disabled={!input.trim() || voiceListening}
+                  data-testid="ask-hitown-ai-submit"
+                  className="inline-flex min-h-[48px] flex-1 sm:flex-initial shrink-0 items-center justify-center gap-1.5 rounded-2xl px-5 py-2.5 text-xs font-extrabold btn-tactile-orange disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  <Send className="h-3.5 w-3.5" />
+                  <span>{ai.sendCta}</span>
+                </button>
+              )}
+            </div>
+          </form>
+
+          {/* Spoken Language Selector (EN / BM / 中文 — defaults to UI locale, switchable independently) */}
+          {voiceSupported && (
+            <div
+              className="flex flex-wrap items-center gap-1.5"
+              role="group"
+              aria-label={voiceCopy.spokenLanguageLabel}
+              data-testid="ask-hitown-ai-voice-lang"
+            >
+              <span className="inline-flex items-center gap-1 text-[11px] font-extrabold text-[#003D2B] mr-1">
+                <Mic className="h-3 w-3 text-[#FF6500]" />
+                {voiceCopy.spokenLanguageLabel}
+              </span>
+              {VOICE_LOCALES.map((langCode) => {
+                const active = spokenLocale === langCode;
+                return (
+                  <button
+                    key={langCode}
+                    type="button"
+                    disabled={voiceListening}
+                    aria-pressed={active}
+                    onClick={() => setSpokenLocale(langCode)}
+                    className={`min-h-[34px] rounded-full px-3 py-1 text-[11px] font-extrabold border transition-all disabled:opacity-60 ${
+                      active
+                        ? "bg-[#003D2B] text-white border-[#003D2B]"
+                        : "bg-[#FFF7E8] text-[#003D2B] border-[#003D2B]/12 hover:border-[#FF6500]"
+                    }`}
+                  >
+                    {voiceCopy.languageNames[langCode]}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Pre-First-Use Voice Privacy Disclosure (explicit opt-in before first microphone prompt) */}
+          {showVoiceDisclosure && (
+            <div
+              role="region"
+              aria-label={voiceCopy.disclosureTitle}
+              data-testid="ask-hitown-ai-voice-disclosure"
+              className="rounded-2xl bg-[#FFF7E8] border border-[#FF6500]/30 p-3.5 space-y-2.5"
+            >
+              <p className="text-xs font-extrabold text-[#003D2B] flex items-center gap-1.5">
+                <Mic className="h-3.5 w-3.5 text-[#FF6500]" />
+                <span>{voiceCopy.disclosureTitle}</span>
+              </p>
+              <p className="text-xs text-[#667085] leading-relaxed">
+                {voiceCopy.disclosureBody}
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleAcceptVoiceDisclosureAndSpeak}
+                  data-testid="ask-hitown-ai-voice-disclosure-continue"
+                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-extrabold btn-tactile-orange"
+                >
+                  <Mic className="h-3.5 w-3.5" />
+                  <span>{voiceCopy.disclosureContinueCta}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowVoiceDisclosure(false);
+                    inputRef.current?.focus();
+                  }}
+                  className="inline-flex min-h-[42px] items-center rounded-xl bg-white border border-[#003D2B]/15 px-3.5 py-2 text-xs font-bold text-[#003D2B]"
+                >
+                  {voiceCopy.disclosureTypeInsteadCta}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Active Listening Indicator + Live Interim/Final Transcript + Stop/Cancel */}
+          {voiceListening && (
+            <div
+              role="status"
+              aria-live="polite"
+              data-testid="ask-hitown-ai-voice-listening"
+              className="rounded-2xl bg-[#FFF7E8] border-2 border-[#FF6500] p-3.5 space-y-2.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="inline-block h-2.5 w-2.5 rounded-full bg-red-600 motion-safe:animate-ping" />
+                  <span className="text-xs font-extrabold text-[#003D2B]">
+                    {voiceCopy.listeningLabel(voiceCopy.languageNames[spokenLocale])}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => voiceAdapterRef.current?.stopListening()}
+                    className="inline-flex min-h-[38px] items-center gap-1 rounded-xl bg-[#003D2B] px-3 py-1.5 text-xs font-extrabold text-white"
+                  >
+                    <Square className="h-3 w-3 fill-current" />
+                    <span>{voiceCopy.stopListeningCta}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCancelVoiceListening}
+                    data-testid="ask-hitown-ai-voice-cancel"
+                    className="inline-flex min-h-[38px] items-center gap-1 rounded-xl bg-white border border-[#003D2B]/15 px-3 py-1.5 text-xs font-bold text-[#003D2B]"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                    <span>{voiceCopy.cancelListeningCta}</span>
+                  </button>
+                </div>
+              </div>
+              <p
+                data-testid="ask-hitown-ai-voice-transcript"
+                className="text-xs font-semibold text-[#202520] leading-relaxed"
+              >
+                {liveTranscript || voiceCopy.listeningHint}
+              </p>
+            </div>
+          )}
+
+          {/* Accessible Voice Status / Error Announcements (aria-live) */}
+          {voiceNotice && !voiceListening && (
+            <div
+              role={voiceNotice.kind === "error" ? "alert" : "status"}
+              aria-live="polite"
+              data-testid="ask-hitown-ai-voice-status"
+              className={`rounded-2xl px-3.5 py-2.5 text-xs font-semibold flex items-start justify-between gap-2 ${
+                voiceNotice.kind === "error"
+                  ? "bg-amber-50 border border-amber-200 text-[#003D2B]"
+                  : "bg-[#E8F3EC] border border-[#003D2B]/12 text-[#003D2B]"
+              }`}
+            >
+              <span className="leading-relaxed">{voiceNotice.text}</span>
               <button
                 type="button"
-                onClick={handleCancel}
-                data-testid="ask-hitown-ai-cancel"
-                className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1.5 rounded-2xl border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-extrabold text-red-700 hover:bg-red-100 transition-colors"
+                onClick={() => setVoiceNotice(null)}
+                aria-label="Dismiss"
+                className="shrink-0 text-[#667085] hover:text-[#003D2B]"
               >
-                <X className="h-4 w-4" />
-                <span>{ai.cancelCta}</span>
+                <X className="h-3.5 w-3.5" />
               </button>
-            ) : (
-              <button
-                type="submit"
-                disabled={!input.trim()}
-                data-testid="ask-hitown-ai-submit"
-                className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1.5 rounded-2xl px-5 py-2.5 text-xs font-extrabold btn-tactile-orange disabled:opacity-50 disabled:cursor-not-allowed"
-              >
-                <Send className="h-3.5 w-3.5" />
-                <span>{ai.sendCta}</span>
-              </button>
-            )}
-          </form>
+            </div>
+          )}
 
           {/* Budget Filter Pills */}
           <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={ai.budgetLabel}>
@@ -610,6 +1111,74 @@ export function AskHiTownAi({
                       <p className="text-xs sm:text-sm text-[#202520] leading-relaxed whitespace-pre-line">
                         {item.response.reply}
                       </p>
+
+                      {/* On-Demand Spoken Reply Playback (Play / Stop / Replay — never auto-plays) */}
+                      {(() => {
+                        void voicesVersion;
+                        const isSpeaking = speakingExchangeId === item.id;
+                        const hasSpokenOnce = Boolean(spokenExchangeIds[item.id]);
+                        const hasMatchingVoice =
+                          speechSupported &&
+                          Boolean(speechAdapterRef.current?.hasVoiceForLocale(item.responseLocale));
+                        const playbackNote = playbackNoticeByExchangeId[item.id];
+                        const langLabel = voiceCopy.languageNames[item.responseLocale];
+
+                        return (
+                          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                            {speechSupported && hasMatchingVoice ? (
+                              <button
+                                type="button"
+                                onClick={() => handleToggleReplyPlayback(item)}
+                                aria-pressed={isSpeaking}
+                                data-testid={`ask-hitown-ai-listen-${item.id}`}
+                                className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-extrabold border transition-all ${
+                                  isSpeaking
+                                    ? "bg-[#003D2B] text-white border-[#003D2B]"
+                                    : "bg-white text-[#003D2B] border-[#003D2B]/15 hover:border-[#FF6500]"
+                                }`}
+                              >
+                                {isSpeaking ? (
+                                  <>
+                                    <Square className="h-3.5 w-3.5 fill-current text-[#FFC400]" />
+                                    <span>{voiceCopy.stopSpeakingCta}</span>
+                                  </>
+                                ) : hasSpokenOnce ? (
+                                  <>
+                                    <RotateCcw className="h-3.5 w-3.5 text-[#FF6500]" />
+                                    <span>{voiceCopy.replayCta}</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Volume2 className="h-3.5 w-3.5 text-[#FF6500]" />
+                                    <span>{voiceCopy.listenCta}</span>
+                                  </>
+                                )}
+                              </button>
+                            ) : (
+                              <span className="text-[11px] font-medium text-[#667085]">
+                                {!speechSupported
+                                  ? voiceCopy.playbackUnavailableNotice
+                                  : voiceCopy.playbackNoMatchingVoiceNotice(langLabel)}
+                              </span>
+                            )}
+                            {isSpeaking && (
+                              <span
+                                role="status"
+                                aria-live="polite"
+                                className="inline-flex items-center gap-1.5 text-[11px] font-bold text-[#003D2B]"
+                              >
+                                <span className="inline-block h-2 w-2 rounded-full bg-[#FF6500] motion-safe:animate-pulse" />
+                                {voiceCopy.speakingStatus}
+                              </span>
+                            )}
+                            {playbackNote && (
+                              <span role="status" className="text-[11px] font-semibold text-[#667085]">
+                                {playbackNote}
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })()}
 
                       {/* Estimated Budget Summary (explicitly distinguished from merchant quote) */}
                       {item.response.budget_summary && (
@@ -786,10 +1355,17 @@ export function AskHiTownAi({
             </div>
           )}
 
-          {/* Grounded Trust Footnote */}
-          <p className="text-[10px] font-medium text-[#667085] leading-snug">
-            {ai.groundedFootnote}
-          </p>
+          {/* Grounded Trust & Voice Privacy Footnote */}
+          <div className="space-y-0.5">
+            <p className="text-[10px] font-medium text-[#667085] leading-snug">
+              {ai.groundedFootnote}
+            </p>
+            {voiceSupported && (
+              <p className="text-[10px] font-medium text-[#667085] leading-snug">
+                {voiceCopy.privacyFootnote}
+              </p>
+            )}
+          </div>
             </>
           )}
         </div>

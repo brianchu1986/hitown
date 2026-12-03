@@ -566,6 +566,38 @@ export interface Dictionary {
     disabledBody: string;
     quotaReachedTitle: string;
     concurrencyBusyTitle: string;
+    voice: {
+      speakCta: string;
+      stopListeningCta: string;
+      cancelListeningCta: string;
+      listeningLabel: (langLabel: string) => string;
+      listeningHint: string;
+      reviewBeforeSendHint: string;
+      spokenLanguageLabel: string;
+      languageNames: Record<Locale, string>;
+      disclosureTitle: string;
+      disclosureBody: string;
+      disclosureContinueCta: string;
+      disclosureTypeInsteadCta: string;
+      privacyFootnote: string;
+      unsupportedNotice: string;
+      errorPermissionDenied: string;
+      errorNoMicrophone: string;
+      errorNoSpeech: string;
+      errorTimeout: string;
+      errorNetwork: string;
+      errorLanguageNotSupported: string;
+      errorInterrupted: string;
+      errorGeneric: string;
+      cancelledNotice: string;
+      listenCta: string;
+      stopSpeakingCta: string;
+      replayCta: string;
+      speakingStatus: string;
+      playbackUnavailableNotice: string;
+      playbackNoMatchingVoiceNotice: (langLabel: string) => string;
+      playbackErrorNotice: string;
+    };
   };
   events: {
     happeningInTownTitle: string;
@@ -1400,6 +1432,54 @@ const en: Dictionary = {
       "AI discovery is currently switched off while we prepare controlled rollout. All local shops, menus, and search in Explore work normally.",
     quotaReachedTitle: "Daily AI discovery limit reached",
     concurrencyBusyTitle: "One AI search at a time",
+    voice: {
+      speakCta: "Speak",
+      stopListeningCta: "Stop",
+      cancelListeningCta: "Cancel",
+      listeningLabel: (langLabel) => `Listening (${langLabel})…`,
+      listeningHint: "Speak clearly in one short sentence, then tap Stop.",
+      reviewBeforeSendHint: "Check or edit your question above, then tap Ask to send.",
+      spokenLanguageLabel: "Voice language:",
+      languageNames: {
+        en: "English",
+        bm: "Bahasa Melayu",
+        zh: "中文",
+      },
+      disclosureTitle: "Before using voice input",
+      disclosureBody:
+        "Voice input uses your browser or device's built-in speech service, which may process audio remotely depending on your browser or platform. Hi!Town does not record, store, or upload raw microphone audio, and never attaches your GPS location.",
+      disclosureContinueCta: "Continue & speak",
+      disclosureTypeInsteadCta: "Type instead",
+      privacyFootnote:
+        "Voice uses browser/device speech recognition. Hi!Town never stores audio or attaches GPS location.",
+      unsupportedNotice:
+        "Voice input isn't supported in this browser. You can type your question normally anytime.",
+      errorPermissionDenied:
+        "Microphone access wasn't allowed. You can enable microphone permission in your browser settings or type your question instead.",
+      errorNoMicrophone:
+        "No microphone was found on this device. Please check your device settings or type your question.",
+      errorNoSpeech:
+        "We didn't catch any speech. Try speaking a bit closer to the microphone, or type your question.",
+      errorTimeout:
+        "Listening timed out before a question was captured. Tap Speak to try again or type your question.",
+      errorNetwork:
+        "Voice recognition couldn't connect right now. Check your connection and try again, or type your question.",
+      errorLanguageNotSupported:
+        "Your browser's speech service doesn't support this spoken language. Try switching voice language or typing instead.",
+      errorInterrupted:
+        "Voice listening was interrupted. Tap Speak to try again or type your question.",
+      errorGeneric:
+        "Couldn't capture voice right now. Please try again or type your question normally.",
+      cancelledNotice: "Voice input cancelled. No AI quota was used.",
+      listenCta: "Listen",
+      stopSpeakingCta: "Stop",
+      replayCta: "Replay",
+      speakingStatus: "Reading reply aloud…",
+      playbackUnavailableNotice: "Spoken playback isn't supported in this browser.",
+      playbackNoMatchingVoiceNotice: (langLabel) =>
+        `No ${langLabel} voice is available on this device. You can read the reply above.`,
+      playbackErrorNotice: "Couldn't play the spoken reply right now.",
+    },
   },
   deliveryStates: {
     pending_delivery: {
@@ -2384,6 +2464,54 @@ const bm: Dictionary = {
       "Carian AI sedang dimatikan buat sementara waktu. Semua kedai, menu, dan carian biasa di halaman Teroka berfungsi seperti biasa.",
     quotaReachedTitle: "Had harian Hi!Town AI telah dicapai",
     concurrencyBusyTitle: "Satu carian AI pada satu masa",
+    voice: {
+      speakCta: "Cakap",
+      stopListeningCta: "Berhenti",
+      cancelListeningCta: "Batal",
+      listeningLabel: (langLabel) => `Mendengar (${langLabel})…`,
+      listeningHint: "Cakap dengan jelas dalam satu ayat ringkas, kemudian tekan Berhenti.",
+      reviewBeforeSendHint: "Semak atau sunting soalan anda di atas, kemudian tekan Tanya untuk hantar.",
+      spokenLanguageLabel: "Bahasa suara:",
+      languageNames: {
+        en: "English",
+        bm: "Bahasa Melayu",
+        zh: "中文",
+      },
+      disclosureTitle: "Sebelum menggunakan input suara",
+      disclosureBody:
+        "Input suara menggunakan perkhidmatan pertuturan terbina dalam pelayar atau peranti anda, yang mungkin memproses audio secara jauh bergantung pada platform. Hi!Town tidak merakam, menyimpan, atau memuat naik audio mikrofon, dan tidak melampirkan lokasi GPS anda.",
+      disclosureContinueCta: "Teruskan & cakap",
+      disclosureTypeInsteadCta: "Taip sahaja",
+      privacyFootnote:
+        "Suara menggunakan pengecaman pertuturan pelayar/peranti. Hi!Town tidak menyimpan audio atau lokasi GPS.",
+      unsupportedNotice:
+        "Input suara tidak disokong oleh pelayar ini. Anda boleh menaip soalan seperti biasa bila-bila masa.",
+      errorPermissionDenied:
+        "Kebenaran mikrofon tidak diberikan. Anda boleh aktifkan akses mikrofon dalam tetapan pelayar atau taip soalan anda.",
+      errorNoMicrophone:
+        "Tiada mikrofon dikesan pada peranti ini. Sila semak tetapan peranti atau taip soalan anda.",
+      errorNoSpeech:
+        "Tiada suara dikesan. Cuba cakap sedikit lebih dekat dengan mikrofon, atau taip soalan anda.",
+      errorTimeout:
+        "Masa mendengar telah tamat. Tekan Cakap untuk cuba lagi atau taip soalan anda.",
+      errorNetwork:
+        "Pengecaman suara tidak dapat disambungkan sekarang. Semak sambungan internet dan cuba lagi, atau taip soalan anda.",
+      errorLanguageNotSupported:
+        "Perkhidmatan suara pelayar anda tidak menyokong bahasa pertuturan ini. Cuba tukar bahasa suara atau taip sahaja.",
+      errorInterrupted:
+        "Input suara telah terganggu. Tekan Cakap untuk cuba lagi atau taip soalan anda.",
+      errorGeneric:
+        "Tidak dapat merakam pertuturan sekarang. Sila cuba lagi atau taip soalan anda seperti biasa.",
+      cancelledNotice: "Input suara dibatalkan. Tiada kuota AI digunakan.",
+      listenCta: "Dengar",
+      stopSpeakingCta: "Berhenti",
+      replayCta: "Ulang",
+      speakingStatus: "Membaca jawapan dengan kuat…",
+      playbackUnavailableNotice: "Main balik suara tidak disokong dalam pelayar ini.",
+      playbackNoMatchingVoiceNotice: (langLabel) =>
+        `Tiada suara ${langLabel} tersedia pada peranti ini. Anda boleh membaca jawapan di atas.`,
+      playbackErrorNotice: "Tidak dapat memainkan jawapan suara buat masa ini.",
+    },
   },
   deliveryStates: {
     pending_delivery: {
@@ -3335,6 +3463,54 @@ const zh: Dictionary = {
       "AI 探索功能目前处于关闭状态。您仍可照常使用首页和“发现”页面的本地商家与菜单搜索功能。",
     quotaReachedTitle: "今日 AI 探索次数已达上限",
     concurrencyBusyTitle: "请等待当前 AI 查询完成",
+    voice: {
+      speakCta: "语音",
+      stopListeningCta: "停止",
+      cancelListeningCta: "取消",
+      listeningLabel: (langLabel) => `正在聆听（${langLabel}）…`,
+      listeningHint: "请清晰说出一句简短问题，说完后点击“停止”。",
+      reviewBeforeSendHint: "请核对或修改上方文字，确认无误后再点击“发送”。",
+      spokenLanguageLabel: "语音语言：",
+      languageNames: {
+        en: "English",
+        bm: "Bahasa Melayu",
+        zh: "中文",
+      },
+      disclosureTitle: "使用语音输入前提示",
+      disclosureBody:
+        "语音输入使用浏览器或设备自带的语音识别服务，视平台而定可能会在云端处理语音。Hi!Town 不会录制、存储或上传原始麦克风音频，也不会附带您的 GPS 位置。",
+      disclosureContinueCta: "继续并开始说话",
+      disclosureTypeInsteadCta: "改用文字输入",
+      privacyFootnote:
+        "语音由浏览器或设备识别，Hi!Town 不保存音频，也不附带 GPS 定位。",
+      unsupportedNotice:
+        "当前浏览器不支持语音输入，您仍可随时直接输入文字提问。",
+      errorPermissionDenied:
+        "未授予麦克风权限。您可以在浏览器设置中开启麦克风权限，或直接输入文字提问。",
+      errorNoMicrophone:
+        "未检测到可用麦克风，请检查设备设置或直接输入文字。",
+      errorNoSpeech:
+        "未听到语音内容。请靠近麦克风重试，或直接输入文字提问。",
+      errorTimeout:
+        "聆听超时，未识别到问题。请点击“语音”重试或直接输入文字。",
+      errorNetwork:
+        "语音识别暂时无法连接网络，请检查网络后重试或直接输入文字。",
+      errorLanguageNotSupported:
+        "当前浏览器的语音服务不支持所选语言，请切换语音语言或直接输入文字。",
+      errorInterrupted:
+        "语音输入已中断，请点击“语音”重试或直接输入文字。",
+      errorGeneric:
+        "暂时无法识别语音，请重试或直接输入文字提问。",
+      cancelledNotice: "已取消语音输入，未消耗任何 AI 额度。",
+      listenCta: "朗读",
+      stopSpeakingCta: "停止",
+      replayCta: "重听",
+      speakingStatus: "正在朗读回复…",
+      playbackUnavailableNotice: "当前浏览器不支持语音朗读。",
+      playbackNoMatchingVoiceNotice: (langLabel) =>
+        `当前设备没有可用的${langLabel}语音包，请直接阅读上方文字回复。`,
+      playbackErrorNotice: "暂时无法朗读回复，请稍后再试。",
+    },
   },
   deliveryStates: {
     pending_delivery: {

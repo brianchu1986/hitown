@@ -119,12 +119,29 @@ export interface AiDiscoveryErrorResponse {
 export type AiDiscoveryResponse = AiDiscoverySuccessResponse | AiDiscoveryErrorResponse;
 
 // ============================================================================
-// HT-AI02 Forward Extension Interface (Voice Search Hook — UI button NOT rendered in HT-AI01)
+// HT-AI02 Modular Voice Interaction Interfaces (SpeechRecognition + SpeechSynthesis)
+// Designed cleanly for progressive enhancement & future HT-AI04 extension without
+// bundling realtime audio or WebRTC infrastructure.
 // ============================================================================
+
+export type AiVoiceErrorCode =
+  | "unsupported"
+  | "permission_denied"
+  | "no_microphone"
+  | "no_speech"
+  | "timeout"
+  | "network"
+  | "language_not_supported"
+  | "cancelled"
+  | "interrupted"
+  | "unknown";
+
+export type AiVoiceEndReason = "completed" | "cancelled" | "timeout" | "error";
 
 export interface AiVoiceTranscriptEvent {
   transcript: string;
   locale: Locale;
+  bcp47Lang?: string;
   isFinal: boolean;
 }
 
@@ -132,8 +149,33 @@ export interface AiVoiceSearchAdapter {
   readonly supported: boolean;
   startListening: (options: {
     locale: Locale;
+    langTag?: string;
+    timeoutMs?: number;
     onTranscript: (event: AiVoiceTranscriptEvent) => void;
-    onError?: (message: string) => void;
+    onStart?: () => void;
+    onEnd?: (reason: AiVoiceEndReason) => void;
+    onError?: (errorCode: AiVoiceErrorCode, message?: string) => void;
   }) => void;
   stopListening: () => void;
+  cancelListening?: () => void;
+}
+
+export type AiSpeechPlaybackErrorCode =
+  | "unsupported"
+  | "no_matching_voice"
+  | "interrupted"
+  | "error";
+
+export interface AiSpeechSynthesisAdapter {
+  readonly supported: boolean;
+  hasVoiceForLocale: (locale: Locale) => boolean;
+  subscribeVoicesChanged?: (listener: () => void) => () => void;
+  speak: (options: {
+    text: string;
+    locale: Locale;
+    onStart?: () => void;
+    onEnd?: () => void;
+    onError?: (code: AiSpeechPlaybackErrorCode) => void;
+  }) => boolean;
+  stop: () => void;
 }

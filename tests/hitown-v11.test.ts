@@ -126,6 +126,18 @@ import {
   type AiUsageStore,
 } from "@/lib/ai/usage-controls";
 import { handleAiDiscoverRequest, handleAiStatusRequest } from "@/lib/ai/discover-handler";
+import {
+  classifySpeechRecognitionError,
+  createBrowserSpeechRecognitionAdapter,
+  createBrowserSpeechSynthesisAdapter,
+  getSpeechRecognitionFallbacks,
+  getSpeechRecognitionLang,
+  prepareSpokenReplyText,
+  selectMatchingSpeechVoice,
+  type SpeechRecognitionInstanceLike,
+  type SpeechSynthesisUtteranceLike,
+  type SpeechSynthesisVoiceLike,
+} from "@/lib/ai/voice";
 import { SEED_CATEGORIES } from "@/data/batu-pahat-seed";
 import type { Model, ModelRequest, ModelResponse } from "@openai/agents";
 import {
@@ -4068,7 +4080,7 @@ describe("HT-AI01 — Hi!Town AI Local Discovery (OpenAI Agents SDK & DeepSeek)"
     assert.equal(result.follow_up_suggestions[0], "Ada pilihan minuman panas?");
   });
 
-  it("preserves EN/BM/ZH i18n parity, env documentation, and HT-AI02 voice hook without rendering a mic button", () => {
+  it("preserves EN/BM/ZH i18n parity, env documentation, and HT-AI02 voice adapter wiring with zero client secrets", () => {
     for (const locale of ["en", "bm", "zh"] as const) {
       const ai = DICTIONARIES[locale].aiDiscovery;
       assert.ok(ai.title.length > 0);
@@ -4098,7 +4110,7 @@ describe("HT-AI01 — Hi!Town AI Local Discovery (OpenAI Agents SDK & DeepSeek)"
     );
     assert.ok(uiSrc.includes("AbortController"));
     assert.ok(uiSrc.includes("voiceAdapter"));
-    assert.equal(/\bMic\b|lucide.*Mic/i.test(uiSrc), false, "Must not render nonfunctional microphone button in HT-AI01");
+    assert.ok(uiSrc.includes("createBrowserSpeechRecognitionAdapter"));
     assert.equal(uiSrc.includes("DEEPSEEK_API_KEY"), false);
     assert.equal(uiSrc.includes("OPENAI_API_KEY"), false);
   });
@@ -7089,6 +7101,399 @@ describe("HT-IMG02 — Optimized Product Images & High-Quality Product Details",
     for (const locale of ["en", "bm", "zh"] as const) {
       assert.ok(DICTIONARIES[locale].common.imageUnavailable.length > 0);
       assert.ok(DICTIONARIES[locale].common.loadingPhoto.length > 0);
+    }
+  });
+});
+
+describe("HT-AI02 — Multilingual Voice Interaction for Hi!Town AI (EN / BM / 中文)", () => {
+  class MockSpeechRecognition implements SpeechRecognitionInstanceLike {
+    static instances: MockSpeechRecognition[] = [];
+    lang = "";
+    continuous = true;
+    interimResults = false;
+    maxAlternatives = 0;
+    started = false;
+    stopped = false;
+    aborted = false;
+    onstart: (() => void) | null = null;
+    onresult: SpeechRecognitionInstanceLike["onresult"] = null;
+    onerror: SpeechRecognitionInstanceLike["onerror"] = null;
+    onend: (() => void) | null = null;
+
+    constructor() {
+      MockSpeechRecognition.instances.push(this);
+    }
+
+    start(): void {
+      this.started = true;
+      this.onstart?.();
+    }
+
+    stop(): void {
+      this.stopped = true;
+      this.onend?.();
+    }
+
+    abort(): void {
+      this.aborted = true;
+      this.onend?.();
+    }
+  }
+
+  class MockUtterance implements SpeechSynthesisUtteranceLike {
+    text: string;
+    lang = "";
+    rate = 1;
+    pitch = 1;
+    voice: SpeechSynthesisVoiceLike | null = null;
+    onstart: (() => void) | null = null;
+    onend: (() => void) | null = null;
+    onerror: ((event?: { error?: string }) => void) | null = null;
+    constructor(text = "") {
+      this.text = text;
+    }
+  }
+
+  it("detects Web Speech capability safely, maps EN/BM/ZH locales accurately, and classifies all MDN errors", () => {
+    // Unsupported browser fails gracefully without throwing
+    const unsupported = createBrowserSpeechRecognitionAdapter({});
+    assert.equal(unsupported.supported, false);
+    const unsupportedErrors: string[] = [];
+    const unsupportedEnds: string[] = [];
+    unsupported.startListening({
+      locale: "en",
+      onTranscript: () => {},
+      onError: (code) => unsupportedErrors.push(code),
+      onEnd: (reason) => unsupportedEnds.push(reason),
+    });
+    assert.deepEqual(unsupportedErrors, ["unsupported"]);
+    assert.deepEqual(unsupportedEnds, ["error"]);
+
+    // Feature-detects both standard SpeechRecognition and webkitSpeechRecognition
+    MockSpeechRecognition.instances = [];
+    const webkitAdapter = createBrowserSpeechRecognitionAdapter({
+      webkitSpeechRecognition: MockSpeechRecognition,
+    });
+    assert.equal(webkitAdapter.supported, true);
+    // Explicit activation only — constructing adapter MUST NOT instantiate or start recognition
+    assert.equal(MockSpeechRecognition.instances.length, 0);
+
+    // Language mappings
+    assert.equal(getSpeechRecognitionLang("en"), "en-MY");
+    assert.equal(getSpeechRecognitionLang("bm"), "ms-MY");
+    assert.equal(getSpeechRecognitionLang("zh"), "zh-CN");
+    assert.deepEqual(getSpeechRecognitionFallbacks("en"), ["en-MY", "en-SG", "en-US", "en-GB"]);
+    assert.deepEqual(getSpeechRecognitionFallbacks("bm"), ["ms-MY", "ms"]);
+    assert.deepEqual(getSpeechRecognitionFallbacks("zh"), ["zh-CN", "cmn-Hans-CN", "zh-SG", "zh-TW"]);
+
+    // MDN SpeechRecognitionErrorEvent classifications
+    assert.equal(classifySpeechRecognitionError("not-allowed"), "permission_denied");
+    assert.equal(classifySpeechRecognitionError("service-not-allowed"), "permission_denied");
+    assert.equal(classifySpeechRecognitionError("audio-capture"), "no_microphone");
+    assert.equal(classifySpeechRecognitionError("no-speech"), "no_speech");
+    assert.equal(classifySpeechRecognitionError("network"), "network");
+    assert.equal(classifySpeechRecognitionError("language-not-supported"), "language_not_supported");
+    assert.equal(classifySpeechRecognitionError("aborted"), "cancelled");
+    assert.equal(classifySpeechRecognitionError("timeout"), "timeout");
+  });
+
+  it("handles single-utterance EN/BM/ZH transcripts, language fallback, timeout, permission denial, cancel, and rapid duplicate taps cleanly", () => {
+    MockSpeechRecognition.instances = [];
+    const scheduledTimeouts: Array<{ id: number; fn: () => void; ms: number; cleared: boolean }> = [];
+    let nextTimerId = 1;
+
+    const adapter = createBrowserSpeechRecognitionAdapter(
+      {
+        SpeechRecognition: MockSpeechRecognition,
+        setTimeout: ((fn: () => void, ms?: number) => {
+          const entry = { id: nextTimerId++, fn, ms: ms ?? 0, cleared: false };
+          scheduledTimeouts.push(entry);
+          return entry.id as unknown as ReturnType<typeof setTimeout>;
+        }) as typeof setTimeout,
+        clearTimeout: ((id: ReturnType<typeof setTimeout>) => {
+          const found = scheduledTimeouts.find((t) => t.id === (id as unknown as number));
+          if (found) found.cleared = true;
+        }) as typeof clearTimeout,
+      },
+      { defaultTimeoutMs: 9_000 }
+    );
+
+    // 1. Mandarin Unicode interim -> final single-utterance capture
+    const transcripts: Array<{ transcript: string; isFinal: boolean; lang?: string }> = [];
+    const ends: string[] = [];
+    adapter.startListening({
+      locale: "zh",
+      onTranscript: (e) =>
+        transcripts.push({ transcript: e.transcript, isFinal: e.isFinal, lang: e.bcp47Lang }),
+      onEnd: (r) => ends.push(r),
+    });
+
+    const inst1 = MockSpeechRecognition.instances[0];
+    assert.equal(inst1.lang, "zh-CN");
+    assert.equal(inst1.continuous, false);
+    assert.equal(inst1.interimResults, true);
+    assert.equal(inst1.maxAlternatives, 1);
+
+    inst1.onresult?.({
+      results: {
+        length: 1,
+        0: { isFinal: false, length: 1, 0: { transcript: "找 RM15 以内" } },
+      },
+    });
+    inst1.onresult?.({
+      results: {
+        length: 1,
+        0: { isFinal: true, length: 1, 0: { transcript: "找 RM15 以内的鸡饭" } },
+      },
+    });
+    adapter.stopListening();
+
+    assert.equal(transcripts.length, 2);
+    assert.equal(transcripts[0].isFinal, false);
+    assert.equal(transcripts[1].transcript, "找 RM15 以内的鸡饭");
+    assert.equal(transcripts[1].isFinal, true);
+    assert.deepEqual(ends, ["completed"]);
+
+    // 2. Bounded same-language fallback on language-not-supported (en-MY -> en-SG)
+    const fallbackLangs: string[] = [];
+    const fallbackErrors: string[] = [];
+    adapter.startListening({
+      locale: "en",
+      onTranscript: (e) => fallbackLangs.push(e.bcp47Lang || ""),
+      onError: (code) => fallbackErrors.push(code),
+    });
+    const instEn1 = MockSpeechRecognition.instances[1];
+    assert.equal(instEn1.lang, "en-MY");
+    instEn1.onerror?.({ error: "language-not-supported" });
+    const instEn2 = MockSpeechRecognition.instances[2];
+    assert.equal(instEn2.lang, "en-SG");
+    instEn2.onresult?.({
+      results: { length: 1, 0: { isFinal: true, length: 1, 0: { transcript: "Find kopi" } } },
+    });
+    instEn2.stop();
+    assert.deepEqual(fallbackLangs, ["en-SG"]);
+    assert.deepEqual(fallbackErrors, []);
+
+    // 3. Permission denied surfaces permission_denied without retrying
+    const deniedErrors: string[] = [];
+    adapter.startListening({
+      locale: "bm",
+      onTranscript: () => {},
+      onError: (code) => deniedErrors.push(code),
+    });
+    const instBm = MockSpeechRecognition.instances[3];
+    assert.equal(instBm.lang, "ms-MY");
+    instBm.onerror?.({ error: "not-allowed" });
+    assert.deepEqual(deniedErrors, ["permission_denied"]);
+
+    // 4. Bounded timeout triggers timeout cleanly and aborts recognition
+    const timeoutErrors: string[] = [];
+    const timeoutEnds: string[] = [];
+    adapter.startListening({
+      locale: "en",
+      timeoutMs: 5_000,
+      onTranscript: () => {},
+      onError: (code) => timeoutErrors.push(code),
+      onEnd: (r) => timeoutEnds.push(r),
+    });
+    const activeTimer = scheduledTimeouts[scheduledTimeouts.length - 1];
+    assert.equal(activeTimer.ms, 5_000);
+    activeTimer.fn();
+    assert.deepEqual(timeoutErrors, ["timeout"]);
+    assert.deepEqual(timeoutEnds, ["timeout"]);
+
+    // 5. Cancel discards late callbacks & rapid repeated taps abort previous instance cleanly
+    const lateTranscripts: string[] = [];
+    const cancelEnds: string[] = [];
+    adapter.startListening({
+      locale: "en",
+      onTranscript: (e) => lateTranscripts.push(e.transcript),
+      onEnd: (r) => cancelEnds.push(r),
+    });
+    const instCancel = MockSpeechRecognition.instances[MockSpeechRecognition.instances.length - 1];
+    adapter.cancelListening?.();
+    // Late browser callback after cancel MUST be ignored
+    instCancel.onresult?.({
+      results: { length: 1, 0: { isFinal: true, length: 1, 0: { transcript: "stale text" } } },
+    });
+    assert.equal(instCancel.aborted, true);
+    assert.deepEqual(lateTranscripts, []);
+    assert.deepEqual(cancelEnds, ["cancelled"]);
+
+    // Rapid duplicate start aborts prior session without error leakage
+    const firstErrors: string[] = [];
+    adapter.startListening({
+      locale: "en",
+      onTranscript: () => {},
+      onError: (c) => firstErrors.push(c),
+    });
+    const instDup1 = MockSpeechRecognition.instances[MockSpeechRecognition.instances.length - 1];
+    adapter.startListening({
+      locale: "bm",
+      onTranscript: () => {},
+    });
+    assert.equal(instDup1.aborted, true);
+    assert.deepEqual(firstErrors, []);
+    adapter.cancelListening?.();
+  });
+
+  it("prepares concise spoken replies, matches EN/BM/ZH voices strictly without mismatch, prevents overlap, and handles voiceschanged", () => {
+    // 1. Sanitizes markdown, URLs, bullet glyphs, and internal IDs; rejects raw JSON
+    assert.equal(
+      prepareSpokenReplyText(
+        "**MUU TEA** (`m_abc1234`, `out_xyz9999`) has [Kampung Egg Sourdough](https://hitown.my/m/1) for RM 5.90!\n• Open daily\n• Visit https://niagaai.my"
+      ),
+      "MUU TEA has Kampung Egg Sourdough for RM 5.90!. Open daily. Visit"
+    );
+    assert.equal(prepareSpokenReplyText('{"reply":"raw json","merchants":[]}'), "");
+
+    // 2. Voice selection matches EN/BM/ZH accurately and NEVER reads Mandarin in Cantonese (zh-HK/yue)
+    const sampleVoices: SpeechSynthesisVoiceLike[] = [
+      { name: "English US", lang: "en-US", localService: true },
+      { name: "English MY", lang: "en-MY", localService: true },
+      { name: "Malay MY", lang: "ms-MY", localService: true },
+      { name: "Cantonese HK", lang: "zh-HK", localService: true },
+      { name: "Mandarin CN", lang: "zh-CN", localService: true },
+    ];
+    assert.equal(selectMatchingSpeechVoice(sampleVoices, "en")?.lang, "en-MY");
+    assert.equal(selectMatchingSpeechVoice(sampleVoices, "bm")?.lang, "ms-MY");
+    assert.equal(selectMatchingSpeechVoice(sampleVoices, "zh")?.lang, "zh-CN");
+
+    // When only Cantonese/English voices exist, zh (Mandarin) MUST return null -> honest text-only fallback!
+    const onlyCantoneseAndEn: SpeechSynthesisVoiceLike[] = [
+      { name: "English US", lang: "en-US" },
+      { name: "Cantonese HK", lang: "zh-HK" },
+      { name: "Yue", lang: "yue-Hant-HK" },
+    ];
+    assert.equal(selectMatchingSpeechVoice(onlyCantoneseAndEn, "zh"), null);
+    assert.equal(selectMatchingSpeechVoice(onlyCantoneseAndEn, "bm"), null);
+
+    // 3. SpeechSynthesis adapter: async voiceschanged, cancel-before-speak overlap guard, stop & replay
+    let availableVoices: SpeechSynthesisVoiceLike[] = [];
+    const spokenUtterances: MockUtterance[] = [];
+    let cancelCalls = 0;
+    const listeners = new Set<() => void>();
+
+    const synthAdapter = createBrowserSpeechSynthesisAdapter({
+      SpeechSynthesisUtterance: MockUtterance,
+      speechSynthesis: {
+        getVoices: () => availableVoices,
+        speak: (u) => {
+          spokenUtterances.push(u as MockUtterance);
+          u.onstart?.();
+        },
+        cancel: () => {
+          cancelCalls += 1;
+        },
+        addEventListener: (_type, cb) => listeners.add(cb),
+        removeEventListener: (_type, cb) => listeners.delete(cb),
+      },
+    });
+
+    assert.equal(synthAdapter.supported, true);
+    assert.equal(synthAdapter.hasVoiceForLocale("bm"), false);
+
+    // Speaking when no matching voice exists fails honestly with no_matching_voice
+    const missingVoiceErrors: string[] = [];
+    const startedWithoutVoice = synthAdapter.speak({
+      text: "Cuba nasi ayam di Batu Pahat.",
+      locale: "bm",
+      onError: (c) => missingVoiceErrors.push(c),
+    });
+    assert.equal(startedWithoutVoice, false);
+    assert.deepEqual(missingVoiceErrors, ["no_matching_voice"]);
+    assert.equal(spokenUtterances.length, 0);
+
+    // Simulate async voiceschanged loading Malay & English voices
+    let voicesChangedCount = 0;
+    const unsub = synthAdapter.subscribeVoicesChanged?.(() => {
+      voicesChangedCount += 1;
+    });
+    availableVoices = [
+      { name: "Malay MY", lang: "ms-MY", localService: true },
+      { name: "English MY", lang: "en-MY", localService: true },
+    ];
+    for (const cb of listeners) cb();
+    assert.equal(voicesChangedCount, 1);
+    assert.equal(synthAdapter.hasVoiceForLocale("bm"), true);
+
+    // First play + second overlapping play cancels prior speech cleanly (no overlap!)
+    const events: string[] = [];
+    const ok1 = synthAdapter.speak({
+      text: "First reply in Batu Pahat.",
+      locale: "en",
+      onStart: () => events.push("start1"),
+      onEnd: () => events.push("end1"),
+    });
+    assert.equal(ok1, true);
+    const u1 = spokenUtterances[0];
+
+    const ok2 = synthAdapter.speak({
+      text: "Jawapan kedua di Batu Pahat.",
+      locale: "bm",
+      onStart: () => events.push("start2"),
+      onEnd: () => events.push("end2"),
+    });
+    assert.equal(ok2, true);
+    assert.ok(cancelCalls >= 2, "Must call synth.cancel() before each speak to prevent overlap");
+
+    // Stale onend from u1 after u2 started MUST be ignored
+    u1.onend?.();
+    spokenUtterances[1].onend?.();
+    assert.deepEqual(events, ["start1", "start2", "end2"]);
+
+    // Explicit stop cancels playback cleanly
+    const cancelsBeforeStop = cancelCalls;
+    synthAdapter.stop();
+    assert.equal(cancelCalls, cancelsBeforeStop + 1);
+    unsub?.();
+  });
+
+  it("enforces AskHiTownAi privacy, zero audio/GPS leakage, zero auto-submit, cleanup hooks, and EN/BM/ZH voice copy", () => {
+    const askAiSrc = fs.readFileSync(path.join(process.cwd(), "src/components/AskHiTownAi.tsx"), "utf8");
+    const voiceSrc = fs.readFileSync(path.join(process.cwd(), "src/lib/ai/voice.ts"), "utf8");
+
+    // Zero raw audio recording / upload APIs anywhere in voice or AI UI
+    for (const src of [askAiSrc, voiceSrc]) {
+      assert.equal(src.includes("MediaRecorder"), false);
+      assert.equal(src.includes("getUserMedia"), false);
+      assert.equal(src.includes("sessionLocation"), false);
+      assert.equal(src.includes("geolocation"), false);
+    }
+
+    // Confirmed voice prompts reuse existing submitPrompt -> /api/ai/discover; no auto-submit inside voice callbacks
+    const beginVoiceSlice = askAiSrc.slice(
+      askAiSrc.indexOf("const beginVoiceRecognition ="),
+      askAiSrc.indexOf("const handleMicToggle =")
+    );
+    assert.equal(beginVoiceSlice.includes("submitPrompt("), false, "Voice capture must NEVER auto-submit");
+
+    // Cleanup wired on navigation (usePathname), sign-out, collapse, reset, and unmount
+    assert.ok(askAiSrc.includes("usePathname"));
+    assert.ok(askAiSrc.includes("stopAllVoiceActivity"));
+    assert.ok(askAiSrc.includes('data-testid="ask-hitown-ai-voice-disclosure"'));
+    assert.ok(askAiSrc.includes('data-testid="ask-hitown-ai-mic"'));
+    assert.ok(askAiSrc.includes('aria-live="polite"'));
+
+    // All EN / BM / ZH voice dictionary keys populated
+    for (const locale of ["en", "bm", "zh"] as const) {
+      const v = DICTIONARIES[locale].aiDiscovery.voice;
+      assert.ok(v.speakCta.length > 0);
+      assert.ok(v.stopListeningCta.length > 0);
+      assert.ok(v.cancelListeningCta.length > 0);
+      assert.ok(v.disclosureTitle.length > 0);
+      assert.ok(v.disclosureBody.length > 0);
+      assert.ok(v.errorPermissionDenied.length > 0);
+      assert.ok(v.errorNoMicrophone.length > 0);
+      assert.ok(v.errorNoSpeech.length > 0);
+      assert.ok(v.errorTimeout.length > 0);
+      assert.ok(v.errorNetwork.length > 0);
+      assert.ok(v.errorLanguageNotSupported.length > 0);
+      assert.ok(v.unsupportedNotice.length > 0);
+      assert.ok(v.listenCta.length > 0);
+      assert.ok(v.stopSpeakingCta.length > 0);
+      assert.ok(v.replayCta.length > 0);
+      assert.ok(v.playbackNoMatchingVoiceNotice("English").length > 0);
     }
   });
 });
