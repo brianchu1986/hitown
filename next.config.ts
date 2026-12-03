@@ -4,6 +4,17 @@ import { initOpenNextCloudflareForDev } from "@opennextjs/cloudflare";
 initOpenNextCloudflareForDev();
 
 const nextConfig: NextConfig = {
+  // Keep @openai/agents packages external during Next.js server Webpack bundling so
+  // @opennextjs/cloudflare's esbuild (`conditions: ["workerd"]`) resolves the official
+  // `@openai/agents-core/_shims` workerd runtime shim (`shims-workerd.mjs`) instead of
+  // Next.js pre-bundling the Node.js `shims-node.mjs` (whose `AsyncLocalStorage.enterWith()`
+  // is not implemented in Cloudflare workerd).
+  serverExternalPackages: [
+    "@openai/agents",
+    "@openai/agents-core",
+    "@openai/agents-openai",
+    "@openai/agents-realtime",
+  ],
   env: {
     NEXT_PUBLIC_HITOWN_COMMUNITY_EVENT_POLICY_URL:
       process.env.NEXT_PUBLIC_HITOWN_COMMUNITY_EVENT_POLICY_URL ??

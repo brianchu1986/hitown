@@ -6210,3 +6210,41 @@ describe("HT-EV02 Moderated Community Events Discovery", () => {
     assert.equal(listAfterWithdraw.events.length, 0);
   });
 });
+
+describe("HT-AI01E — OpenAI Agents SDK Cloudflare workerd Runtime Compatibility", () => {
+  it("keeps @openai/agents packages in next.config.ts serverExternalPackages so OpenNext resolves official shims-workerd.mjs", () => {
+    const nextCfg = fs.readFileSync(path.join(process.cwd(), "next.config.ts"), "utf8");
+    assert.ok(nextCfg.includes("serverExternalPackages"));
+    assert.ok(nextCfg.includes('"@openai/agents"'));
+    assert.ok(nextCfg.includes('"@openai/agents-core"'));
+    assert.ok(nextCfg.includes('"@openai/agents-openai"'));
+
+    // Verify installed @openai/agents-core exposes the official workerd shim
+    const corePkg = JSON.parse(
+      fs.readFileSync(
+        path.join(process.cwd(), "node_modules/@openai/agents-core/package.json"),
+        "utf8"
+      )
+    ) as { exports?: Record<string, { workerd?: { import?: string } }> };
+    assert.equal(corePkg.exports?.["./_shims"]?.workerd?.import, "./dist/shims/shims-workerd.mjs");
+    assert.equal(
+      corePkg.exports?.["./_shims/config"]?.workerd?.import,
+      "./dist/shims/config-workerd.mjs"
+    );
+
+    // Ensure zero global AsyncLocalStorage.prototype.enterWith monkey-patching exists in src/
+    const aiDir = path.join(process.cwd(), "src/lib/ai");
+    for (const file of fs.readdirSync(aiDir)) {
+      if (!file.endsWith(".ts")) continue;
+      const content = fs.readFileSync(path.join(aiDir, file), "utf8");
+      assert.equal(content.includes("AsyncLocalStorage.prototype.enterWith"), false);
+    }
+
+    // Production flags remain untouched
+    const wranglerRaw = fs.readFileSync(path.join(process.cwd(), "wrangler.jsonc"), "utf8");
+    assert.ok(wranglerRaw.includes('"HITOWN_AI_ENABLED": "false"'));
+    assert.ok(wranglerRaw.includes('"HITOWN_REQUIRE_AUTHORITATIVE_CONFIG": "true"'));
+    assert.ok(wranglerRaw.includes('"HITOWN_WEBHOOKS_ENABLED": "false"'));
+    assert.ok(wranglerRaw.includes('"DEEPSEEK_MODEL": "deepseek-flash"'));
+  });
+});
