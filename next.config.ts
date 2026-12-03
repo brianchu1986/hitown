@@ -4,6 +4,16 @@ import { initOpenNextCloudflareForDev } from "@opennextjs/cloudflare";
 initOpenNextCloudflareForDev();
 
 const nextConfig: NextConfig = {
+  env: {
+    NEXT_PUBLIC_HITOWN_COMMUNITY_EVENT_POLICY_URL:
+      process.env.NEXT_PUBLIC_HITOWN_COMMUNITY_EVENT_POLICY_URL ??
+      "https://niagaai.my/hitown/policies/community-event-policy",
+    NEXT_PUBLIC_HITOWN_EVENT_SUBMISSION_TERMS_URL:
+      process.env.NEXT_PUBLIC_HITOWN_EVENT_SUBMISSION_TERMS_URL ??
+      "https://niagaai.my/hitown/policies/event-submission-terms",
+    NEXT_PUBLIC_HITOWN_EVENT_POLICY_VERSION:
+      process.env.NEXT_PUBLIC_HITOWN_EVENT_POLICY_VERSION ?? "2026-12-03-v1",
+  },
   images: {
     unoptimized: true,
     remotePatterns: [

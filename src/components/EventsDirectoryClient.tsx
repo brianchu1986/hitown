@@ -353,11 +353,12 @@ export function EventsDirectoryClient({
   const externalLinks = useMemo(
     () =>
       resolveVerifiedEventLinks({
+        locale,
         townId: activeTown.id,
         stateSlug: activeTown.state_slug,
         towns: effectiveTowns,
       }),
-    [activeTown.id, activeTown.state_slug, effectiveTowns]
+    [locale, activeTown.id, activeTown.state_slug, effectiveTowns]
   );
 
   return (
@@ -725,9 +726,12 @@ export function EventsDirectoryClient({
                       <p className="text-xs text-[#E8F3EC]/90 leading-relaxed">
                         {t.events.organizerPromptBody}
                       </p>
-                      <p className="text-[11px] text-[#E8F3EC]/75 flex items-start gap-1.5 pt-0.5">
+                      <p className="text-[11px] text-[#E8F3EC]/85 flex items-start gap-1.5 pt-0.5">
                         <Info className="h-3.5 w-3.5 shrink-0 mt-0.5 text-[#FFC400]" />
                         <span>{t.events.organizerGuideNote}</span>
+                      </p>
+                      <p className="text-[11px] text-[#E8F3EC]/75 pl-5">
+                        {t.events.organizerNewNote}
                       </p>
                     </div>
 
@@ -736,9 +740,14 @@ export function EventsDirectoryClient({
                         href={externalLinks.organizerSubmissionUrl}
                         target="_blank"
                         rel="noopener noreferrer"
+                        data-testid="organizer-submission-link"
                         className="inline-flex items-center gap-1.5 rounded-2xl bg-[#FFC400] px-4 py-2.5 text-xs font-extrabold text-[#003D2B] hover:bg-[#ffd033] transition-colors"
                       >
-                        <span>{t.events.organizerSubmitCta}</span>
+                        <span>
+                          {externalLinks.hasDedicatedOrganizerSubmissionUrl
+                            ? t.events.organizerSubmitCta
+                            : t.events.organizerRegisterCta}
+                        </span>
                         <ExternalLink className="h-3.5 w-3.5" />
                       </a>
                     </div>

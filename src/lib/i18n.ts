@@ -576,7 +576,9 @@ export interface Dictionary {
     organizerPromptTitle: string;
     organizerPromptBody: string;
     organizerSubmitCta: string;
+    organizerRegisterCta: string;
     organizerGuideNote: string;
+    organizerNewNote: string;
     searchPlaceholder: string;
     dateFromLabel: string;
     dateToLabel: string;
@@ -1454,8 +1456,11 @@ const en: Dictionary = {
     organizerPromptBody:
       "Open to verified organizers hosting genuine public community activities (no personal gatherings or single-shop promotions). All listings require Operator review and approval in Niaga AI before going live.",
     organizerSubmitCta: "Submit via Niaga AI",
+    organizerRegisterCta: "Register on Niaga AI",
     organizerGuideNote:
-      "Verified organizers manage drafts under Niaga AI Admin → Hi!Town Marketplace → Hi!Town Events.",
+      "Existing organizers: submit from your Niaga AI Admin dashboard (Hi!Town Marketplace → Hi!Town Events).",
+    organizerNewNote:
+      "New organizers: register through Niaga AI onboarding first, then submit your event for review.",
     searchPlaceholder: "Search markets, workshops, festivals, venues...",
     dateFromLabel: "From",
     dateToLabel: "To",
@@ -2354,8 +2359,11 @@ const bm: Dictionary = {
     organizerPromptBody:
       "Terbuka kepada penganjur yang disahkan bagi aktiviti komuniti awam yang tulen (bukan majlis peribadi atau promosi satu kedai). Semua penyenaraian memerlukan semakan dan kelulusan Operator di Niaga AI.",
     organizerSubmitCta: "Hantar melalui Niaga AI",
+    organizerRegisterCta: "Daftar di Niaga AI",
     organizerGuideNote:
-      "Penganjur disahkan mengurus draf di Niaga AI Admin → Hi!Town Marketplace → Hi!Town Events.",
+      "Penganjur sedia ada: hantar melalui papan pemuka Niaga AI Admin anda (Hi!Town Marketplace → Hi!Town Events).",
+    organizerNewNote:
+      "Penganjur baharu: daftar melalui aliran pendaftaran Niaga AI terlebih dahulu untuk menghantar acara.",
     searchPlaceholder: "Cari pasar, bengkel, festival, lokasi...",
     dateFromLabel: "Dari",
     dateToLabel: "Hingga",
@@ -3202,8 +3210,11 @@ const zh: Dictionary = {
     organizerPromptBody:
       "仅限已验证主办方发布真实的公开社区活动（不接受私人聚会或单一店铺促销）。所有活动上线前均须经由 Niaga AI 运营审核批准。",
     organizerSubmitCta: "通过 Niaga AI 提交",
+    organizerRegisterCta: "在 Niaga AI 注册",
     organizerGuideNote:
-      "已验证主办方可在 Niaga AI 后台 → Hi!Town Marketplace → Hi!Town Events 管理活动草稿。",
+      "现有主办方：请登录您的 Niaga AI 后台提交（Hi!Town Marketplace → Hi!Town Events）。",
+    organizerNewNote:
+      "新主办方：请先通过 Niaga AI 入驻流程注册账号，完成后即可提交活动审核。",
     searchPlaceholder: "搜索市集、工作坊、节庆或场地...",
     dateFromLabel: "开始日期",
     dateToLabel: "结束日期",

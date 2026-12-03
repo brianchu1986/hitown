@@ -37,6 +37,8 @@ const BLOCKED_EVENT_STATUSES = new Set([
   "pending",
   "pending_review",
   "submitted",
+  "changes_requested",
+  "unapproved",
   "rejected",
   "cancelled",
   "canceled",
@@ -46,6 +48,35 @@ const BLOCKED_EVENT_STATUSES = new Set([
   "archived",
   "suspended",
 ]);
+
+export const APPROVED_EVENT_POLICY_VERSION = "2026-12-03-v1";
+export const DEFAULT_COMMUNITY_EVENT_POLICY_URL =
+  "https://niagaai.my/hitown/policies/community-event-policy";
+export const DEFAULT_EVENT_SUBMISSION_TERMS_URL =
+  "https://niagaai.my/hitown/policies/event-submission-terms";
+
+export function mapLocaleToPolicyLang(locale: Locale): "en" | "ms" | "zh" {
+  if (locale === "bm") return "ms";
+  if (locale === "zh") return "zh";
+  return "en";
+}
+
+export function buildLocalizedEventPolicyUrl(
+  baseUrl: string | null | undefined,
+  locale: Locale = "en",
+  version?: string | null
+): string | null {
+  const safeBase = parseVerifiedHttpsUrl(baseUrl);
+  if (!safeBase) return null;
+  const parsed = new URL(safeBase);
+  parsed.searchParams.set("lang", mapLocaleToPolicyLang(locale));
+  const resolvedVersion =
+    (version || "").trim() ||
+    (process.env.NEXT_PUBLIC_HITOWN_EVENT_POLICY_VERSION || "").trim() ||
+    APPROVED_EVENT_POLICY_VERSION;
+  parsed.searchParams.set("version", resolvedVersion);
+  return parsed.toString();
+}
 
 export function isValidEventId(eventId: string | null | undefined): eventId is string {
   return typeof eventId === "string" && EVENT_ID_PATTERN.test(eventId.trim());
@@ -700,26 +731,39 @@ export interface VerifiedEventExternalLinks {
  * and reporting — NEVER invents unverified URLs.
  */
 export function resolveVerifiedEventLinks(options?: {
+  locale?: Locale;
+  policyVersion?: string | null;
   townId?: string | null;
   stateSlug?: string | null;
   towns?: Town[];
   envOverrides?: {
     communityEventPolicyUrl?: string | null;
     eventSubmissionTermsUrl?: string | null;
+    policyVersion?: string | null;
     organizerSubmissionUrl?: string | null;
     reportEventUrl?: string | null;
   };
 }): VerifiedEventExternalLinks {
-  const policyUrl = parseVerifiedHttpsUrl(
+  const locale = options?.locale ?? "en";
+  const resolvedVersion =
+    options?.envOverrides?.policyVersion ??
+    options?.policyVersion ??
+    process.env.NEXT_PUBLIC_HITOWN_EVENT_POLICY_VERSION ??
+    APPROVED_EVENT_POLICY_VERSION;
+
+  const rawPolicyBase =
     options?.envOverrides?.communityEventPolicyUrl !== undefined
       ? options.envOverrides.communityEventPolicyUrl
-      : process.env.NEXT_PUBLIC_HITOWN_COMMUNITY_EVENT_POLICY_URL
-  );
-  const termsUrl = parseVerifiedHttpsUrl(
+      : process.env.NEXT_PUBLIC_HITOWN_COMMUNITY_EVENT_POLICY_URL ??
+        DEFAULT_COMMUNITY_EVENT_POLICY_URL;
+  const rawTermsBase =
     options?.envOverrides?.eventSubmissionTermsUrl !== undefined
       ? options.envOverrides.eventSubmissionTermsUrl
-      : process.env.NEXT_PUBLIC_HITOWN_EVENT_SUBMISSION_TERMS_URL
-  );
+      : process.env.NEXT_PUBLIC_HITOWN_EVENT_SUBMISSION_TERMS_URL ??
+        DEFAULT_EVENT_SUBMISSION_TERMS_URL;
+
+  const policyUrl = buildLocalizedEventPolicyUrl(rawPolicyBase, locale, resolvedVersion);
+  const termsUrl = buildLocalizedEventPolicyUrl(rawTermsBase, locale, resolvedVersion);
   const dedicatedOrganizerUrl = parseVerifiedHttpsUrl(
     options?.envOverrides?.organizerSubmissionUrl !== undefined
       ? options.envOverrides.organizerSubmissionUrl

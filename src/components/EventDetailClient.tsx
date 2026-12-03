@@ -100,11 +100,12 @@ export function EventDetailClient({
   const externalLinks = useMemo(
     () =>
       resolveVerifiedEventLinks({
+        locale,
         townId: eventTown?.id || event?.town_id,
         stateSlug: eventTown?.state_slug,
         towns,
       }),
-    [eventTown?.id, eventTown?.state_slug, event?.town_id, towns]
+    [locale, eventTown?.id, eventTown?.state_slug, event?.town_id, towns]
   );
 
   const handleShare = async () => {

@@ -33,7 +33,10 @@
     "DEEPSEEK_MODEL": "deepseek-flash",
     "AI_GLOBAL_DAILY_LIMIT": "25",
     "AI_USER_DAILY_LIMIT": "10",
-    "AI_GLOBAL_DAILY_SPEND_CAP_USD": "0.50"
+    "AI_GLOBAL_DAILY_SPEND_CAP_USD": "0.50",
+    "NEXT_PUBLIC_HITOWN_COMMUNITY_EVENT_POLICY_URL": "https://niagaai.my/hitown/policies/community-event-policy",
+    "NEXT_PUBLIC_HITOWN_EVENT_SUBMISSION_TERMS_URL": "https://niagaai.my/hitown/policies/event-submission-terms",
+    "NEXT_PUBLIC_HITOWN_EVENT_POLICY_VERSION": "2026-12-03-v1"
   }
   // Configure required secrets via `npx wrangler secret put <NAME>` (NEVER commit secret values):
   // - HITOWN_GATEWAY_AUTH_TOKEN

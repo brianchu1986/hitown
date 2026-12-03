@@ -437,6 +437,59 @@ export class EventsCacheManager {
   }
 
   /**
+   * Purges a removed/withdrawn/cancelled event from both detail cache and any cached list pages
+   * (clearing affected page ETags so subsequent revalidations fetch fresh upstream state).
+   */
+  private purgeEventId(eventId: string): void {
+    this.details.delete(eventId);
+    for (const [key, entry] of this.pages.entries()) {
+      if (entry.events.some((ev) => ev.event_id === eventId)) {
+        this.pages.set(key, {
+          ...entry,
+          events: entry.events.filter((ev) => ev.event_id !== eventId),
+          etag: null,
+          lastValidatedAtMs: 0,
+        });
+      }
+    }
+  }
+
+  /**
+   * Reconciles cached detail entries against a fresh list observation so stale revisions are
+   * purged/updated immediately and listings removed from a complete town list are evicted.
+   */
+  private reconcileDetailsFromList(
+    town: string,
+    freshEvents: CommunityEvent[],
+    isCompleteUnfilteredTownList: boolean,
+    nowMs: number
+  ): void {
+    const freshById = new Map(freshEvents.map((ev) => [ev.event_id, ev]));
+
+    for (const [eventId, detailEntry] of this.details.entries()) {
+      if (normalizeTownId(detailEntry.event.town_id) !== town) continue;
+      const latest = freshById.get(eventId);
+      if (!latest) {
+        if (isCompleteUnfilteredTownList) {
+          this.details.delete(eventId);
+        }
+        continue;
+      }
+      if (
+        latest.publication_revision > detailEntry.event.publication_revision ||
+        latest.published_at !== detailEntry.event.published_at
+      ) {
+        this.details.set(eventId, {
+          event: latest,
+          version: null,
+          etag: null,
+          lastValidatedAtMs: nowMs,
+        });
+      }
+    }
+  }
+
+  /**
    * Fetches one logical page of events, transparently continuing past upstream empty pages
    * whenever `next_cursor` is non-null (e.g. after organizer eligibility filtering), deduplicating
    * by stable `event_id`, and preserving cached payloads on `304 Not Modified`.
@@ -627,6 +680,15 @@ export class EventsCacheManager {
     };
     this.pages.set(cacheKey, entry);
 
+    const isCompleteUnfilteredTownList =
+      !initialCursor &&
+      !params.category &&
+      !params.from &&
+      !params.to &&
+      !params.q &&
+      finalNextCursor === null;
+    this.reconcileDetailsFromList(town, collected, isCompleteUnfilteredTownList, nowMs);
+
     return {
       ok: true,
       events: entry.events,
@@ -795,7 +857,7 @@ export class EventsCacheManager {
       if (retry.status === 200 && "detail" in retry) {
         const normalized = normalizeCommunityEvent(retry.detail.data);
         if (!normalized) {
-          this.details.delete(cleanedId);
+          this.purgeEventId(cleanedId);
           return { status: "not_found", event: null, version: null, etag: null, fetchedAtMs: nowMs };
         }
         const entry: CachedEventDetailEntry = {
@@ -813,6 +875,9 @@ export class EventsCacheManager {
           fetchedAtMs: nowMs,
         };
       }
+      if (retry.status === 404) {
+        this.purgeEventId(cleanedId);
+      }
       return {
         status: retry.status === 404 ? "not_found" : "error",
         event: null,
@@ -824,7 +889,7 @@ export class EventsCacheManager {
     }
 
     if (res.status === 404) {
-      this.details.delete(cleanedId);
+      this.purgeEventId(cleanedId);
       return {
         status: "not_found",
         event: null,
@@ -837,7 +902,7 @@ export class EventsCacheManager {
     if (res.status === 200 && "detail" in res) {
       const normalized = normalizeCommunityEvent(res.detail.data);
       if (!normalized) {
-        this.details.delete(cleanedId);
+        this.purgeEventId(cleanedId);
         return {
           status: "not_found",
           event: null,

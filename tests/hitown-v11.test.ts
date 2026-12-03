@@ -21,11 +21,15 @@ import {
 import { computeExtraChoiceSurchargeSen, normalizeTownId } from "@/lib/pricing";
 import { DICTIONARIES } from "@/lib/i18n";
 import {
+  APPROVED_EVENT_POLICY_VERSION,
   buildEventDirectionsUrl,
   buildEventTelUrl,
   buildEventWhatsAppUrl,
   buildFactualEventJsonLd,
+  buildLocalizedEventPolicyUrl,
   classifyEventRanking,
+  DEFAULT_COMMUNITY_EVENT_POLICY_URL,
+  DEFAULT_EVENT_SUBMISSION_TERMS_URL,
   formatEventDateTimeMYT,
   formatEventFeeDisplay,
   getNextRankingBoundaryMs,
@@ -35,6 +39,7 @@ import {
   resolveVerifiedEventLinks,
 } from "@/lib/events-shared";
 import {
+  buildDevPreviewEvents,
   EventsCacheManager,
   findEventsByDate,
   getEventDetails,
@@ -5988,17 +5993,21 @@ describe("HT-EV02 Moderated Community Events Discovery", () => {
     assert.equal(defaultLinks.reportEventUrl, null);
     assert.ok(defaultLinks.organizerSubmissionUrl.startsWith("https://niagaai.my/niaga_ai/register"));
 
-    // Only accepts verified HTTPS URLs (rejects javascript: or http:)
+    // Only accepts verified HTTPS URLs (rejects javascript: or http:) and appends lang + version
     const customLinks = resolveVerifiedEventLinks({
+      locale: "en",
       townId: "batu_pahat",
       envOverrides: {
-        communityEventPolicyUrl: "https://niagaai.my/policies/community-events",
+        communityEventPolicyUrl: "https://niagaai.my/hitown/policies/community-event-policy",
         eventSubmissionTermsUrl: "http://insecure.invalid/terms",
         organizerSubmissionUrl: "https://niagaai.my/admin/tenant/hitown/events",
         reportEventUrl: "mailto:trust@hitown.my",
       },
     });
-    assert.equal(customLinks.communityEventPolicyUrl, "https://niagaai.my/policies/community-events");
+    assert.equal(
+      customLinks.communityEventPolicyUrl,
+      "https://niagaai.my/hitown/policies/community-event-policy?lang=en&version=2026-12-03-v1"
+    );
     assert.equal(customLinks.eventSubmissionTermsUrl, null);
     assert.equal(customLinks.organizerSubmissionUrl, "https://niagaai.my/admin/tenant/hitown/events");
     assert.equal(customLinks.reportEventUrl, "mailto:trust@hitown.my");
@@ -6044,5 +6053,160 @@ describe("HT-EV02 Moderated Community Events Discovery", () => {
     assert.ok(wranglerRaw.includes('"HITOWN_WEBHOOKS_ENABLED": "false"'));
     assert.ok(wranglerRaw.includes('"HITOWN_AI_ENABLED": "false"'));
     assert.equal(wranglerRaw.includes("HITOWN_EVENTS_DEV_PREVIEW"), false);
+  });
+
+  it("HT-EV02B: builds all 6 localized policy URLs (en/ms/zh + 2026-12-03-v1), preserves organizer fallback with zero tenant-specific redirects, hides report CTA, and purges removed/stale revisions on cache revalidation", async () => {
+    // 1. All 6 canonical localized policy URLs
+    const expectedLocales: Array<{ locale: "en" | "bm" | "zh"; lang: "en" | "ms" | "zh" }> = [
+      { locale: "en", lang: "en" },
+      { locale: "bm", lang: "ms" },
+      { locale: "zh", lang: "zh" },
+    ];
+    for (const { locale, lang } of expectedLocales) {
+      const links = resolveVerifiedEventLinks({
+        locale,
+        townId: "batu_pahat",
+        stateSlug: "johor",
+        envOverrides: {
+          organizerSubmissionUrl: "",
+          reportEventUrl: "",
+        },
+      });
+      assert.equal(
+        links.communityEventPolicyUrl,
+        `${DEFAULT_COMMUNITY_EVENT_POLICY_URL}?lang=${lang}&version=${APPROVED_EVENT_POLICY_VERSION}`
+      );
+      assert.equal(
+        links.eventSubmissionTermsUrl,
+        `${DEFAULT_EVENT_SUBMISSION_TERMS_URL}?lang=${lang}&version=${APPROVED_EVENT_POLICY_VERSION}`
+      );
+      assert.equal(links.hasDedicatedOrganizerSubmissionUrl, false);
+      assert.equal(links.reportEventUrl, null);
+
+      // Registration fallback must preserve UTM params + town + state and NEVER point to a tenant subdomain
+      const regUrl = new URL(links.organizerSubmissionUrl);
+      assert.equal(regUrl.origin, "https://niagaai.my");
+      assert.equal(regUrl.pathname, "/niaga_ai/register");
+      assert.equal(regUrl.searchParams.get("utm_source"), "hitown");
+      assert.equal(regUrl.searchParams.get("utm_medium"), "marketplace");
+      assert.equal(regUrl.searchParams.get("utm_campaign"), "community_event_organizer");
+      assert.equal(regUrl.searchParams.get("town"), "batu_pahat");
+      assert.equal(regUrl.searchParams.get("state"), "johor");
+    }
+
+    assert.equal(buildLocalizedEventPolicyUrl("http://insecure.invalid", "en"), null);
+
+    // 2. Config persistence & zero forbidden tenant-specific organizer URLs anywhere in codebase/config
+    const nextCfg = fs.readFileSync(path.join(process.cwd(), "next.config.ts"), "utf8");
+    const wranglerCfg = fs.readFileSync(path.join(process.cwd(), "wrangler.jsonc"), "utf8");
+    const envExample = fs.readFileSync(path.join(process.cwd(), ".env.example"), "utf8");
+    for (const doc of [nextCfg, wranglerCfg, envExample]) {
+      assert.ok(doc.includes(DEFAULT_COMMUNITY_EVENT_POLICY_URL));
+      assert.ok(doc.includes(DEFAULT_EVENT_SUBMISSION_TERMS_URL));
+      assert.ok(doc.includes(APPROVED_EVENT_POLICY_VERSION));
+      assert.equal(doc.includes("muutea.niagaai.my"), false);
+    }
+    assert.equal(wranglerCfg.includes("NEXT_PUBLIC_HITOWN_ORGANIZER_SUBMIT_URL"), false);
+    assert.equal(wranglerCfg.includes("NEXT_PUBLIC_HITOWN_EVENT_REPORT_URL"), false);
+
+    // 3. Rejects additional HT-EV01B moderation states without requiring private moderation fields
+    assert.equal(normalizeCommunityEvent(makeRawEvent({ status: "changes_requested" })), null);
+    assert.equal(normalizeCommunityEvent(makeRawEvent({ status: "unapproved" })), null);
+    const cleanPublic = normalizeCommunityEvent(makeRawEvent());
+    assert.ok(cleanPublic);
+
+    // 4. Positive isolated fixture rendering check (valid ranked events across tiers)
+    const nowMs = Date.parse("2026-12-03T03:00:00Z");
+    const previewEvents = buildDevPreviewEvents(nowMs);
+    assert.ok(previewEvents.length >= 5);
+    const rankedPreview = rankUpcomingEvents(previewEvents, nowMs);
+    assert.equal(rankedPreview[0].ranking_tier, "happening_now");
+
+    // 5. Cache revalidation purges removed listings AND updates stale revisions across list & detail caches
+    const cache = new EventsCacheManager();
+    const rev1 = makeRawEvent({
+      event_id: "evt_cache_purge_01",
+      publication_revision: 1,
+      title: { en: "Rev 1 Title", ms: "Rev 1", zh: "版本1" },
+      starts_at: "2026-12-05T02:00:00Z",
+      ends_at: "2026-12-05T06:00:00Z",
+    });
+    const rev2 = makeRawEvent({
+      event_id: "evt_cache_purge_01",
+      publication_revision: 2,
+      title: { en: "Rev 2 Approved Title", ms: "Rev 2", zh: "版本2" },
+      starts_at: "2026-12-05T02:00:00Z",
+      ends_at: "2026-12-05T06:00:00Z",
+    });
+
+    // Prime detail cache with rev 1 and list cache with rev 1
+    await cache.fetchDetail("evt_cache_purge_01", {
+      nowMs,
+      fetchDetail: async () => ({
+        status: 200,
+        detail: { data: rev1 as never, version: "ev_r1" },
+        etag: '"ev-det-r1"',
+      }),
+    });
+    await cache.fetchPage(
+      { town: "batu_pahat" },
+      {
+        nowMs,
+        fetchPage: async () => ({
+          status: 200,
+          page: { data: [rev1 as never], next_cursor: null, version: "ev_list_r1" },
+          etag: '"ev-list-r1"',
+        }),
+      }
+    );
+
+    // List refresh returns rev 2 -> stale rev 1 in detail cache MUST be updated immediately
+    await cache.fetchPage(
+      { town: "batu_pahat", forceRefresh: true },
+      {
+        nowMs: nowMs + 60_000,
+        fetchPage: async () => ({
+          status: 200,
+          page: { data: [rev2 as never], next_cursor: null, version: "ev_list_r2" },
+          etag: '"ev-list-r2"',
+        }),
+      }
+    );
+    const detailAfterRev2 = await cache.fetchDetail("evt_cache_purge_01", {
+      nowMs: nowMs + 61_000,
+      fetchDetail: async () => {
+        throw new Error("Should read updated rev2 from cache within TTL");
+      },
+    });
+    assert.equal(detailAfterRev2.status, "ok");
+    assert.equal(detailAfterRev2.event?.publication_revision, 2);
+    assert.equal(detailAfterRev2.event?.title.en, "Rev 2 Approved Title");
+
+    // Detail 404 (event withdrawn/cancelled) -> MUST purge from BOTH detail and cached list pages!
+    const withdrawnRes = await cache.fetchDetail("evt_cache_purge_01", {
+      nowMs: nowMs + 120_000,
+      forceRefresh: true,
+      fetchDetail: async () => ({ status: 404, code: "EVENT_NOT_FOUND" }),
+    });
+    assert.equal(withdrawnRes.status, "not_found");
+
+    // Subsequent list read must NOT serve the withdrawn event from stale list cache (re-fetches cleanly)
+    let sawIfNoneMatchAfterPurge: string | undefined = "sentinel";
+    const listAfterWithdraw = await cache.fetchPage(
+      { town: "batu_pahat" },
+      {
+        nowMs: nowMs + 125_000,
+        fetchPage: async (p) => {
+          sawIfNoneMatchAfterPurge = p.ifNoneMatch;
+          return {
+            status: 200,
+            page: { data: [], next_cursor: null, version: "ev_list_empty" },
+            etag: '"ev-list-empty"',
+          };
+        },
+      }
+    );
+    assert.equal(sawIfNoneMatchAfterPurge, undefined);
+    assert.equal(listAfterWithdraw.events.length, 0);
   });
 });
