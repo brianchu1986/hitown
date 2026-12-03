@@ -35,6 +35,7 @@ export type NiagaErrorCode =
   | "MERCHANT_NOT_FOUND"
   | "OUTLET_NOT_FOUND"
   | "INQUIRY_NOT_FOUND"
+  | "EVENT_NOT_FOUND"
   | "REPLAY_DETECTED"
   | "PRICE_CHANGED"
   | "ITEM_UNAVAILABLE"
@@ -408,4 +409,62 @@ export interface EditorialCollection {
   cta_label: LocalizedText;
   target_href: string;
   spot_count: number;
+}
+
+export type EventCategory = "market" | "festival" | "workshop" | "community" | "other";
+
+export type EventRankingTier =
+  | "happening_now"
+  | "today"
+  | "tomorrow"
+  | "this_weekend"
+  | "coming_up_7d"
+  | "upcoming"
+  | "ended";
+
+export type EventTimeframeFilter = "all" | "now" | "today" | "tomorrow" | "weekend" | "week";
+
+export interface EventCoordinates {
+  latitude: number;
+  longitude: number;
+}
+
+export interface EventVenue {
+  name: string;
+  address: string;
+  coordinates: EventCoordinates | null;
+}
+
+export interface EventContactChannels {
+  phone: string | null;
+  whatsapp: string | null;
+}
+
+export interface CommunityEvent {
+  event_id: string;
+  town_id: string;
+  category: EventCategory;
+  marketplace_category_id: "events_activities";
+  title: LocalizedText;
+  description: LocalizedText;
+  venue: EventVenue;
+  starts_at: string;
+  ends_at: string;
+  timezone: "Asia/Kuala_Lumpur";
+  participation_fee_sen: number | null;
+  currency: "MYR";
+  organizer_name: string;
+  cover_image_url: string | null;
+  contact_channels: EventContactChannels;
+  accessibility: LocalizedText | null;
+  nearby_facilities: LocalizedText | null;
+  publication_revision: number;
+  published_at: string;
+}
+
+export interface RankedCommunityEvent extends CommunityEvent {
+  ranking_tier: EventRankingTier;
+  ranking_priority: number;
+  is_ongoing: boolean;
+  is_multi_day: boolean;
 }

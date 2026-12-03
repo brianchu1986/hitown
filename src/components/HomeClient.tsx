@@ -24,6 +24,7 @@ import { CategoryIcon } from "@/components/CategoryIcon";
 import { CustomizationModal } from "@/components/CustomizationModal";
 import { ExplorerMissionsCard } from "@/components/ExplorerMissionsCard";
 import { FloatingRequestBar } from "@/components/FloatingRequestBar";
+import { HappeningInTownSection } from "@/components/HappeningInTownSection";
 import { ProductCard } from "@/components/ProductCard";
 import { ShopCard } from "@/components/ShopCard";
 import { MerchantCardSkeleton, ProductCardSkeleton } from "@/components/Skeletons";
@@ -31,7 +32,12 @@ import { TopHeader } from "@/components/TopHeader";
 import { TownStatusCard } from "@/components/TownStatusCard";
 import { useCatalogFreshness } from "@/components/useCatalogFreshness";
 import { pickLocalized } from "@/lib/i18n";
-import { getDynamicCategoryTileStyle } from "@/lib/marketplace-categories";
+import {
+  getDynamicCategoryTileStyle,
+  isEventsCategoryActive,
+  isEventsCategoryId,
+  sortMarketplaceCategoriesWithEventsLast,
+} from "@/lib/marketplace-categories";
 import { buildBecomeMerchantHref, resolveKnownTown } from "@/lib/merchant-onboarding";
 import {
   buildPersonalizedHomeSections,
@@ -41,6 +47,7 @@ import { normalizeTownId } from "@/lib/pricing";
 import { resolveTownSelection } from "@/lib/town-compatibility";
 import type {
   Category,
+  CommunityEvent,
   EditorialCollection,
   MalaysiaState,
   MarketplaceCompatibility,
@@ -59,6 +66,9 @@ interface HomeClientProps {
   collections: EditorialCollection[];
   merchantCards: MerchantOutletCard[];
   products: ProductWithOutlet[];
+  initialEvents?: CommunityEvent[];
+  initialEventsEnabled?: boolean;
+  initialEventsPreviewMode?: boolean;
   freePlanOffer?: MarketplaceFreePlanOffer | null;
   compatibility?: MarketplaceCompatibility | null;
   source?: "live" | "supabase" | "seed";
@@ -72,6 +82,9 @@ export function HomeClient({
   collections,
   merchantCards: initialMerchantCards,
   products: initialProducts,
+  initialEvents = [],
+  initialEventsEnabled = false,
+  initialEventsPreviewMode = false,
   freePlanOffer: initialFreePlanOffer,
   compatibility: initialCompatibility,
   initialLiveSyncError,
@@ -99,6 +112,7 @@ export function HomeClient({
   const [categories, setCategories] = useState<Category[]>(initialCategories);
   const [merchantCards, setMerchantCards] = useState<MerchantOutletCard[]>(initialMerchantCards);
   const [products, setProducts] = useState<ProductWithOutlet[]>(initialProducts);
+  const [townEvents, setTownEvents] = useState<CommunityEvent[]>(initialEvents);
   const [catalogFetchedAtMs, setCatalogFetchedAtMs] = useState<number>(() => Date.now());
   const [refreshingLive, setRefreshingLive] = useState(false);
   const [catalogError, setCatalogError] = useState<"network" | "unavailable" | null>(
@@ -111,6 +125,8 @@ export function HomeClient({
   } | null>(null);
 
   const loadedTownRef = useRef<string>("batu_pahat");
+  const loadedEventsTownRef = useRef<string>("batu_pahat");
+  const eventsEtagByTownRef = useRef<Map<string, string>>(new Map());
 
   // Sync server-rendered nationwide metadata into AppProvider
   useEffect(() => {
@@ -131,7 +147,13 @@ export function HomeClient({
   ]);
 
   const effectiveTowns = towns.length > 0 ? towns : appTowns;
-  const effectiveCategories = categories;
+  const effectiveCategories = useMemo(
+    () => sortMarketplaceCategoriesWithEventsLast(categories),
+    [categories]
+  );
+  const eventsEnabled =
+    isEventsCategoryActive(effectiveCategories) ||
+    Boolean(initialEventsEnabled && initialEventsPreviewMode);
   const effectiveCompatibility = initialCompatibility ?? appCompatibility;
 
   const normalizedTownId = normalizeTownId(townId);
@@ -187,6 +209,62 @@ export function HomeClient({
       active = false;
     };
   }, [normalizedTownId, isTownActive, fetchLiveTownCatalog]);
+
+  // Reload town-scoped community events on town switch (only when events_activities is enabled)
+  useEffect(() => {
+    if (!eventsEnabled || !isTownActive) {
+      setTownEvents([]);
+      loadedEventsTownRef.current = normalizedTownId;
+      return;
+    }
+
+    if (loadedEventsTownRef.current === normalizedTownId) {
+      return;
+    }
+
+    let active = true;
+    const controller = new AbortController();
+    loadedEventsTownRef.current = normalizedTownId;
+    // Clear stale events immediately when switching towns
+    setTownEvents([]);
+
+    const headers: Record<string, string> = {};
+    const prevEtag = eventsEtagByTownRef.current.get(normalizedTownId);
+    if (prevEtag) {
+      headers["If-None-Match"] = prevEtag;
+    }
+
+    fetch(`/api/events?town=${encodeURIComponent(normalizedTownId)}&sweep=1&limit=20`, {
+      headers,
+      signal: controller.signal,
+    })
+      .then(async (res) => {
+        if (!active || res.status === 304) return;
+        if (!res.ok) {
+          setTownEvents([]);
+          return;
+        }
+        const etag = res.headers.get("ETag");
+        if (etag) {
+          eventsEtagByTownRef.current.set(normalizedTownId, etag);
+        }
+        const data = (await res.json()) as { enabled?: boolean; events?: CommunityEvent[] };
+        if (!active) return;
+        if (data.enabled && Array.isArray(data.events)) {
+          setTownEvents(data.events);
+        } else {
+          setTownEvents([]);
+        }
+      })
+      .catch(() => {
+        // Non-blocking on Home: collapse cleanly if events fetch fails
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [normalizedTownId, isTownActive, eventsEnabled]);
 
   const townProducts = useMemo(
     () => products.filter((p) => normalizeTownId(p.town_id) === normalizedTownId),
@@ -402,15 +480,23 @@ export function HomeClient({
           </>
         ) : (
           <>
-            {/* Ask Hi!Town AI Local Discovery Assistant */}
+            {/* 3. Happening in Town (immediately below main search bar, above AI & Explore your town) */}
+            <HappeningInTownSection
+              townName={activeTownName}
+              events={townEvents}
+              eventsEnabled={eventsEnabled && isTownActive}
+              previewMode={initialEventsPreviewMode}
+            />
+
+            {/* 4. Ask Hi!Town AI Local Discovery Assistant */}
             <AskHiTownAi
               activeTownId={activeTown.id}
               activeTownName={activeTownName}
               variant="home"
             />
 
-            {/* Dynamic Responsive Marketplace Category Strip (single-row swipe on mobile -> keeps live cards above the fold; clean grid on tablet/desktop) */}
-            <section>
+            {/* 5. Explore your town — Dynamic Responsive Marketplace Category Strip (Events & Activities placed last when enabled) */}
+            <section data-testid="explore-your-town-section">
               <div className="flex items-center justify-between mb-2">
                 <h2 className="text-sm font-extrabold text-[#003D2B]">
                   {t.home.categoriesTitle}
@@ -422,12 +508,12 @@ export function HomeClient({
                   {t.nationwide.allCategoriesLabel}
                 </Link>
               </div>
-              <div className="-mx-4 flex gap-3 overflow-x-auto px-4 pb-1 no-scrollbar md:mx-0 md:px-0 md:grid md:grid-cols-6 lg:grid-cols-8 xl:grid-cols-11 md:gap-3 md:overflow-visible">
+              <div className="-mx-4 flex gap-3 overflow-x-auto px-4 pb-1 no-scrollbar md:mx-0 md:px-0 md:grid md:grid-cols-6 lg:grid-cols-8 xl:grid-cols-12 md:gap-3 md:overflow-visible">
                 <Link
                   href="/explore"
-                  className="group flex w-[68px] shrink-0 md:w-auto flex-col items-center text-center active:scale-95 transition-transform"
+                  className="group flex w-[68px] shrink-0 md:w-auto flex-col items-center text-center active:scale-95 transition-transform motion-reduce:transition-none"
                 >
-                  <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-[#003D2B]/15 bg-[#003D2B] text-[#FFC400] shadow-xs transition-transform group-hover:-translate-y-0.5">
+                  <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-[#003D2B]/15 bg-[#003D2B] text-[#FFC400] shadow-xs transition-transform group-hover:-translate-y-0.5 motion-reduce:transition-none">
                     <LayoutGrid className="h-5 w-5" strokeWidth={2.3} />
                   </div>
                   <span className="mt-1.5 text-[11px] font-bold text-[#003D2B] leading-tight line-clamp-2">
@@ -437,15 +523,20 @@ export function HomeClient({
 
                 {effectiveCategories.map((cat) => {
                   const tileStyle = getDynamicCategoryTileStyle(cat.accent_color);
+                  const isEvents = isEventsCategoryId(cat.id);
+                  const href = isEvents
+                    ? "/events"
+                    : `/explore?category=${encodeURIComponent(cat.id)}`;
                   return (
                     <Link
                       key={cat.id}
-                      href={`/explore?category=${encodeURIComponent(cat.id)}`}
-                      className="group flex w-[68px] shrink-0 md:w-auto flex-col items-center text-center active:scale-95 transition-transform"
+                      href={href}
+                      data-category-id={cat.id}
+                      className="group flex w-[68px] shrink-0 md:w-auto flex-col items-center text-center active:scale-95 transition-transform motion-reduce:transition-none"
                     >
                       <div
                         style={tileStyle}
-                        className="flex h-12 w-12 items-center justify-center rounded-2xl border shadow-xs transition-transform group-hover:-translate-y-0.5"
+                        className="flex h-12 w-12 items-center justify-center rounded-2xl border shadow-xs transition-transform group-hover:-translate-y-0.5 motion-reduce:transition-none"
                       >
                         <CategoryIcon iconKey={cat.icon_key} className="h-5 w-5" strokeWidth={2.3} />
                       </div>

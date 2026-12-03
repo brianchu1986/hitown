@@ -215,12 +215,43 @@ function isExplicitlyDisabledCategory(
  * 5. Falls back cleanly to `other_businesses` / `other-businesses` (never guesses based on
  *    business name or product menu sections).
  */
+export const EVENTS_MARKETPLACE_CATEGORY_ID = "events_activities";
+
+export function isEventsCategoryId(categoryId: string | null | undefined): boolean {
+  if (!categoryId) return false;
+  const cleaned = normalizeCategorySlug(categoryId);
+  return cleaned === "events_activities" || cleaned === "events-activities";
+}
+
+/**
+ * Preserves authoritative marketplace category ordering (`sort_order` ASC) while
+ * ensuring `events_activities` always appears last when enabled.
+ */
+export function sortMarketplaceCategoriesWithEventsLast(categories: Category[]): Category[] {
+  return [...categories].sort((a, b) => {
+    const aIsEvents = isEventsCategoryId(a.id);
+    const bIsEvents = isEventsCategoryId(b.id);
+    if (aIsEvents && !bIsEvents) return 1;
+    if (!aIsEvents && bIsEvents) return -1;
+    if (a.sort_order !== b.sort_order) return a.sort_order - b.sort_order;
+    return a.id.localeCompare(b.id);
+  });
+}
+
+export function isEventsCategoryActive(categories: Category[] | null | undefined): boolean {
+  if (!Array.isArray(categories)) return false;
+  return categories.some((cat) => isEventsCategoryId(cat.id) && cat.is_active !== false);
+}
+
 export function resolveMarketplaceCategoryId(
   rawCategoryId: string | null | undefined,
   activeCategories: Category[] = DEFAULT_MARKETPLACE_CATEGORIES,
   options?: ResolveCategoryOptions
 ): string {
-  const usable = activeCategories.filter((c) => c.is_active !== false);
+  // Merchant/product listings never belong to the separate `events_activities` category.
+  const usable = activeCategories.filter(
+    (c) => c.is_active !== false && !isEventsCategoryId(c.id)
+  );
   const byId = new Map<string, string>();
   for (const cat of usable) {
     byId.set(cat.id.toLowerCase(), cat.id);

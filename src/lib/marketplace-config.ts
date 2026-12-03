@@ -7,6 +7,7 @@ import {
   DEFAULT_MARKETPLACE_CATEGORIES,
   isValidHexColor,
   normalizeCategorySlug,
+  sortMarketplaceCategoriesWithEventsLast,
 } from "@/lib/marketplace-categories";
 import {
   fetchCompleteMarketplaceConfig,
@@ -563,7 +564,7 @@ export function normalizeMarketplaceConfig(
       });
     });
 
-    allCategories = Array.from(deduped.values()).sort((a, b) => a.sort_order - b.sort_order);
+    allCategories = sortMarketplaceCategoriesWithEventsLast(Array.from(deduped.values()));
     activeCategories = allCategories.filter((c) => c.is_active !== false);
   } else {
     allCategories = DEFAULT_MARKETPLACE_CATEGORIES.map((c) => ({ ...c, is_active: true }));

@@ -44,13 +44,28 @@ export const RATE_LIMITS = {
 } as const;
 
 const MARKETPLACE_CONFIG_PATH = /^\/v1\/hitown\/marketplace-config$/;
+const EVENTS_PATH = /^\/v1\/hitown\/events$/;
+const EVENT_DETAIL_PATH = /^\/v1\/hitown\/events\/([^/]+)$/;
 const MERCHANTS_PATH = /^\/v1\/hitown\/merchants$/;
 const MERCHANT_CATALOG_PATH = /^\/v1\/hitown\/merchants\/([^/]+)\/catalog$/;
 const INQUIRIES_PATH = /^\/v1\/hitown\/inquiries$/;
 const INQUIRY_STATUS_PATH = /^\/v1\/hitown\/inquiries\/([^/]+)\/status$/;
 const WEBHOOK_PATH = "/webhooks/niaga-ai/inquiry-status";
 
+const EVENT_ID_PATTERN = /^evt_[A-Za-z0-9_-]{1,76}$/;
+const TOWN_ID_PATTERN = /^[a-z0-9]+(?:_[a-z0-9]+)*$/;
+
 const ALLOWED_QUERY_MARKETPLACE_CONFIG = new Set(["state", "limit", "cursor"]);
+const ALLOWED_QUERY_EVENTS = new Set([
+  "town",
+  "category",
+  "from",
+  "to",
+  "upcoming",
+  "q",
+  "limit",
+  "cursor",
+]);
 const ALLOWED_QUERY_DISCOVERY = new Set(["town", "limit", "cursor"]);
 const ALLOWED_QUERY_CATALOG = new Set(["outlet_id", "limit", "cursor"]);
 const ALLOWED_QUERY_NONE = new Set<string>();
@@ -262,8 +277,17 @@ async function fetchWithoutRedirect(url: string, init: RequestInit): Promise<Res
 }
 
 interface ProxyRouteConfig {
-  kind: "marketplace_config" | "discovery" | "catalog" | "inquiry_create" | "inquiry_status";
+  kind:
+    | "marketplace_config"
+    | "events_list"
+    | "event_detail"
+    | "discovery"
+    | "catalog"
+    | "inquiry_create"
+    | "inquiry_status";
   allowedQueryKeys: ReadonlySet<string>;
+  requireTownQuery?: boolean;
+  validateEventId?: string;
   requireIdempotencyKey: boolean;
   hasBody: boolean;
   principalRateLimit: number;
@@ -312,6 +336,18 @@ async function proxyToNiagaAI(
     });
   }
 
+  if (config.validateEventId !== undefined && !EVENT_ID_PATTERN.test(config.validateEventId)) {
+    return v11ErrorResponse(
+      400,
+      "INVALID_REQUEST",
+      "Event ID must match evt_[A-Za-z0-9_-]+ (max 80 chars).",
+      {
+        retryable: false,
+        requestId,
+      }
+    );
+  }
+
   // 3. Validate raw query string (no bare ?, no duplicate decoded keys, no unsupported keys)
   const queryCheck = extractAndValidateRawQuery(request.url, config.allowedQueryKeys);
   if (!queryCheck.ok) {
@@ -319,6 +355,22 @@ async function proxyToNiagaAI(
       retryable: false,
       requestId,
     });
+  }
+
+  if (config.requireTownQuery) {
+    const parsedUrl = new URL(request.url);
+    const townParam = parsedUrl.searchParams.get("town");
+    if (!townParam || townParam.length > 60 || !TOWN_ID_PATTERN.test(townParam)) {
+      return v11ErrorResponse(
+        400,
+        "INVALID_REQUEST",
+        "Query parameter 'town' is required and must be a valid canonical town ID.",
+        {
+          retryable: false,
+          requestId,
+        }
+      );
+    }
   }
 
   // 4. Optional inbound nonce replay check if caller supplies X-HiTown-Nonce on signed caller requests
@@ -460,7 +512,13 @@ async function proxyToNiagaAI(
     upstreamHeaders.set("Idempotency-Key", idempotencyKey);
   }
   const ifNoneMatch = request.headers.get("If-None-Match");
-  if (ifNoneMatch && (config.kind === "catalog" || config.kind === "marketplace_config")) {
+  if (
+    ifNoneMatch &&
+    (config.kind === "catalog" ||
+      config.kind === "marketplace_config" ||
+      config.kind === "events_list" ||
+      config.kind === "event_detail")
+  ) {
     upstreamHeaders.set("If-None-Match", ifNoneMatch);
   }
 
@@ -481,8 +539,13 @@ async function proxyToNiagaAI(
     );
 
     const responseHeaders = new Headers();
-    const upstreamCacheControl =
-      config.kind === "marketplace_config" ? upstreamRes.headers.get("Cache-Control") : null;
+    const preservesCacheControl =
+      config.kind === "marketplace_config" ||
+      config.kind === "events_list" ||
+      config.kind === "event_detail";
+    const upstreamCacheControl = preservesCacheControl
+      ? upstreamRes.headers.get("Cache-Control")
+      : null;
     responseHeaders.set("Cache-Control", upstreamCacheControl || "no-store");
     responseHeaders.set("X-Request-Id", requestId);
 
@@ -883,6 +946,53 @@ export default {
         {
           kind: "marketplace_config",
           allowedQueryKeys: ALLOWED_QUERY_MARKETPLACE_CONFIG,
+          requireIdempotencyKey: false,
+          hasBody: false,
+          principalRateLimit: RATE_LIMITS.discoveryPerPrincipal,
+        },
+        requestId
+      );
+    }
+
+    if (EVENTS_PATH.test(pathname)) {
+      if (method !== "GET") {
+        return v11ErrorResponse(405, "METHOD_NOT_ALLOWED", "Use GET.", {
+          retryable: false,
+          requestId,
+          headers: { Allow: "GET" },
+        });
+      }
+      return proxyToNiagaAI(
+        request,
+        env,
+        {
+          kind: "events_list",
+          allowedQueryKeys: ALLOWED_QUERY_EVENTS,
+          requireTownQuery: true,
+          requireIdempotencyKey: false,
+          hasBody: false,
+          principalRateLimit: RATE_LIMITS.discoveryPerPrincipal,
+        },
+        requestId
+      );
+    }
+
+    const eventDetailMatch = pathname.match(EVENT_DETAIL_PATH);
+    if (eventDetailMatch) {
+      if (method !== "GET") {
+        return v11ErrorResponse(405, "METHOD_NOT_ALLOWED", "Use GET.", {
+          retryable: false,
+          requestId,
+          headers: { Allow: "GET" },
+        });
+      }
+      return proxyToNiagaAI(
+        request,
+        env,
+        {
+          kind: "event_detail",
+          allowedQueryKeys: ALLOWED_QUERY_NONE,
+          validateEventId: eventDetailMatch[1] || "",
           requireIdempotencyKey: false,
           hasBody: false,
           principalRateLimit: RATE_LIMITS.discoveryPerPrincipal,

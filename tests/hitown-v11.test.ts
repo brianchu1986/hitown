@@ -21,6 +21,30 @@ import {
 import { computeExtraChoiceSurchargeSen, normalizeTownId } from "@/lib/pricing";
 import { DICTIONARIES } from "@/lib/i18n";
 import {
+  buildEventDirectionsUrl,
+  buildEventTelUrl,
+  buildEventWhatsAppUrl,
+  buildFactualEventJsonLd,
+  classifyEventRanking,
+  formatEventDateTimeMYT,
+  formatEventFeeDisplay,
+  getNextRankingBoundaryMs,
+  isMultiDayMalaysiaEvent,
+  normalizeCommunityEvent,
+  rankUpcomingEvents,
+  resolveVerifiedEventLinks,
+} from "@/lib/events-shared";
+import {
+  EventsCacheManager,
+  findEventsByDate,
+  getEventDetails,
+  searchEvents,
+} from "@/lib/events";
+import {
+  isEventsCategoryActive,
+  sortMarketplaceCategoriesWithEventsLast,
+} from "@/lib/marketplace-categories";
+import {
   applyDisplayNameSaveResult,
   cancelDisplayNameEdit,
   canSaveDisplayNameDraft,
@@ -5412,5 +5436,613 @@ describe("HT-AI01D — Final AI Budget Corrections, Verified DeepSeek Pricing & 
     assert.equal(reconciled[0].inputTokens, 900);
     assert.equal(reconciled[0].outputTokens, 200);
     assert.equal(reconciled[0].chargeUnknown, false);
+  });
+});
+
+describe("HT-EV02 Moderated Community Events Discovery", () => {
+  function makeRawEvent(overrides: Record<string, unknown> = {}) {
+    return {
+      event_id: "evt_bp_market_01",
+      town_id: "batu_pahat",
+      category: "market",
+      marketplace_category_id: "events_activities",
+      title: {
+        en: "Batu Pahat Riverside Market",
+        ms: "Pasar Tepi Sungai Batu Pahat",
+        zh: "峇株巴辖河畔市集",
+      },
+      description: {
+        en: "Local artisan and community growers market.",
+        ms: "Pasar komuniti dan penggiat tempatan.",
+        zh: "本地手工艺与社区农产市集。",
+      },
+      venue: {
+        name: "Dataran Penggaram",
+        address: "Jalan Rahmat, 83000 Batu Pahat, Johor",
+        coordinates: { latitude: 1.8548, longitude: 102.9325 },
+      },
+      starts_at: "2026-12-03T02:00:00Z", // 10:00 MYT Thu Dec 3
+      ends_at: "2026-12-03T06:00:00Z", // 14:00 MYT Thu Dec 3
+      timezone: "Asia/Kuala_Lumpur",
+      participation_fee_sen: 0,
+      currency: "MYR",
+      organizer_name: "Persatuan Komuniti Penggaram",
+      cover_image_url: "https://api.niagaai.my/media/ev_01.webp",
+      contact_channels: {
+        phone: "+6074312200",
+        whatsapp: "+60127890123",
+      },
+      accessibility: { en: "Step-free access", ms: "Akses tanpa tangga", zh: "无障碍通道" },
+      nearby_facilities: { en: "Public parking", ms: "Parkir awam", zh: "公共停车场" },
+      publication_revision: 2,
+      published_at: "2026-12-02T04:00:00Z",
+      ...overrides,
+    };
+  }
+
+  function makeMarketplaceConfig(options: {
+    eventsActive: boolean;
+    townStatus?: "active" | "coming_soon" | "suspended";
+  }) {
+    const categories = [
+      ...DEFAULT_MARKETPLACE_CATEGORIES,
+      {
+        id: "events_activities",
+        name: { en: "Events & Activities", bm: "Acara & Aktiviti", zh: "活动与体验" },
+        icon_key: "calendar",
+        accent_color: "#286E70",
+        sort_order: 110,
+        is_active: options.eventsActive,
+      },
+    ];
+    const townStatus = options.townStatus ?? "active";
+    return {
+      schema_version: 2,
+      config_version: "cfg_ev02",
+      source: "niaga_live" as const,
+      authoritative: true,
+      is_expired: false,
+      etag: '"cfg-ev02"',
+      updated_at: "2026-12-03T00:00:00Z",
+      last_validated_at: "2026-12-03T00:00:00Z",
+      states: MALAYSIA_STATES,
+      towns: BASELINE_MALAYSIA_TOWNS.map((town) =>
+        town.id === "batu_pahat"
+          ? {
+              ...town,
+              status: townStatus,
+              is_active: townStatus === "active",
+              is_coming_soon: townStatus === "coming_soon",
+            }
+          : town
+      ),
+      categories: categories.filter((c) => c.is_active !== false),
+      all_categories: categories,
+      free_plan_offer: null,
+      compatibility: null,
+    };
+  }
+
+  it("normalizes public event fields, strips private moderation fields, and rejects draft/pending/rejected/cancelled/withdrawn records", () => {
+    const normalized = normalizeCommunityEvent(
+      makeRawEvent({
+        tenant_id: "secret_tenant_123",
+        outlet_id: "out_private_9",
+        approval_evidence: { actor: "staff@internal" },
+        private_draft: { title: "Unapproved draft" },
+      })
+    );
+    assert.ok(normalized);
+    assert.equal(normalized.event_id, "evt_bp_market_01");
+    assert.equal(normalized.title.bm, "Pasar Tepi Sungai Batu Pahat");
+    assert.equal("tenant_id" in normalized, false);
+    assert.equal("approval_evidence" in normalized, false);
+    assert.equal("private_draft" in normalized, false);
+
+    // Reject all non-published moderation states
+    for (const blockedStatus of [
+      "draft",
+      "pending",
+      "rejected",
+      "cancelled",
+      "withdrawn",
+      "unpublished",
+      "suspended",
+    ]) {
+      assert.equal(
+        normalizeCommunityEvent(makeRawEvent({ status: blockedStatus })),
+        null,
+        `Status '${blockedStatus}' must be excluded`
+      );
+    }
+    assert.equal(normalizeCommunityEvent(makeRawEvent({ is_cancelled: true })), null);
+    assert.equal(normalizeCommunityEvent(makeRawEvent({ is_published: false })), null);
+    assert.equal(normalizeCommunityEvent(makeRawEvent({ event_id: "bad_id" })), null);
+    assert.equal(
+      normalizeCommunityEvent(
+        makeRawEvent({ starts_at: "2026-12-03T08:00:00Z", ends_at: "2026-12-03T06:00:00Z" })
+      ),
+      null
+    );
+  });
+
+  it("ranks upcoming events deterministically across all 6 Asia/Kuala_Lumpur tiers, excludes ended events, and handles multi-day & tie-breakers", () => {
+    // Reference clock: Thursday 2026-12-03 11:00:00 MYT (03:00:00Z)
+    const nowMs = Date.parse("2026-12-03T03:00:00Z");
+
+    const ended = normalizeCommunityEvent(
+      makeRawEvent({
+        event_id: "evt_0_ended",
+        starts_at: "2026-12-03T00:00:00Z", // 08:00 MYT
+        ends_at: "2026-12-03T02:00:00Z", // 10:00 MYT (ended 1h ago)
+      })
+    )!;
+    const happeningNow = normalizeCommunityEvent(
+      makeRawEvent({
+        event_id: "evt_1_now",
+        starts_at: "2026-12-03T02:00:00Z", // 10:00 MYT
+        ends_at: "2026-12-03T06:00:00Z", // 14:00 MYT
+      })
+    )!;
+    const todayLaterB = normalizeCommunityEvent(
+      makeRawEvent({
+        event_id: "evt_2_today_b",
+        starts_at: "2026-12-03T08:00:00Z", // 16:00 MYT Thu
+        ends_at: "2026-12-03T10:00:00Z",
+      })
+    )!;
+    const todayLaterA = normalizeCommunityEvent(
+      makeRawEvent({
+        event_id: "evt_2_today_a",
+        starts_at: "2026-12-03T08:00:00Z", // Same start time -> tie-broken by event_id
+        ends_at: "2026-12-03T10:00:00Z",
+      })
+    )!;
+    const tomorrow = normalizeCommunityEvent(
+      makeRawEvent({
+        event_id: "evt_3_tomorrow",
+        starts_at: "2026-12-04T01:00:00Z", // 09:00 MYT Fri Dec 4
+        ends_at: "2026-12-04T04:00:00Z",
+      })
+    )!;
+    const thisWeekendMultiDay = normalizeCommunityEvent(
+      makeRawEvent({
+        event_id: "evt_4_weekend",
+        starts_at: "2026-12-05T02:00:00Z", // 10:00 MYT Sat Dec 5
+        ends_at: "2026-12-06T12:00:00Z", // 20:00 MYT Sun Dec 6
+      })
+    )!;
+    const comingUp7d = normalizeCommunityEvent(
+      makeRawEvent({
+        event_id: "evt_5_coming_up",
+        starts_at: "2026-12-08T02:00:00Z", // 10:00 MYT Tue Dec 8 (within 7 days)
+        ends_at: "2026-12-08T05:00:00Z",
+      })
+    )!;
+    const otherUpcoming = normalizeCommunityEvent(
+      makeRawEvent({
+        event_id: "evt_6_later",
+        starts_at: "2026-12-20T02:00:00Z", // > 7 days away
+        ends_at: "2026-12-20T05:00:00Z",
+      })
+    )!;
+
+    // Input intentionally scrambled + includes duplicate ID and ended event
+    const ranked = rankUpcomingEvents(
+      [
+        otherUpcoming,
+        comingUp7d,
+        thisWeekendMultiDay,
+        todayLaterB,
+        ended,
+        tomorrow,
+        happeningNow,
+        todayLaterA,
+        happeningNow, // duplicate
+      ],
+      nowMs
+    );
+
+    assert.deepEqual(
+      ranked.map((e) => [e.event_id, e.ranking_tier]),
+      [
+        ["evt_1_now", "happening_now"],
+        ["evt_2_today_a", "today"],
+        ["evt_2_today_b", "today"],
+        ["evt_3_tomorrow", "tomorrow"],
+        ["evt_4_weekend", "this_weekend"],
+        ["evt_5_coming_up", "coming_up_7d"],
+        ["evt_6_later", "upcoming"],
+      ]
+    );
+
+    assert.equal(isMultiDayMalaysiaEvent(thisWeekendMultiDay.starts_at, thisWeekendMultiDay.ends_at), true);
+    assert.equal(isMultiDayMalaysiaEvent(happeningNow.starts_at, happeningNow.ends_at), false);
+
+    // Next boundary should be happeningNow.ends_at (14:00 MYT = 06:00Z) since it precedes todayLater.starts_at (08:00Z) and midnight (16:00Z)
+    const nextBoundary = getNextRankingBoundaryMs(ranked, nowMs);
+    assert.equal(nextBoundary, Date.parse("2026-12-03T06:00:00Z"));
+    // Once clock crosses 14:00 MYT, happeningNow becomes ended!
+    assert.equal(classifyEventRanking(happeningNow, Date.parse("2026-12-03T06:00:00Z")).tier, "ended");
+
+    // Multi-day formatting in EN/BM/ZH
+    for (const locale of ["en", "bm", "zh"] as const) {
+      const fmt = formatEventDateTimeMYT(
+        thisWeekendMultiDay.starts_at,
+        thisWeekendMultiDay.ends_at,
+        locale
+      );
+      assert.equal(fmt.isMultiDay, true);
+      assert.ok(fmt.timeLabel.includes("MYT"));
+    }
+  });
+
+  it("enforces exact fee rules (0=Free, >0=MYR, null=Fee not specified) and handles missing contacts & coordinates honestly", () => {
+    for (const locale of ["en", "bm", "zh"] as const) {
+      const labels = {
+        free: DICTIONARIES[locale].events.feeFree,
+        unspecified: DICTIONARIES[locale].events.feeNotSpecified,
+      };
+      assert.deepEqual(formatEventFeeDisplay(0, labels), { label: labels.free, kind: "free" });
+      assert.deepEqual(formatEventFeeDisplay(1550, labels), { label: "RM 15.50", kind: "paid" });
+      assert.deepEqual(formatEventFeeDisplay(null, labels), {
+        label: labels.unspecified,
+        kind: "unspecified",
+      });
+      assert.deepEqual(formatEventFeeDisplay(undefined, labels), {
+        label: labels.unspecified,
+        kind: "unspecified",
+      });
+    }
+
+    // Directions URL: coordinates preferred, address fallback, null when neither exists
+    const coordUrl = buildEventDirectionsUrl({
+      name: "Dataran Penggaram",
+      address: "Jalan Rahmat",
+      coordinates: { latitude: 1.8548, longitude: 102.9325 },
+    });
+    assert.ok(coordUrl?.includes("1.8548%2C102.9325"));
+
+    const addressOnlyUrl = buildEventDirectionsUrl({
+      name: "Taman Tasik Y",
+      address: "Jalan Tasek, Batu Pahat",
+      coordinates: null,
+    });
+    assert.ok(addressOnlyUrl?.includes("Taman%20Tasik%20Y"));
+
+    assert.equal(
+      buildEventDirectionsUrl({ name: "", address: "", coordinates: null }),
+      null
+    );
+
+    // Contacts: valid E.164 -> links; null/invalid -> null (never invented)
+    assert.equal(buildEventTelUrl("+6074312200"), "tel:+6074312200");
+    assert.equal(buildEventTelUrl(null), null);
+    assert.equal(buildEventTelUrl("not-a-phone"), null);
+    assert.ok(buildEventWhatsAppUrl("+60127890123", "Market")?.startsWith("https://wa.me/60127890123"));
+    assert.equal(buildEventWhatsAppUrl(null), null);
+  });
+
+  it("paginates across empty pages when next_cursor exists, deduplicates by event_id, preserves cached data on 304, and separates network errors from empty results", async () => {
+    const cache = new EventsCacheManager();
+    const nowMs = Date.parse("2026-12-03T03:00:00Z");
+
+    const ev1 = makeRawEvent({ event_id: "evt_page_01", starts_at: "2026-12-04T02:00:00Z", ends_at: "2026-12-04T05:00:00Z" });
+    const ev2 = makeRawEvent({ event_id: "evt_page_02", starts_at: "2026-12-05T02:00:00Z", ends_at: "2026-12-05T05:00:00Z" });
+
+    let calls = 0;
+    const fetchPageMock = async (p: { cursor?: string | null; ifNoneMatch?: string }) => {
+      calls += 1;
+      // Page 1 is empty due to eligibility filtering, but has next_cursor -> MUST continue!
+      if (!p.cursor) {
+        return {
+          status: 200 as const,
+          page: { data: [], next_cursor: "cur_2", version: "ev_v1" },
+          etag: '"ev-p1"',
+        };
+      }
+      if (p.cursor === "cur_2") {
+        return {
+          status: 200 as const,
+          page: { data: [ev1 as never, ev1 as never, ev2 as never], next_cursor: null, version: "ev_v1" },
+          etag: '"ev-p2"',
+        };
+      }
+      return {
+        status: 200 as const,
+        page: { data: [], next_cursor: null, version: "ev_v1" },
+        etag: null,
+      };
+    };
+
+    const pageRes = await cache.fetchPage(
+      { town: "batu_pahat" },
+      { nowMs, fetchPage: fetchPageMock }
+    );
+    assert.equal(pageRes.ok, true);
+    assert.equal(calls, 2); // Continued past empty page 1!
+    assert.deepEqual(
+      pageRes.events.map((e) => e.event_id),
+      ["evt_page_01", "evt_page_02"]
+    );
+
+    // 304 Not Modified revalidation MUST preserve cached events (never treat 304 as empty!)
+    const cache304 = new EventsCacheManager();
+    let seenIfNoneMatch: string | undefined;
+    const first304 = await cache304.fetchPage(
+      { town: "batu_pahat" },
+      {
+        nowMs,
+        fetchPage: async () => ({
+          status: 200 as const,
+          page: { data: [ev1 as never], next_cursor: null, version: "ev_v1" },
+          etag: '"ev-strong-1"',
+        }),
+      }
+    );
+    assert.equal(first304.events.length, 1);
+
+    const revalidated = await cache304.fetchPage(
+      { town: "batu_pahat", forceRefresh: true },
+      {
+        nowMs: nowMs + 6 * 60 * 1000,
+        fetchPage: async (p) => {
+          seenIfNoneMatch = p.ifNoneMatch;
+          return { status: 304 as const, etag: '"ev-strong-1"' };
+        },
+      }
+    );
+    assert.equal(seenIfNoneMatch, '"ev-strong-1"');
+    assert.equal(revalidated.ok, true);
+    assert.equal(revalidated.fromNotModified, true);
+    assert.equal(revalidated.events.length, 1);
+    assert.equal(revalidated.events[0].event_id, "evt_page_01");
+
+    // Network/503 error MUST return ok: false + errorKind (never confused with empty results)
+    const errCache = new EventsCacheManager();
+    const errRes = await errCache.fetchPage(
+      { town: "batu_pahat" },
+      {
+        nowMs,
+        fetchPage: async () => ({
+          status: 503,
+          code: "TEMPORARILY_UNAVAILABLE" as const,
+          message: "Gateway unreachable",
+        }),
+      }
+    );
+    assert.equal(errRes.ok, false);
+    assert.equal(errRes.errorKind, "network");
+
+    // Detail 304 preserves cached event, and 404 evicts cancelled/withdrawn event
+    const detailFirst = await cache304.fetchDetail("evt_page_01", {
+      nowMs,
+      fetchDetail: async () => ({
+        status: 200 as const,
+        detail: { data: ev1 as never, version: "ev_d1" },
+        etag: '"ev-det-1"',
+      }),
+    });
+    assert.equal(detailFirst.status, "ok");
+    const detail304 = await cache304.fetchDetail("evt_page_01", {
+      nowMs: nowMs + 6 * 60 * 1000,
+      forceRefresh: true,
+      fetchDetail: async () => ({ status: 304 as const, etag: '"ev-det-1"' }),
+    });
+    assert.equal(detail304.status, "ok");
+    assert.equal(detail304.event?.event_id, "evt_page_01");
+
+    const detail404 = await cache304.fetchDetail("evt_page_01", {
+      nowMs: nowMs + 7 * 60 * 1000,
+      forceRefresh: true,
+      fetchDetail: async () => ({ status: 404 as const, code: "EVENT_NOT_FOUND" as const }),
+    });
+    assert.equal(detail404.status, "not_found");
+    assert.equal(detail404.event, null);
+  });
+
+  it("blocks listings when events_activities is disabled, enforces active/coming_soon/suspended town states, and exposes reusable searchEvents/getEventDetails/findEventsByDate services", async () => {
+    const nowMs = Date.parse("2026-12-03T03:00:00Z");
+    let upstreamCalled = false;
+
+    // 1. Disabled events_activities -> never calls upstream and returns enabled: false
+    const disabledConfig = makeMarketplaceConfig({ eventsActive: false, townStatus: "active" });
+    const disabledList = await searchEvents({
+      townId: "batu_pahat",
+      configOverride: disabledConfig,
+      devPreviewOverride: false,
+      nowMs,
+      fetchPageOverride: async () => {
+        upstreamCalled = true;
+        return { status: 200, page: { data: [], next_cursor: null, version: "ev_1" }, etag: null };
+      },
+    });
+    assert.equal(disabledList.enabled, false);
+    assert.equal(disabledList.events.length, 0);
+    assert.equal(upstreamCalled, false);
+
+    const disabledDetail = await getEventDetails({
+      eventId: "evt_bp_market_01",
+      configOverride: disabledConfig,
+      devPreviewOverride: false,
+      nowMs,
+    });
+    assert.equal(disabledDetail.status, "disabled");
+    assert.equal(disabledDetail.event, null);
+
+    // 2. Enabled events_activities + coming_soon / suspended town -> no upstream call, empty events
+    for (const inactiveStatus of ["coming_soon", "suspended"] as const) {
+      const cfg = makeMarketplaceConfig({ eventsActive: true, townStatus: inactiveStatus });
+      const res = await searchEvents({
+        townId: "batu_pahat",
+        configOverride: cfg,
+        devPreviewOverride: false,
+        nowMs,
+        fetchPageOverride: async () => {
+          upstreamCalled = true;
+          return { status: 200, page: { data: [], next_cursor: null, version: "ev_1" }, etag: null };
+        },
+      });
+      assert.equal(res.enabled, true);
+      assert.equal(res.townStatus, inactiveStatus);
+      assert.equal(res.events.length, 0);
+      assert.equal(upstreamCalled, false);
+    }
+
+    // 3. Enabled + active town -> findEventsByDate works cleanly
+    const activeConfig = makeMarketplaceConfig({ eventsActive: true, townStatus: "active" });
+    const ev = makeRawEvent({
+      event_id: "evt_date_match",
+      starts_at: "2026-12-05T02:00:00Z",
+      ends_at: "2026-12-05T06:00:00Z",
+    });
+    const dateRes = await findEventsByDate({
+      townId: "batu_pahat",
+      from: "2026-12-05",
+      to: "2026-12-06",
+      configOverride: activeConfig,
+      devPreviewOverride: false,
+      cacheOverride: new EventsCacheManager(),
+      nowMs,
+      fetchPageOverride: async () => ({
+        status: 200,
+        page: { data: [ev as never], next_cursor: null, version: "ev_date" },
+        etag: '"ev-date-1"',
+      }),
+    });
+    assert.equal(dateRes.enabled, true);
+    assert.equal(dateRes.events.length, 1);
+    assert.equal(dateRes.events[0].event_id, "evt_date_match");
+  });
+
+  it("places Events & Activities strictly last in marketplace categories without duplicating the registry, hides it when disabled, and never assigns merchants to events_activities", () => {
+    const withEarlySortOrder = [
+      {
+        id: "events_activities",
+        name: { en: "Events & Activities", bm: "Acara & Aktiviti", zh: "活动与体验" },
+        icon_key: "calendar",
+        accent_color: "#286E70",
+        sort_order: 1, // Even if upstream sets a low sort_order, Events stays last!
+        is_active: true,
+      },
+      ...DEFAULT_MARKETPLACE_CATEGORIES,
+    ];
+
+    const sorted = sortMarketplaceCategoriesWithEventsLast(withEarlySortOrder);
+    assert.equal(sorted[sorted.length - 1].id, "events_activities");
+    assert.equal(sorted[0].id, "coffee-tea");
+    assert.equal(isEventsCategoryActive(sorted), true);
+
+    // Merchant category resolver never maps a merchant onto events_activities
+    assert.notEqual(resolveMarketplaceCategoryId("events_activities", sorted), "events_activities");
+
+    // normalizeMarketplaceConfig keeps events_activities hidden when active: false
+    const disabledSnap = normalizeMarketplaceConfig(
+      {
+        version: "cfg_ev_off",
+        towns: [{ id: "batu_pahat", status: "active", state_code: "JHR", names: { en: "Batu Pahat", ms: "Batu Pahat" } }],
+        categories: [
+          { id: "coffee_tea", names: { en: "Coffee & Tea", ms: "Kopi & Teh" }, sort_order: 10, active: true },
+          { id: "events_activities", names: { en: "Events & Activities", ms: "Acara & Aktiviti" }, sort_order: 110, active: false },
+        ],
+      },
+      { source: "niaga_live" }
+    );
+    assert.equal(isEventsCategoryActive(disabledSnap.categories), false);
+    assert.equal(disabledSnap.categories.some((c) => c.id === "events_activities"), false);
+  });
+
+  it("verifies EN/BM/ZH copy, Explore your town rename, verified links (no invented URLs), factual JSON-LD, homepage ordering, 5-tab nav, and production guardrails", () => {
+    // 1. Exact rename of "Explore by craving" -> "Explore your town" across EN/BM/ZH
+    assert.equal(DICTIONARIES.en.home.categoriesTitle, "Explore your town");
+    assert.equal(DICTIONARIES.bm.home.categoriesTitle, "Terokai bandar anda");
+    assert.equal(DICTIONARIES.zh.home.categoriesTitle, "探索你的城镇");
+
+    // 2. Exact policy blurb & secondary organizer prompt
+    assert.equal(
+      DICTIONARIES.en.events.policyExplanation,
+      "Discover genuine community activities, local markets, festivals, workshops and public events reviewed by Hi!Town."
+    );
+    assert.equal(
+      DICTIONARIES.en.events.organizerPromptTitle,
+      "Organizing a community event? Submit your event for review."
+    );
+    for (const locale of ["en", "bm", "zh"] as const) {
+      assert.ok(DICTIONARIES[locale].events.policyExplanation.length > 10);
+      assert.ok(DICTIONARIES[locale].events.organizerPromptTitle.length > 10);
+      assert.ok(DICTIONARIES[locale].events.happeningInTownTitle.length > 0);
+    }
+
+    // 3. Verified external links: never invent policy/terms/report URLs when env is unset
+    const defaultLinks = resolveVerifiedEventLinks({
+      townId: "batu_pahat",
+      envOverrides: {
+        communityEventPolicyUrl: "",
+        eventSubmissionTermsUrl: "",
+        organizerSubmissionUrl: "",
+        reportEventUrl: "",
+      },
+    });
+    assert.equal(defaultLinks.communityEventPolicyUrl, null);
+    assert.equal(defaultLinks.eventSubmissionTermsUrl, null);
+    assert.equal(defaultLinks.reportEventUrl, null);
+    assert.ok(defaultLinks.organizerSubmissionUrl.startsWith("https://niagaai.my/niaga_ai/register"));
+
+    // Only accepts verified HTTPS URLs (rejects javascript: or http:)
+    const customLinks = resolveVerifiedEventLinks({
+      townId: "batu_pahat",
+      envOverrides: {
+        communityEventPolicyUrl: "https://niagaai.my/policies/community-events",
+        eventSubmissionTermsUrl: "http://insecure.invalid/terms",
+        organizerSubmissionUrl: "https://niagaai.my/admin/tenant/hitown/events",
+        reportEventUrl: "mailto:trust@hitown.my",
+      },
+    });
+    assert.equal(customLinks.communityEventPolicyUrl, "https://niagaai.my/policies/community-events");
+    assert.equal(customLinks.eventSubmissionTermsUrl, null);
+    assert.equal(customLinks.organizerSubmissionUrl, "https://niagaai.my/admin/tenant/hitown/events");
+    assert.equal(customLinks.reportEventUrl, "mailto:trust@hitown.my");
+
+    // 4. Factual schema.org/Event JSON-LD (no fabricated offers/ticketing)
+    const ev = normalizeCommunityEvent(makeRawEvent())!;
+    const ld = buildFactualEventJsonLd(ev, "https://hitown-pwa.brianchu1986.workers.dev/events/evt_bp_market_01");
+    assert.ok(ld);
+    assert.equal(ld["@type"], "Event");
+    assert.equal(ld.isAccessibleForFree, true);
+    assert.equal("offers" in ld, false);
+
+    // 5. Homepage 7-part section order: search -> HappeningInTownSection -> AskHiTownAi -> Explore your town
+    const homeSrc = fs.readFileSync(path.join(process.cwd(), "src/components/HomeClient.tsx"), "utf8");
+    const searchIdx = homeSrc.indexOf('id="home-search"');
+    const happeningIdx = homeSrc.indexOf("<HappeningInTownSection");
+    const aiIdx = homeSrc.indexOf("<AskHiTownAi", happeningIdx);
+    const exploreIdx = homeSrc.indexOf('data-testid="explore-your-town-section"');
+    const explorerIdx = homeSrc.indexOf("<ExplorerMissionsCard");
+    const shopsIdx = homeSrc.indexOf("{t.home.shopsTitle}");
+    assert.ok(searchIdx > 0 && happeningIdx > searchIdx);
+    assert.ok(aiIdx > happeningIdx);
+    assert.ok(exploreIdx > aiIdx);
+    assert.ok(explorerIdx > exploreIdx);
+    assert.ok(shopsIdx > explorerIdx);
+
+    // 6. Strictly 5-tab mobile nav unchanged & zero auto-sliding carousels or ticketing UI in event components
+    assert.equal(PRIMARY_NAV_ITEMS.length, 5);
+    const eventsDirSrc = fs.readFileSync(
+      path.join(process.cwd(), "src/components/EventsDirectoryClient.tsx"),
+      "utf8"
+    );
+    const happeningSrc = fs.readFileSync(
+      path.join(process.cwd(), "src/components/HappeningInTownSection.tsx"),
+      "utf8"
+    );
+    assert.equal(happeningSrc.includes("setInterval"), false);
+    assert.equal(eventsDirSrc.includes("<form"), false); // No in-PWA submission form!
+
+    // 7. Production wrangler.jsonc guardrails preserved intact
+    const wranglerRaw = fs.readFileSync(path.join(process.cwd(), "wrangler.jsonc"), "utf8");
+    assert.ok(wranglerRaw.includes('"HITOWN_REQUIRE_AUTHORITATIVE_CONFIG": "true"'));
+    assert.ok(wranglerRaw.includes('"HITOWN_WEBHOOKS_ENABLED": "false"'));
+    assert.ok(wranglerRaw.includes('"HITOWN_AI_ENABLED": "false"'));
+    assert.equal(wranglerRaw.includes("HITOWN_EVENTS_DEV_PREVIEW"), false);
   });
 });

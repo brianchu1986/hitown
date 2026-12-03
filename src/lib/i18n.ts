@@ -1,6 +1,9 @@
 import type { DiscoveryMilestoneId } from "@/lib/personalization";
 import type {
   DeliveryState,
+  EventCategory,
+  EventRankingTier,
+  EventTimeframeFilter,
   Locale,
   LocalizedText,
   MerchantInquiryStatus,
@@ -561,6 +564,70 @@ export interface Dictionary {
     quotaReachedTitle: string;
     concurrencyBusyTitle: string;
   };
+  events: {
+    happeningInTownTitle: string;
+    happeningInTownSubtitle: (townName: string) => string;
+    seeAllEvents: string;
+    directoryTitle: string;
+    directorySubtitle: (townName: string) => string;
+    policyExplanation: string;
+    communityPolicyLink: string;
+    submissionTermsLink: string;
+    organizerPromptTitle: string;
+    organizerPromptBody: string;
+    organizerSubmitCta: string;
+    organizerGuideNote: string;
+    searchPlaceholder: string;
+    dateFromLabel: string;
+    dateToLabel: string;
+    clearFilters: string;
+    loadMore: string;
+    loadingMore: string;
+    initialLoading: string;
+    emptyTitle: (townName: string) => string;
+    emptyBody: string;
+    emptyFilteredTitle: string;
+    emptyFilteredBody: string;
+    errorTitle: string;
+    errorBody: string;
+    networkErrorTitle: string;
+    networkErrorBody: string;
+    cursorExpiredBody: string;
+    retryCta: string;
+    disabledTitle: string;
+    disabledBody: string;
+    backToHome: string;
+    backToEvents: string;
+    unavailableTitle: string;
+    unavailableBody: string;
+    devPreviewBadge: string;
+    multiDayBadge: string;
+    statusScheduled: string;
+    statusOngoing: string;
+    statusEnded: string;
+    feeLabel: string;
+    feeFree: string;
+    feeNotSpecified: string;
+    dateAndTimeLabel: string;
+    venueLabel: string;
+    organizerLabel: string;
+    descriptionLabel: string;
+    accessibilityLabel: string;
+    nearbyFacilitiesLabel: string;
+    contactOrganizerLabel: string;
+    contactNotProvided: string;
+    callOrganizer: string;
+    whatsappOrganizer: string;
+    getDirections: string;
+    shareEvent: string;
+    linkCopied: string;
+    directArrangementNote: string;
+    reportEventLink: string;
+    allCategories: string;
+    categories: Record<EventCategory, string>;
+    timeframes: Record<EventTimeframeFilter, string>;
+    rankingTiers: Record<EventRankingTier, string>;
+  };
   deliveryStates: Record<DeliveryState, { label: string; description: string }>;
   merchantStatuses: Record<MerchantInquiryStatus, { label: string; description: string }>;
   errors: Record<NiagaErrorCode, string>;
@@ -604,7 +671,7 @@ const en: Dictionary = {
   home: {
     greetingPrefix: "Hi!",
     searchPlaceholder: "Craving kopi, toast, or fresh bakes?",
-    categoriesTitle: "Explore by craving",
+    categoriesTitle: "Explore your town",
     explorerBadgeTitle: "Town Explorer",
     explorerProgressLabel: (visited, goal) => `Discover ${visited} of ${goal} local spots`,
     explorerSubtitle: "Tap into neighborhood shops & stalls to collect your Batu Pahat badge.",
@@ -1369,8 +1436,101 @@ const en: Dictionary = {
     UNAUTHORIZED_TOKEN:
       "This private tracking link is invalid or expired. Please open it from the original device.",
     INQUIRY_NOT_FOUND: "We couldn't find this request. Double-check your private tracking link.",
+    EVENT_NOT_FOUND: "This community event is unavailable or has been removed.",
     VALIDATION_ERROR: "Please check your contact details and selected items, then try again.",
     INTERNAL_ERROR: "Something went wrong on our side. Please try again in a moment.",
+  },
+  events: {
+    happeningInTownTitle: "Happening in Town",
+    happeningInTownSubtitle: (townName) => `Reviewed community activities & public events in ${townName}`,
+    seeAllEvents: "See all events",
+    directoryTitle: "Community Events",
+    directorySubtitle: (townName) => `Upcoming public activities in ${townName}`,
+    policyExplanation:
+      "Discover genuine community activities, local markets, festivals, workshops and public events reviewed by Hi!Town.",
+    communityPolicyLink: "Community Event Policy",
+    submissionTermsLink: "Event Submission Terms",
+    organizerPromptTitle: "Organizing a community event? Submit your event for review.",
+    organizerPromptBody:
+      "Open to verified organizers hosting genuine public community activities (no personal gatherings or single-shop promotions). All listings require Operator review and approval in Niaga AI before going live.",
+    organizerSubmitCta: "Submit via Niaga AI",
+    organizerGuideNote:
+      "Verified organizers manage drafts under Niaga AI Admin → Hi!Town Marketplace → Hi!Town Events.",
+    searchPlaceholder: "Search markets, workshops, festivals, venues...",
+    dateFromLabel: "From",
+    dateToLabel: "To",
+    clearFilters: "Reset filters",
+    loadMore: "Load more events",
+    loadingMore: "Loading more...",
+    initialLoading: "Checking upcoming community events...",
+    emptyTitle: (townName) => `No upcoming community events in ${townName} yet`,
+    emptyBody:
+      "Check back soon for reviewed local markets, workshops, festivals, and neighborhood gatherings.",
+    emptyFilteredTitle: "No matching events found",
+    emptyFilteredBody: "Try clearing a filter, adjusting the date range, or searching another keyword.",
+    errorTitle: "Community events are temporarily unavailable",
+    errorBody: "We couldn't fetch the latest community events right now. Please try again shortly.",
+    networkErrorTitle: "Connection interrupted",
+    networkErrorBody: "Check your internet connection and tap retry to load community events.",
+    cursorExpiredBody: "This event list refreshed. Tap retry to load the latest page.",
+    retryCta: "Try again",
+    disabledTitle: "Community Events are not enabled yet",
+    disabledBody:
+      "Hi!Town is preparing moderated community event discovery. Explore local shops and food in your town in the meantime.",
+    backToHome: "Back to Home",
+    backToEvents: "All Events",
+    unavailableTitle: "Event unavailable",
+    unavailableBody:
+      "This community event may have ended, been cancelled, withdrawn, or is no longer available in this town.",
+    devPreviewBadge: "Local Dev Preview",
+    multiDayBadge: "Multi-day",
+    statusScheduled: "Upcoming",
+    statusOngoing: "Happening Now",
+    statusEnded: "Ended",
+    feeLabel: "Participation Fee",
+    feeFree: "Free",
+    feeNotSpecified: "Fee not specified",
+    dateAndTimeLabel: "Date & Time (Malaysia)",
+    venueLabel: "Venue",
+    organizerLabel: "Organized by",
+    descriptionLabel: "About this event",
+    accessibilityLabel: "Accessibility",
+    nearbyFacilitiesLabel: "Nearby Facilities",
+    contactOrganizerLabel: "Organizer Contact",
+    contactNotProvided: "No public phone or WhatsApp contact listed by the organizer.",
+    callOrganizer: "Call",
+    whatsappOrganizer: "WhatsApp",
+    getDirections: "Directions",
+    shareEvent: "Share",
+    linkCopied: "Link copied",
+    directArrangementNote:
+      "Informational community listing only. Attendance, inquiries, and any participation fees are arranged directly with the organizer. Hi!Town does not sell tickets, collect payments, or guarantee seating.",
+    reportEventLink: "Report this event",
+    allCategories: "All types",
+    categories: {
+      market: "Market",
+      festival: "Festival",
+      workshop: "Workshop",
+      community: "Community",
+      other: "Other",
+    },
+    timeframes: {
+      all: "All upcoming",
+      now: "Happening Now",
+      today: "Today",
+      tomorrow: "Tomorrow",
+      weekend: "This Weekend",
+      week: "Next 7 Days",
+    },
+    rankingTiers: {
+      happening_now: "Happening Now",
+      today: "Today",
+      tomorrow: "Tomorrow",
+      this_weekend: "This Weekend",
+      coming_up_7d: "Coming Up",
+      upcoming: "Upcoming",
+      ended: "Ended",
+    },
   },
 };
 
@@ -1412,7 +1572,7 @@ const bm: Dictionary = {
   home: {
     greetingPrefix: "Hi!",
     searchPlaceholder: "Teringin kopi, roti bakar atau kuih segar?",
-    categoriesTitle: "Teroka mengikut kategori",
+    categoriesTitle: "Terokai bandar anda",
     explorerBadgeTitle: "Peneroka Bandar",
     explorerProgressLabel: (visited, goal) => `Temui ${visited} daripada ${goal} kedai tempatan`,
     explorerSubtitle: "Lawati kedai kejiranan untuk kumpul lencana Batu Pahat anda.",
@@ -2176,8 +2336,101 @@ const bm: Dictionary = {
     UNAUTHORIZED_TOKEN:
       "Pautan jejak peribadi ini tidak sah atau telah tamat. Sila buka dari peranti asal.",
     INQUIRY_NOT_FOUND: "Kami tidak menemui permintaan ini. Sila semak semula pautan peribadi anda.",
+    EVENT_NOT_FOUND: "Acara komuniti ini tidak tersedia atau telah ditarik balik.",
     VALIDATION_ERROR: "Sila semak maklumat hubungan dan item pilihan anda, kemudian cuba lagi.",
     INTERNAL_ERROR: "Ralat teknikal berlaku di pihak kami. Sila cuba sebentar lagi.",
+  },
+  events: {
+    happeningInTownTitle: "Sedang Berlaku di Bandar",
+    happeningInTownSubtitle: (townName) => `Aktiviti komuniti & acara awam yang disemak di ${townName}`,
+    seeAllEvents: "Lihat semua acara",
+    directoryTitle: "Acara Komuniti",
+    directorySubtitle: (townName) => `Aktiviti awam akan datang di ${townName}`,
+    policyExplanation:
+      "Temui aktiviti komuniti tulen, pasar tempatan, festival, bengkel dan acara awam yang disemak oleh Hi!Town.",
+    communityPolicyLink: "Polisi Acara Komuniti",
+    submissionTermsLink: "Terma Penghantaran Acara",
+    organizerPromptTitle: "Menganjurkan acara komuniti? Hantar acara anda untuk semakan.",
+    organizerPromptBody:
+      "Terbuka kepada penganjur yang disahkan bagi aktiviti komuniti awam yang tulen (bukan majlis peribadi atau promosi satu kedai). Semua penyenaraian memerlukan semakan dan kelulusan Operator di Niaga AI.",
+    organizerSubmitCta: "Hantar melalui Niaga AI",
+    organizerGuideNote:
+      "Penganjur disahkan mengurus draf di Niaga AI Admin → Hi!Town Marketplace → Hi!Town Events.",
+    searchPlaceholder: "Cari pasar, bengkel, festival, lokasi...",
+    dateFromLabel: "Dari",
+    dateToLabel: "Hingga",
+    clearFilters: "Set semula penapis",
+    loadMore: "Muat lagi acara",
+    loadingMore: "Memuatkan...",
+    initialLoading: "Menyemak acara komuniti akan datang...",
+    emptyTitle: (townName) => `Tiada acara komuniti akan datang di ${townName} buat masa ini`,
+    emptyBody:
+      "Semak semula tidak lama lagi untuk pasar tempatan, bengkel, festival dan aktiviti kejiranan yang disemak.",
+    emptyFilteredTitle: "Tiada acara sepadan ditemui",
+    emptyFilteredBody: "Cuba kosongkan penapis, ubah julat tarikh atau cari kata kunci lain.",
+    errorTitle: "Acara komuniti tidak tersedia buat sementara waktu",
+    errorBody: "Kami tidak dapat memuatkan senarai acara terkini sekarang. Sila cuba sebentar lagi.",
+    networkErrorTitle: "Sambungan terganggu",
+    networkErrorBody: "Semak sambungan internet anda dan tekan cuba lagi.",
+    cursorExpiredBody: "Senarai acara telah dikemas kini. Tekan cuba lagi untuk halaman terkini.",
+    retryCta: "Cuba lagi",
+    disabledTitle: "Acara Komuniti belum diaktifkan",
+    disabledBody:
+      "Hi!Town sedang menyediakan penemuan acara komuniti yang disemak. Terokai kedai dan makanan tempatan di bandar anda buat masa ini.",
+    backToHome: "Kembali ke Utama",
+    backToEvents: "Semua Acara",
+    unavailableTitle: "Acara tidak tersedia",
+    unavailableBody:
+      "Acara komuniti ini mungkin telah tamat, dibatalkan, ditarik balik atau tidak lagi tersedia di bandar ini.",
+    devPreviewBadge: "Pratonton Pembangunan",
+    multiDayBadge: "Pelbagai hari",
+    statusScheduled: "Akan Datang",
+    statusOngoing: "Sedang Berlangsung",
+    statusEnded: "Tamat",
+    feeLabel: "Yuran Penyertaan",
+    feeFree: "Percuma",
+    feeNotSpecified: "Yuran tidak dinyatakan",
+    dateAndTimeLabel: "Tarikh & Masa (Malaysia)",
+    venueLabel: "Lokasi",
+    organizerLabel: "Dianjurkan oleh",
+    descriptionLabel: "Mengenai acara ini",
+    accessibilityLabel: "Kebolehcapaian",
+    nearbyFacilitiesLabel: "Kemudahan Berdekatan",
+    contactOrganizerLabel: "Hubungi Penganjur",
+    contactNotProvided: "Tiada nombor telefon atau WhatsApp awam disenaraikan oleh penganjur.",
+    callOrganizer: "Hubungi",
+    whatsappOrganizer: "WhatsApp",
+    getDirections: "Arah Lokasi",
+    shareEvent: "Kongsi",
+    linkCopied: "Pautan disalin",
+    directArrangementNote:
+      "Penyenaraian maklumat komuniti sahaja. Kehadiran, pertanyaan dan sebarang yuran diuruskan terus bersama penganjur. Hi!Town tidak menjual tiket, mengutip bayaran atau menjamin tempat duduk.",
+    reportEventLink: "Laporkan acara ini",
+    allCategories: "Semua jenis",
+    categories: {
+      market: "Pasar",
+      festival: "Festival",
+      workshop: "Bengkel",
+      community: "Komuniti",
+      other: "Lain-lain",
+    },
+    timeframes: {
+      all: "Semua akan datang",
+      now: "Sedang Berlangsung",
+      today: "Hari Ini",
+      tomorrow: "Esok",
+      weekend: "Hujung Minggu Ini",
+      week: "7 Hari Seterusnya",
+    },
+    rankingTiers: {
+      happening_now: "Sedang Berlangsung",
+      today: "Hari Ini",
+      tomorrow: "Esok",
+      this_weekend: "Hujung Minggu Ini",
+      coming_up_7d: "Akan Datang",
+      upcoming: "Seterusnya",
+      ended: "Tamat",
+    },
   },
 };
 
@@ -2219,7 +2472,7 @@ const zh: Dictionary = {
   home: {
     greetingPrefix: "Hi!",
     searchPlaceholder: "想喝咖啡、烤多士，还是新鲜出炉的面包？",
-    categoriesTitle: "按分类逛逛",
+    categoriesTitle: "探索你的城镇",
     explorerBadgeTitle: "小镇探索家",
     explorerProgressLabel: (visited, goal) => `已探索 ${visited} / ${goal} 家本地好店`,
     explorerSubtitle: "逛逛峇株巴辖邻里好店，点亮您的专属小镇徽章。",
@@ -2931,8 +3184,98 @@ const zh: Dictionary = {
     DELIVERY_TIMEOUT: "与门店系统连接耗时较长，我们正在自动核实是否已送达。",
     UNAUTHORIZED_TOKEN: "私密访问凭证无效或已失效，请从原设备打开链接。",
     INQUIRY_NOT_FOUND: "找不到此咨询单，请检查您的私密追踪链接。",
+    EVENT_NOT_FOUND: "该社区活动目前不可用或已下架。",
     VALIDATION_ERROR: "请检查您的联系方式与已选商品后重试。",
     INTERNAL_ERROR: "系统开小差了，请稍后再试。",
+  },
+  events: {
+    happeningInTownTitle: "镇上近期活动",
+    happeningInTownSubtitle: (townName) => `${townName} 经审核的社区活动与公开市集`,
+    seeAllEvents: "查看全部活动",
+    directoryTitle: "社区活动",
+    directorySubtitle: (townName) => `${townName} 近期公开社区活动`,
+    policyExplanation:
+      "探索经 Hi!Town 审核的真实社区活动、本地市集、节庆、工作坊与公开活动。",
+    communityPolicyLink: "社区活动准则",
+    submissionTermsLink: "活动提交条款",
+    organizerPromptTitle: "正在筹办社区活动？提交您的活动以供审核。",
+    organizerPromptBody:
+      "仅限已验证主办方发布真实的公开社区活动（不接受私人聚会或单一店铺促销）。所有活动上线前均须经由 Niaga AI 运营审核批准。",
+    organizerSubmitCta: "通过 Niaga AI 提交",
+    organizerGuideNote:
+      "已验证主办方可在 Niaga AI 后台 → Hi!Town Marketplace → Hi!Town Events 管理活动草稿。",
+    searchPlaceholder: "搜索市集、工作坊、节庆或场地...",
+    dateFromLabel: "开始日期",
+    dateToLabel: "结束日期",
+    clearFilters: "重置筛选",
+    loadMore: "加载更多活动",
+    loadingMore: "加载中...",
+    initialLoading: "正在查找近期社区活动...",
+    emptyTitle: (townName) => `${townName} 暂无近期社区活动`,
+    emptyBody: "欢迎稍后再来查看经审核的本地市集、工作坊、节庆与邻里聚会。",
+    emptyFilteredTitle: "未找到符合条件的活动",
+    emptyFilteredBody: "请尝试清除筛选条件、调整日期范围或更换关键词。",
+    errorTitle: "社区活动暂时无法加载",
+    errorBody: "目前无法获取最新社区活动列表，请稍后重试。",
+    networkErrorTitle: "网络连接中断",
+    networkErrorBody: "请检查您的网络连接后点击重试。",
+    cursorExpiredBody: "活动列表已更新，请点击重试重新加载。",
+    retryCta: "重试",
+    disabledTitle: "社区活动频道尚未开放",
+    disabledBody: "Hi!Town 正在筹备经审核的社区活动探索功能，欢迎先逛逛镇上的本地商家与美食。",
+    backToHome: "返回首页",
+    backToEvents: "全部活动",
+    unavailableTitle: "活动不可用",
+    unavailableBody: "该社区活动可能已结束、已取消、已撤回，或在该城镇不再开放。",
+    devPreviewBadge: "本地开发预览",
+    multiDayBadge: "多日活动",
+    statusScheduled: "即将开始",
+    statusOngoing: "进行中",
+    statusEnded: "已结束",
+    feeLabel: "参与费用",
+    feeFree: "免费",
+    feeNotSpecified: "费用未注明",
+    dateAndTimeLabel: "日期与时间（马来西亚时间）",
+    venueLabel: "地点",
+    organizerLabel: "主办方",
+    descriptionLabel: "活动详情",
+    accessibilityLabel: "无障碍信息",
+    nearbyFacilitiesLabel: "周边设施",
+    contactOrganizerLabel: "联系主办方",
+    contactNotProvided: "主办方未提供公开电话或 WhatsApp 联系方式。",
+    callOrganizer: "致电",
+    whatsappOrganizer: "WhatsApp",
+    getDirections: "导航前往",
+    shareEvent: "分享",
+    linkCopied: "链接已复制",
+    directArrangementNote:
+      "本页面仅为社区活动资讯展示。报名、咨询及任何参与费用均由参与者直接与主办方接洽，Hi!Town 不售票、不代收款，也不保证名额。",
+    reportEventLink: "举报此活动",
+    allCategories: "全部类型",
+    categories: {
+      market: "市集",
+      festival: "节庆",
+      workshop: "工作坊",
+      community: "社区",
+      other: "其他",
+    },
+    timeframes: {
+      all: "全部近期",
+      now: "进行中",
+      today: "今天",
+      tomorrow: "明天",
+      weekend: "本周末",
+      week: "未来7天",
+    },
+    rankingTiers: {
+      happening_now: "进行中",
+      today: "今天",
+      tomorrow: "明天",
+      this_weekend: "本周末",
+      coming_up_7d: "即将到来",
+      upcoming: "近期活动",
+      ended: "已结束",
+    },
   },
 };
 

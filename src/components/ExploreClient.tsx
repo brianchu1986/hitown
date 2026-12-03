@@ -27,7 +27,11 @@ import { TopHeader } from "@/components/TopHeader";
 import { TownStatusCard } from "@/components/TownStatusCard";
 import { useCatalogFreshness } from "@/components/useCatalogFreshness";
 import { pickLocalized } from "@/lib/i18n";
-import { resolveCategoryFilterId } from "@/lib/marketplace-categories";
+import {
+  isEventsCategoryId,
+  resolveCategoryFilterId,
+  sortMarketplaceCategoriesWithEventsLast,
+} from "@/lib/marketplace-categories";
 import { buildBecomeMerchantHref, resolveKnownTown } from "@/lib/merchant-onboarding";
 import { normalizeTownId } from "@/lib/pricing";
 import { resolveTownSelection } from "@/lib/town-compatibility";
@@ -90,7 +94,10 @@ export function ExploreClient({
   }, [initialStates, initialTowns, initialCategories, initialCompatibility, syncMarketplaceMeta]);
 
   const effectiveTowns = towns.length > 0 ? towns : appTowns;
-  const effectiveCategories = categories;
+  const effectiveCategories = useMemo(
+    () => sortMarketplaceCategoriesWithEventsLast(categories),
+    [categories]
+  );
   const effectiveCompatibility = initialCompatibility ?? appCompatibility;
 
   const [viewMode, setViewMode] = useState<"products" | "shops">(
@@ -407,6 +414,18 @@ export function ExploreClient({
                 {t.nationwide.allCategoriesLabel}
               </button>
               {effectiveCategories.map((cat) => {
+                if (isEventsCategoryId(cat.id)) {
+                  return (
+                    <Link
+                      key={cat.id}
+                      href="/events"
+                      className="shrink-0 inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-extrabold border bg-[#E8F3EC] text-[#003D2B] border-[#003D2B]/15 hover:border-[#FF6500]/45 transition-all"
+                    >
+                      <CategoryIcon iconKey={cat.icon_key} className="h-3.5 w-3.5 text-[#FF6500]" />
+                      <span>{pickLocalized(cat.name, locale)}</span>
+                    </Link>
+                  );
+                }
                 const active = selectedCategory === cat.id;
                 return (
                   <button

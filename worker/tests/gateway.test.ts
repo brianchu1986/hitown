@@ -538,4 +538,258 @@ describe("hitown-edge-gateway runtime alignment (v1.1)", () => {
     assert.equal(hdrs.get("Authorization"), "Bearer " + env.NIAGA_API_KEY);
     assert.ok(hdrs.get("X-HiTown-Signature")?.startsWith("sha256="));
   });
+
+  it("signs GET /v1/hitown/events with exact raw query, requires town, enforces query allowlist, and preserves strong ETag/304/Cache-Control", async () => {
+    const { env } = createTestEnv();
+
+    // Reject POST with 405
+    const postRes = await worker.fetch(
+      new Request("https://gateway.hitown.my/v1/hitown/events?town=batu_pahat", {
+        method: "POST",
+        headers: { ...gatewayAuthHeader, "CF-Connecting-IP": "198.51.100.88" },
+      }),
+      env
+    );
+    assert.equal(postRes.status, 405);
+    assert.equal(postRes.headers.get("Allow"), "GET");
+
+    // Reject unauthenticated caller with 401
+    const unauthRes = await worker.fetch(
+      new Request("https://gateway.hitown.my/v1/hitown/events?town=batu_pahat", {
+        method: "GET",
+        headers: { "CF-Connecting-IP": "198.51.100.88" },
+      }),
+      env
+    );
+    assert.equal(unauthRes.status, 401);
+
+    // Reject missing town param with 400
+    const missingTownRes = await worker.fetch(
+      new Request("https://gateway.hitown.my/v1/hitown/events?category=market", {
+        method: "GET",
+        headers: { ...gatewayAuthHeader, "CF-Connecting-IP": "198.51.100.88" },
+      }),
+      env
+    );
+    assert.equal(missingTownRes.status, 400);
+    assert.equal(((await missingTownRes.json()) as { error: { code: string } }).error.code, "INVALID_REQUEST");
+
+    // Reject disallowed query param with 400
+    const badParamRes = await worker.fetch(
+      new Request("https://gateway.hitown.my/v1/hitown/events?town=batu_pahat&status=draft", {
+        method: "GET",
+        headers: { ...gatewayAuthHeader, "CF-Connecting-IP": "198.51.100.88" },
+      }),
+      env
+    );
+    assert.equal(badParamRes.status, 400);
+
+    // Reject bare ? with 400
+    const bareRes = await worker.fetch(
+      new Request("https://gateway.hitown.my/v1/hitown/events?", {
+        method: "GET",
+        headers: { ...gatewayAuthHeader, "CF-Connecting-IP": "198.51.100.88" },
+      }),
+      env
+    );
+    assert.equal(bareRes.status, 400);
+    assert.equal(capturedFetches.length, 0);
+
+    // Valid query with all 8 allowlisted parameters signs exact raw query
+    const rawQuery =
+      "town=batu%5Fpahat&category=market&from=2026-12-03&to=2026-12-10&upcoming=true&q=pasar%20pagi&limit=20&cursor=cur_ev_1";
+    nextUpstreamStatus = 200;
+    nextUpstreamHeaders = {
+      "Content-Type": "application/json",
+      ETag: '"ev-page-strong-1"',
+      "Cache-Control": "private, max-age=0, must-revalidate, no-transform",
+      "X-Request-Id": "req_upstream_ev_1",
+    };
+
+    const res200 = await worker.fetch(
+      new Request(`https://gateway.hitown.my/v1/hitown/events?${rawQuery}`, {
+        method: "GET",
+        headers: { ...gatewayAuthHeader, "CF-Connecting-IP": "198.51.100.88" },
+      }),
+      env
+    );
+    assert.equal(res200.status, 200);
+    assert.equal(res200.headers.get("ETag"), '"ev-page-strong-1"');
+    assert.equal(
+      res200.headers.get("Cache-Control"),
+      "private, max-age=0, must-revalidate, no-transform"
+    );
+    assert.equal(res200.headers.get("X-Upstream-Request-Id"), "req_upstream_ev_1");
+    assert.ok(res200.headers.get("X-Request-Id"));
+    assert.equal(capturedFetches.length, 1);
+    assert.equal(capturedFetches[0].url, `https://niaga-mock.internal/v1/hitown/events?${rawQuery}`);
+
+    const hdrs = new Headers(capturedFetches[0].init.headers);
+    const canonical = [
+      "GET",
+      "/v1/hitown/events",
+      rawQuery,
+      hdrs.get("X-HiTown-Timestamp"),
+      hdrs.get("X-HiTown-Nonce"),
+      env.OUTBOUND_KEY_ID,
+      "",
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    ].join("\n");
+    const expectedSig = createHmac("sha256", Buffer.from(env.NIAGA_SIGNING_KEY_HEX, "hex"))
+      .update(canonical)
+      .digest("hex");
+    assert.equal(hdrs.get("X-HiTown-Signature"), `sha256=${expectedSig}`);
+
+    // Preserve 304 Not Modified with If-None-Match + strong ETag + Cache-Control
+    nextUpstreamStatus = 304;
+    nextUpstreamHeaders = {
+      ETag: '"ev-page-strong-1"',
+      "Cache-Control": "private, max-age=0, must-revalidate, no-transform",
+      "X-Request-Id": "req_upstream_ev_304",
+    };
+    const res304 = await worker.fetch(
+      new Request(`https://gateway.hitown.my/v1/hitown/events?${rawQuery}`, {
+        method: "GET",
+        headers: {
+          ...gatewayAuthHeader,
+          "If-None-Match": '"ev-page-strong-1"',
+          "CF-Connecting-IP": "198.51.100.88",
+        },
+      }),
+      env
+    );
+    assert.equal(res304.status, 304);
+    assert.equal(res304.body, null);
+    assert.equal(res304.headers.get("ETag"), '"ev-page-strong-1"');
+    assert.equal(
+      res304.headers.get("Cache-Control"),
+      "private, max-age=0, must-revalidate, no-transform"
+    );
+    assert.equal(
+      new Headers(capturedFetches[1].init.headers).get("If-None-Match"),
+      '"ev-page-strong-1"'
+    );
+  });
+
+  it("signs GET /v1/hitown/events/{event_id}, validates evt_ ID format, rejects query params & non-GET, and preserves 304/404", async () => {
+    const { env } = createTestEnv();
+
+    // Non-GET -> 405
+    const delRes = await worker.fetch(
+      new Request("https://gateway.hitown.my/v1/hitown/events/evt_abc123", {
+        method: "DELETE",
+        headers: { ...gatewayAuthHeader, "CF-Connecting-IP": "198.51.100.89" },
+      }),
+      env
+    );
+    assert.equal(delRes.status, 405);
+    assert.equal(delRes.headers.get("Allow"), "GET");
+
+    // Unauthenticated malformed ID -> still fails closed with 401
+    const unauthBadId = await worker.fetch(
+      new Request("https://gateway.hitown.my/v1/hitown/events/bad_id", {
+        method: "GET",
+        headers: { "CF-Connecting-IP": "198.51.100.89" },
+      }),
+      env
+    );
+    assert.equal(unauthBadId.status, 401);
+
+    // Malformed event_id (missing evt_ prefix or >80 chars) -> 400
+    const badIdRes = await worker.fetch(
+      new Request("https://gateway.hitown.my/v1/hitown/events/not_an_event", {
+        method: "GET",
+        headers: { ...gatewayAuthHeader, "CF-Connecting-IP": "198.51.100.89" },
+      }),
+      env
+    );
+    assert.equal(badIdRes.status, 400);
+    assert.equal(((await badIdRes.json()) as { error: { code: string } }).error.code, "INVALID_REQUEST");
+
+    const tooLongIdRes = await worker.fetch(
+      new Request(`https://gateway.hitown.my/v1/hitown/events/evt_${"a".repeat(77)}`, {
+        method: "GET",
+        headers: { ...gatewayAuthHeader, "CF-Connecting-IP": "198.51.100.89" },
+      }),
+      env
+    );
+    assert.equal(tooLongIdRes.status, 400);
+
+    // Query params disallowed on event detail -> 400
+    const withQueryRes = await worker.fetch(
+      new Request("https://gateway.hitown.my/v1/hitown/events/evt_abc123?town=batu_pahat", {
+        method: "GET",
+        headers: { ...gatewayAuthHeader, "CF-Connecting-IP": "198.51.100.89" },
+      }),
+      env
+    );
+    assert.equal(withQueryRes.status, 400);
+    assert.equal(capturedFetches.length, 0);
+
+    // Valid event detail 200 + strong ETag + Cache-Control
+    nextUpstreamStatus = 200;
+    nextUpstreamHeaders = {
+      "Content-Type": "application/json",
+      ETag: '"ev-detail-1"',
+      "Cache-Control": "private, max-age=0, must-revalidate, no-transform",
+      "X-Request-Id": "req_upstream_ev_detail",
+    };
+    const res200 = await worker.fetch(
+      new Request("https://gateway.hitown.my/v1/hitown/events/evt_bp_market_01", {
+        method: "GET",
+        headers: { ...gatewayAuthHeader, "CF-Connecting-IP": "198.51.100.89" },
+      }),
+      env
+    );
+    assert.equal(res200.status, 200);
+    assert.equal(res200.headers.get("ETag"), '"ev-detail-1"');
+    assert.equal(
+      res200.headers.get("Cache-Control"),
+      "private, max-age=0, must-revalidate, no-transform"
+    );
+    assert.equal(res200.headers.get("X-Upstream-Request-Id"), "req_upstream_ev_detail");
+    assert.equal(capturedFetches.length, 1);
+    assert.equal(
+      capturedFetches[0].url,
+      "https://niaga-mock.internal/v1/hitown/events/evt_bp_market_01"
+    );
+
+    // 304 Not Modified passthrough
+    nextUpstreamStatus = 304;
+    nextUpstreamHeaders = {
+      ETag: '"ev-detail-1"',
+      "Cache-Control": "private, max-age=0, must-revalidate, no-transform",
+    };
+    const res304 = await worker.fetch(
+      new Request("https://gateway.hitown.my/v1/hitown/events/evt_bp_market_01", {
+        method: "GET",
+        headers: {
+          ...gatewayAuthHeader,
+          "If-None-Match": '"ev-detail-1"',
+          "CF-Connecting-IP": "198.51.100.89",
+        },
+      }),
+      env
+    );
+    assert.equal(res304.status, 304);
+    assert.equal(
+      new Headers(capturedFetches[1].init.headers).get("If-None-Match"),
+      '"ev-detail-1"'
+    );
+
+    // 404 EVENT_NOT_FOUND passthrough
+    nextUpstreamStatus = 404;
+    nextUpstreamHeaders = {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+    };
+    const res404 = await worker.fetch(
+      new Request("https://gateway.hitown.my/v1/hitown/events/evt_missing_99", {
+        method: "GET",
+        headers: { ...gatewayAuthHeader, "CF-Connecting-IP": "198.51.100.89" },
+      }),
+      env
+    );
+    assert.equal(res404.status, 404);
+  });
 });

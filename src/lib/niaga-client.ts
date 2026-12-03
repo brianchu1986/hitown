@@ -1059,3 +1059,235 @@ export async function niagaGetInquiryStatus(
   }
   return mockStatusStore.get(hitownInquiryId) || null;
 }
+
+// ============================================================================
+// Endpoint 5 & 6: GET /v1/hitown/events & GET /v1/hitown/events/{event_id}
+// ============================================================================
+
+export interface NiagaEventText {
+  en?: string;
+  ms?: string;
+  zh?: string;
+}
+
+export interface NiagaEvent {
+  event_id: string;
+  town_id: string;
+  category: "market" | "festival" | "workshop" | "community" | "other";
+  marketplace_category_id: "events_activities";
+  title: NiagaEventText;
+  description: NiagaEventText;
+  venue: {
+    name: string;
+    address: string;
+    coordinates: { latitude: number; longitude: number } | null;
+  };
+  starts_at: string;
+  ends_at: string;
+  timezone: "Asia/Kuala_Lumpur";
+  participation_fee_sen: number | null;
+  currency: "MYR";
+  organizer_name: string;
+  cover_image_url: string | null;
+  contact_channels: {
+    phone: string | null;
+    whatsapp: string | null;
+  };
+  accessibility: NiagaEventText;
+  nearby_facilities: NiagaEventText;
+  publication_revision: number;
+  published_at: string;
+}
+
+export interface NiagaEventPage {
+  data: NiagaEvent[];
+  next_cursor: string | null;
+  version: string;
+}
+
+export interface NiagaEventDetail {
+  data: NiagaEvent;
+  version: string;
+}
+
+export type GatewayEventsPageResult =
+  | { status: 200; page: NiagaEventPage; etag: string | null; cacheControl?: string | null }
+  | { status: 304; etag: string | null; cacheControl?: string | null }
+  | { status: number; code: NiagaErrorCode; message: string; retryAfterSeconds?: number };
+
+export type GatewayEventDetailResult =
+  | { status: 200; detail: NiagaEventDetail; etag: string | null; cacheControl?: string | null }
+  | { status: 304; etag: string | null; cacheControl?: string | null }
+  | { status: 404; code: NiagaErrorCode }
+  | { status: number; code: NiagaErrorCode; message: string; retryAfterSeconds?: number };
+
+const VALID_EVENT_CATEGORIES = new Set(["market", "festival", "workshop", "community", "other"]);
+const VALID_ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+const VALID_EVENT_ID = /^evt_[A-Za-z0-9_-]{1,76}$/;
+
+export async function fetchGatewayEventsPage(params: {
+  town: string;
+  category?: string | null;
+  from?: string | null;
+  to?: string | null;
+  upcoming?: boolean;
+  q?: string | null;
+  limit?: number;
+  cursor?: string | null;
+  ifNoneMatch?: string;
+}): Promise<GatewayEventsPageResult> {
+  const { baseUrl, authToken } = getGatewayConfig();
+  if (!authToken) {
+    return {
+      status: 503,
+      code: "TEMPORARILY_UNAVAILABLE",
+      message: "Gateway authentication token is not configured.",
+    };
+  }
+
+  const town = normalizeTownId(params.town);
+  if (!town) {
+    return {
+      status: 400,
+      code: "INVALID_REQUEST",
+      message: "Canonical town ID is required.",
+    };
+  }
+
+  const parts: string[] = [`town=${encodeURIComponent(town)}`];
+  if (params.category && VALID_EVENT_CATEGORIES.has(params.category.trim().toLowerCase())) {
+    parts.push(`category=${encodeURIComponent(params.category.trim().toLowerCase())}`);
+  }
+  if (params.from && VALID_ISO_DATE.test(params.from.trim())) {
+    parts.push(`from=${encodeURIComponent(params.from.trim())}`);
+  }
+  if (params.to && VALID_ISO_DATE.test(params.to.trim())) {
+    parts.push(`to=${encodeURIComponent(params.to.trim())}`);
+  }
+  if (typeof params.upcoming === "boolean") {
+    parts.push(`upcoming=${params.upcoming ? "true" : "false"}`);
+  }
+  if (params.q && params.q.trim()) {
+    const trimmedQ = params.q.trim().slice(0, 80);
+    parts.push(`q=${encodeURIComponent(trimmedQ)}`);
+  }
+  if (typeof params.limit === "number" && Number.isFinite(params.limit)) {
+    const clamped = Math.max(1, Math.min(50, Math.floor(params.limit)));
+    parts.push(`limit=${clamped}`);
+  }
+  if (params.cursor && params.cursor.trim()) {
+    parts.push(`cursor=${encodeURIComponent(params.cursor.trim())}`);
+  }
+
+  const url = `${baseUrl}/v1/hitown/events?${parts.join("&")}`;
+  try {
+    const res = await fetchWithTimeout(url, {
+      method: "GET",
+      headers: buildGatewayHeaders({ ifNoneMatch: params.ifNoneMatch }),
+    });
+
+    const etag = res.headers.get("ETag");
+    const cacheControl = res.headers.get("Cache-Control");
+    if (res.status === 304) {
+      return { status: 304, etag, cacheControl };
+    }
+
+    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!res.ok) {
+      const parsed = parseErrorEnvelope(body, "TEMPORARILY_UNAVAILABLE");
+      const ra = res.headers.get("Retry-After");
+      return {
+        status: res.status,
+        code: parsed.code,
+        message: parsed.message,
+        retryAfterSeconds: ra ? Number.parseInt(ra, 10) : undefined,
+      };
+    }
+
+    const page: NiagaEventPage = {
+      data: Array.isArray(body.data) ? (body.data as NiagaEvent[]) : [],
+      next_cursor: typeof body.next_cursor === "string" && body.next_cursor.trim() ? body.next_cursor.trim() : null,
+      version: typeof body.version === "string" ? body.version : "",
+    };
+    return { status: 200, page, etag, cacheControl };
+  } catch {
+    return {
+      status: 503,
+      code: "TEMPORARILY_UNAVAILABLE",
+      message: "Unable to reach Hi!Town gateway for community events.",
+    };
+  }
+}
+
+export async function fetchGatewayEventDetail(params: {
+  eventId: string;
+  ifNoneMatch?: string;
+}): Promise<GatewayEventDetailResult> {
+  const { baseUrl, authToken } = getGatewayConfig();
+  if (!authToken) {
+    return {
+      status: 503,
+      code: "TEMPORARILY_UNAVAILABLE",
+      message: "Gateway authentication token is not configured.",
+    };
+  }
+
+  const eventId = (params.eventId || "").trim();
+  if (!VALID_EVENT_ID.test(eventId)) {
+    return {
+      status: 400,
+      code: "INVALID_REQUEST",
+      message: "Invalid event ID format.",
+    };
+  }
+
+  const url = `${baseUrl}/v1/hitown/events/${encodeURIComponent(eventId)}`;
+  try {
+    const res = await fetchWithTimeout(url, {
+      method: "GET",
+      headers: buildGatewayHeaders({ ifNoneMatch: params.ifNoneMatch }),
+    });
+
+    const etag = res.headers.get("ETag");
+    const cacheControl = res.headers.get("Cache-Control");
+    if (res.status === 304) {
+      return { status: 304, etag, cacheControl };
+    }
+
+    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (res.status === 404) {
+      const parsed = parseErrorEnvelope(body, "EVENT_NOT_FOUND");
+      return { status: 404, code: parsed.code };
+    }
+    if (!res.ok) {
+      const parsed = parseErrorEnvelope(body, "TEMPORARILY_UNAVAILABLE");
+      const ra = res.headers.get("Retry-After");
+      return {
+        status: res.status,
+        code: parsed.code,
+        message: parsed.message,
+        retryAfterSeconds: ra ? Number.parseInt(ra, 10) : undefined,
+      };
+    }
+
+    if (!body.data || typeof body.data !== "object" || Array.isArray(body.data)) {
+      return { status: 404, code: "EVENT_NOT_FOUND" };
+    }
+
+    return {
+      status: 200,
+      detail: {
+        data: body.data as NiagaEvent,
+        version: typeof body.version === "string" ? body.version : "",
+      },
+      etag,
+      cacheControl,
+    };
+  } catch {
+    return {
+      status: 503,
+      code: "TEMPORARILY_UNAVAILABLE",
+      message: "Unable to reach Hi!Town gateway for event details.",
+    };
+  }
+}
