@@ -57,12 +57,14 @@ import {
 } from "@/lib/ai/grounding";
 import { runHiTownDiscoveryAgent } from "@/lib/ai/discovery-agent";
 import {
+  AiUnknownModelPricingError,
   estimateAiCostUsd,
   estimatePreFlightAiBudget,
   hasConfiguredAiTestAllowlist,
   isAiFeatureEnabled,
   isUserAllowedForControlledAiTest,
   redactAiLogString,
+  resolveAiModelPricing,
   resolveAiUsageLimits,
   type AiUsageStore,
 } from "@/lib/ai/usage-controls";
@@ -4183,14 +4185,14 @@ describe("HT-AI01B — Secure AI Activation, Atomic Usage Controls & Grounding H
     assert.equal(limits.maxOutputTokens, 1000);
     assert.equal(limits.requestDeadlineMs, 30_000);
 
-    // Spend estimation uses conservative documented DeepSeek / OpenAI rates
+    // Spend estimation uses verified official DeepSeek Flash peak cache-miss rates ($0.30 / $1.20)
     const dsCost = estimateAiCostUsd({
       provider: "deepseek",
-      model: "deepseek-chat",
+      model: "deepseek-flash",
       inputTokens: 100_000,
       outputTokens: 10_000,
     });
-    assert.equal(dsCost, 0.0322);
+    assert.equal(dsCost, 0.042);
 
     // Log redaction strips keys, bearer tokens, and emails
     const redacted = redactAiLogString(
@@ -5217,5 +5219,198 @@ describe("HT-AI01C — Atomic AI Budget Reservations, In-Flight Accounting & Con
     const envExample = fs.readFileSync(path.join(process.cwd(), ".env.example"), "utf8");
     assert.ok(envExample.includes("AI_TEST_ACCOUNT_EMAILS="));
     assert.ok(envExample.includes("AI_TEST_ACCOUNT_USER_IDS="));
+  });
+});
+
+describe("HT-AI01D — Final AI Budget Corrections, Verified DeepSeek Pricing & Pre-Call Token Enforcement", () => {
+  it("uses verified official deepseek-flash model & pricing, fails closed on unknown model pricing, and disables retries", async () => {
+    assert.equal(DEFAULT_DEEPSEEK_MODEL, "deepseek-flash");
+
+    // Official Peak Cache-Miss rates from https://api-docs.deepseek.com/quick_start/pricing
+    assert.deepEqual(resolveAiModelPricing("deepseek", "deepseek-flash"), {
+      input: 0.3,
+      output: 1.2,
+    });
+    assert.deepEqual(resolveAiModelPricing("deepseek", "deepseek-v4-pro"), {
+      input: 1.32,
+      output: 3.96,
+    });
+
+    // Unknown model pricing MUST fail closed (never guess or use fallback defaults)
+    assert.throws(
+      () => resolveAiModelPricing("deepseek", "deepseek-unknown-99"),
+      AiUnknownModelPricingError
+    );
+    assert.throws(
+      () =>
+        estimateAiCostUsd({
+          provider: "openai",
+          model: "gpt-99-unverified",
+          inputTokens: 1000,
+          outputTokens: 100,
+        }),
+      AiUnknownModelPricingError
+    );
+
+    // Handler rejects unknown model pricing with 503 BEFORE calling quota store or provider
+    let reserveCalled = false;
+    const unknownRes = await handleAiDiscoverRequest(
+      new Request("https://hitown.my/api/ai/discover", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: "Find kopi", townId: "batu_pahat", locale: "en" }),
+      }),
+      {
+        env: {
+          HITOWN_AI_ENABLED: "true",
+          AI_PROVIDER: "deepseek",
+          DEEPSEEK_API_KEY: "sk-test",
+          DEEPSEEK_MODEL: "deepseek-unverified-xyz",
+        },
+        authenticate: async () => ({
+          user: { id: "44444444-4444-4444-8444-444444444444", email: "qa@hitown.my", is_anonymous: false } as never,
+          accessToken: "jwt-token-ok",
+          userClient: {} as never,
+        }),
+        usageStore: {
+          reserve: async (p) => {
+            reserveCalled = true;
+            return { allowed: true, duplicate: false, requestId: p.requestId };
+          },
+          reconcile: async () => {},
+        },
+      }
+    );
+    assert.equal(unknownRes.status, 503);
+    assert.equal((await unknownRes.json()).error.code, "AI_NOT_CONFIGURED");
+    assert.equal(reserveCalled, false);
+
+    // Provider client explicitly disables automatic retries (`maxRetries: 0`)
+    const providerSrc = fs.readFileSync(
+      path.join(process.cwd(), "src/lib/ai/provider.ts"),
+      "utf8"
+    );
+    assert.ok(providerSrc.includes("maxRetries: 0"));
+
+    // wrangler.jsonc holds exact HT-AI01D conservative limits & public AI OFF
+    const wranglerText = fs.readFileSync(path.join(process.cwd(), "wrangler.jsonc"), "utf8");
+    assert.ok(wranglerText.includes('"HITOWN_AI_ENABLED": "false"'));
+    assert.ok(wranglerText.includes('"HITOWN_REQUIRE_AUTHORITATIVE_CONFIG": "true"'));
+    assert.ok(wranglerText.includes('"HITOWN_WEBHOOKS_ENABLED": "false"'));
+    assert.ok(wranglerText.includes('"DEEPSEEK_MODEL": "deepseek-flash"'));
+    assert.ok(wranglerText.includes('"AI_GLOBAL_DAILY_LIMIT": "25"'));
+    assert.ok(wranglerText.includes('"AI_USER_DAILY_LIMIT": "10"'));
+    assert.ok(wranglerText.includes('"AI_GLOBAL_DAILY_SPEND_CAP_USD": "0.50"'));
+  });
+
+  it("enforces remaining token allowance before each model call (including tool context) and passes DeepSeek thinking=disabled", async () => {
+    let modelCalls = 0;
+    let capturedProviderData: unknown = null;
+
+    const multiTurnModel: Model = {
+      async getResponse(req: ModelRequest): Promise<ModelResponse> {
+        modelCalls += 1;
+        capturedProviderData = req.modelSettings?.providerData ?? null;
+        return {
+          usage: { requests: 1, inputTokens: 900, outputTokens: 200, totalTokens: 1100 } as never,
+          output: [
+            {
+              type: "function_call",
+              callId: `call_${modelCalls}`,
+              name: "search_products",
+              arguments: JSON.stringify({ town_id: "batu_pahat", limit: 3 }),
+            } as never,
+          ],
+        };
+      },
+      async *getStreamedResponse() {
+        throw new Error("unused");
+      },
+    };
+
+    const reconciled: Array<Parameters<AiUsageStore["reconcile"]>[0]> = [];
+    const tightBudgetStore: AiUsageStore = {
+      reserve: async (p) => ({
+        allowed: true,
+        duplicate: false,
+        requestId: p.requestId,
+        reservedTokens: 2400,
+        reservedCostUsd: 0.002,
+        // Tight remaining daily token allowance: enough for Turn 1 (~1800) but NOT Turn 2 after tool output!
+        remainingDailyTokens: 2400,
+        remainingDailySpendUsd: 0.5,
+      }),
+      reconcile: async (rec) => {
+        reconciled.push(rec);
+      },
+    };
+
+    const res = await handleAiDiscoverRequest(
+      new Request("https://hitown.my/api/ai/discover", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: "Find breakfast under RM15", townId: "batu_pahat", locale: "en" }),
+      }),
+      {
+        env: { HITOWN_AI_ENABLED: "true", DEEPSEEK_API_KEY: "sk-test" },
+        authenticate: async () => ({
+          user: { id: "66666666-6666-4666-8666-666666666666", email: "qa2@hitown.my", is_anonymous: false } as never,
+          accessToken: "jwt-token-ok-2",
+          userClient: {} as never,
+        }),
+        usageStore: tightBudgetStore,
+        agentOptions: {
+          repository: {
+            getMarketplaceConfig: async () => ({
+              schema_version: 2,
+              config_version: "cfg_ai01d",
+              source: "niaga_live",
+              authoritative: true,
+              is_expired: false,
+              etag: '"ai01d"',
+              updated_at: "2026-12-06T00:00:00Z",
+              last_validated_at: "2026-12-06T00:00:00Z",
+              states: MALAYSIA_STATES,
+              towns: BASELINE_MALAYSIA_TOWNS.slice(0, 2),
+              categories: DEFAULT_MARKETPLACE_CATEGORIES,
+              all_categories: DEFAULT_MARKETPLACE_CATEGORIES,
+              free_plan_offer: null,
+              compatibility: null,
+            }),
+            getCatalogData: async () => ({
+              states: MALAYSIA_STATES,
+              towns: BASELINE_MALAYSIA_TOWNS.slice(0, 2),
+              categories: DEFAULT_MARKETPLACE_CATEGORIES,
+              townStatus: "active",
+              configVersion: "cfg_ai01d",
+              configSource: "niaga_live",
+              freePlanOffer: null,
+              compatibility: null,
+              collections: [],
+              merchantCards: [],
+              products: [],
+              source: "live",
+              liveSyncError: undefined,
+            }),
+            getOutletCatalog: async () => null,
+          },
+          modelOverride: {
+            provider: "deepseek",
+            modelName: "deepseek-flash",
+            model: multiTurnModel,
+          },
+        },
+      }
+    );
+
+    // Turn 1 executed with thinking: { type: "disabled" }; Turn 2 was blocked BEFORE calling model!
+    assert.equal(modelCalls, 1);
+    assert.deepEqual(capturedProviderData, { thinking: { type: "disabled" } });
+    assert.equal(res.status, 502);
+    assert.equal(reconciled.length, 1);
+    assert.equal(reconciled[0].status, "failed");
+    assert.equal(reconciled[0].inputTokens, 900);
+    assert.equal(reconciled[0].outputTokens, 200);
+    assert.equal(reconciled[0].chargeUnknown, false);
   });
 });

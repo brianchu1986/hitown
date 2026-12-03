@@ -29,11 +29,17 @@
     "HITOWN_WEBHOOKS_ENABLED": "false",
     "HITOWN_REQUIRE_AUTHORITATIVE_CONFIG": "true",
     "HITOWN_AI_ENABLED": "false",
-    "AI_PROVIDER": "deepseek"
+    "AI_PROVIDER": "deepseek",
+    "DEEPSEEK_MODEL": "deepseek-flash",
+    "AI_GLOBAL_DAILY_LIMIT": "25",
+    "AI_USER_DAILY_LIMIT": "10",
+    "AI_GLOBAL_DAILY_SPEND_CAP_USD": "0.50"
   }
   // Configure required secrets via `npx wrangler secret put <NAME>` (NEVER commit secret values):
   // - HITOWN_GATEWAY_AUTH_TOKEN
   // - HITOWN_GUEST_TOKEN_SECRET (>= 32 chars, dedicated secret for sealing guest replay tokens)
   // - SUPABASE_SERVICE_ROLE_KEY
   // - NEXT_PUBLIC_SUPABASE_ANON_KEY (also needed at build time for client-side Supabase bundle)
+  // - DEEPSEEK_API_KEY (controlled AI discovery only; HITOWN_AI_ENABLED remains "false" publicly)
+  // - AI_TEST_ACCOUNT_USER_IDS (optional comma-separated immutable Supabase Auth UUIDs for controlled testing)
 }

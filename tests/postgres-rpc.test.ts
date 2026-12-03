@@ -2728,4 +2728,171 @@ describe("Real PostgreSQL Migrations, Atomic RPCs, Byte Preservation & RLS", () 
 
     await db.query(`delete from auth.users where id = $1`, [userC]);
   });
+
+  it("applies 202612050003 & transactional ht_ai01d rollout: retains conservative spend on expiry/deletion/unknown charge with ZERO double-counting", async () => {
+    const mig03 = fs.readFileSync(
+      path.join(process.cwd(), "supabase/migrations/202612050003_ai_retained_spend_and_budget_enforcement.sql"),
+      "utf8"
+    );
+    await db.exec(mig03);
+
+    // Also verify the combined single-transaction rollout file is idempotent & cleanly executable
+    const rolloutSql = fs.readFileSync(
+      path.join(process.cwd(), "supabase/rollouts/ht_ai01d_production_activation.sql"),
+      "utf8"
+    );
+    await db.exec(rolloutSql);
+
+    const userA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaad01";
+    const userB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbd02";
+    const userC = "cccccccc-cccc-4ccc-8ccc-cccccccccd03";
+
+    await db.exec(`
+      insert into auth.users (id) values
+        ('${userA}'),
+        ('${userB}'),
+        ('${userC}')
+      on conflict (id) do nothing;
+      insert into public.consumer_profiles (id, email, is_anonymous) values
+        ('${userA}', 'ht-ai01d-a@example.my', false),
+        ('${userB}', 'ht-ai01d-b@example.my', false),
+        ('${userC}', 'ht-ai01d-c@example.my', false)
+      on conflict (id) do nothing;
+    `);
+
+    const t0 = "2026-12-07T04:00:00Z";
+    const tExpired = "2026-12-07T04:02:00Z";
+
+    // 1. Expired (abandoned) reservation retains conservative spend (2000 tokens / $0.30) instead of refunding to $0
+    const rA1 = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_reserve_ai_discovery_usage(
+         'req_d_a_abandon', $1, 'deepseek', 'deepseek-flash',
+         10, 25, 1, 5000, 0.500000, 45, $2::timestamptz, 2000, 0.300000
+       ) as res`,
+      [userA, t0]
+    );
+    assert.equal(rA1.rows[0].res.allowed, true);
+
+    // At tExpired, User B attempts to reserve $0.25 -> reaps req_d_a_abandon into retained ($0.30),
+    // so $0.30 retained + $0.25 requested = $0.55 > $0.50 -> DENIED GLOBAL_SPEND_CAP!
+    const rBBlockedByRetained = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_reserve_ai_discovery_usage(
+         'req_d_b_blocked', $1, 'deepseek', 'deepseek-flash',
+         10, 25, 1, 5000, 0.500000, 45, $2::timestamptz, 1000, 0.250000
+       ) as res`,
+      [userB, tExpired]
+    );
+    assert.equal(rBBlockedByRetained.rows[0].res.allowed, false);
+    assert.equal(rBBlockedByRetained.rows[0].res.reason, "GLOBAL_SPEND_CAP");
+
+    const totalsAfterAbandon = await db.query<{
+      reserved_tokens: string;
+      retained_tokens: string;
+      retained_cost_usd: string;
+      actual_tokens: string;
+      abandoned_count: number;
+    }>(`select * from public.ai_discovery_daily_totals where usage_date = '2026-12-07'`);
+    assert.equal(Number(totalsAfterAbandon.rows[0].reserved_tokens), 0);
+    assert.equal(Number(totalsAfterAbandon.rows[0].retained_tokens), 2000);
+    assert.equal(Number(totalsAfterAbandon.rows[0].retained_cost_usd), 0.3);
+    assert.equal(totalsAfterAbandon.rows[0].abandoned_count, 1);
+
+    // 2. Late reconciliation on the abandoned row replaces retained ($0.30) with actual ($0.05) -> ZERO double-counting!
+    const lateRec = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_reconcile_ai_discovery_usage(
+         'req_d_a_abandon', $1, 'completed', 400, 100, 0.050000, 1, 1800, $2::timestamptz, false
+       ) as res`,
+      [userA, tExpired]
+    );
+    assert.equal(lateRec.rows[0].res.reconciled, true);
+    assert.equal(Number(lateRec.rows[0].res.released_retained_tokens), 2000);
+    assert.equal(Number(lateRec.rows[0].res.released_retained_cost_usd), 0.3);
+
+    const totalsAfterLateRec = await db.query<{
+      retained_tokens: string;
+      retained_cost_usd: string;
+      actual_tokens: string;
+      actual_cost_usd: string;
+      abandoned_count: number;
+      completed_count: number;
+    }>(`select * from public.ai_discovery_daily_totals where usage_date = '2026-12-07'`);
+    assert.equal(Number(totalsAfterLateRec.rows[0].retained_tokens), 0);
+    assert.equal(Number(totalsAfterLateRec.rows[0].retained_cost_usd), 0);
+    assert.equal(Number(totalsAfterLateRec.rows[0].actual_tokens), 500);
+    assert.equal(Number(totalsAfterLateRec.rows[0].actual_cost_usd), 0.05);
+    assert.equal(totalsAfterLateRec.rows[0].abandoned_count, 0);
+    assert.equal(totalsAfterLateRec.rows[0].completed_count, 1);
+
+    // 3. Reconciling a failed call with unknown provider charges (p_charge_unknown=true, 0 actual tokens)
+    //    retains the conservative reservation (1000 tokens / $0.15) without double-counting on duplicate reconcile
+    await db.query(
+      `select public.hitown_reserve_ai_discovery_usage(
+         'req_d_a_unknown', $1, 'deepseek', 'deepseek-flash',
+         10, 25, 1, 5000, 0.500000, 45, $2::timestamptz, 1000, 0.150000
+       )`,
+      [userA, tExpired]
+    );
+    await db.query(
+      `select public.hitown_reconcile_ai_discovery_usage(
+         'req_d_a_unknown', $1, 'failed', 0, 0, 0, 0, 12000, $2::timestamptz, true
+       )`,
+      [userA, tExpired]
+    );
+    // Duplicate reconcile must NOT double-count retained or actual
+    await db.query(
+      `select public.hitown_reconcile_ai_discovery_usage(
+         'req_d_a_unknown', $1, 'failed', 0, 0, 0, 0, 12000, $2::timestamptz, true
+       )`,
+      [userA, tExpired]
+    );
+
+    // 4. Account deletion while an in-flight reservation is active retains its conservative spend ($0.20)
+    //    even after personal rows in ai_discovery_usage are completely deleted!
+    const rBInFlight = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_reserve_ai_discovery_usage(
+         'req_d_b_del_inflight', $1, 'deepseek', 'deepseek-flash',
+         10, 25, 1, 5000, 0.500000, 45, $2::timestamptz, 1500, 0.200000
+       ) as res`,
+      [userB, tExpired]
+    );
+    assert.equal(rBInFlight.rows[0].res.allowed, true);
+
+    await db.query(`select public.hitown_delete_consumer_account($1)`, [userA]);
+    await db.query(`delete from auth.users where id = $1`, [userB]);
+
+    const personalLeft = await db.query<{ cnt: string }>(
+      `select count(*)::text as cnt from public.ai_discovery_usage where user_id in ($1, $2)`,
+      [userA, userB]
+    );
+    assert.equal(personalLeft.rows[0].cnt, "0");
+
+    // Totals now: actual=$0.05 (500 tok) + retained=$0.15+$0.20=$0.35 (2500 tok) = $0.40 total (3000 tok), reserved=0!
+    const totalsAfterDel = await db.query<{
+      reserved_tokens: string;
+      reserved_cost_usd: string;
+      retained_tokens: string;
+      retained_cost_usd: string;
+      actual_tokens: string;
+      actual_cost_usd: string;
+    }>(`select * from public.ai_discovery_daily_totals where usage_date = '2026-12-07'`);
+    assert.equal(Number(totalsAfterDel.rows[0].reserved_tokens), 0);
+    assert.equal(Number(totalsAfterDel.rows[0].reserved_cost_usd), 0);
+    assert.equal(Number(totalsAfterDel.rows[0].retained_tokens), 2500);
+    assert.equal(Number(totalsAfterDel.rows[0].retained_cost_usd), 0.35);
+    assert.equal(Number(totalsAfterDel.rows[0].actual_tokens), 500);
+    assert.equal(Number(totalsAfterDel.rows[0].actual_cost_usd), 0.05);
+
+    // User C attempting $0.15 ($0.40 + $0.15 = $0.55 > $0.50) is DENIED GLOBAL_SPEND_CAP!
+    const rCSpendExhausted = await db.query<{ res: Record<string, unknown> }>(
+      `select public.hitown_reserve_ai_discovery_usage(
+         'req_d_c_exhausted', $1, 'deepseek', 'deepseek-flash',
+         10, 25, 1, 5000, 0.500000, 45, $2::timestamptz, 500, 0.150000
+       ) as res`,
+      [userC, tExpired]
+    );
+    assert.equal(rCSpendExhausted.rows[0].res.allowed, false);
+    assert.equal(rCSpendExhausted.rows[0].res.reason, "GLOBAL_SPEND_CAP");
+
+    await db.query(`delete from auth.users where id = $1`, [userC]);
+  });
 });

@@ -11,8 +11,12 @@ import type { AiProviderName } from "@/lib/ai/types";
 
 export const DEFAULT_AI_PROVIDER: AiProviderName = "deepseek";
 export const DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com";
-/** Current documented non-thinking DeepSeek general chat model (DeepSeek-V3). */
-export const DEFAULT_DEEPSEEK_MODEL = "deepseek-chat";
+/**
+ * Current official economical DeepSeek model (served by DeepSeek-V4.1-Flash-1017
+ * per https://api-docs.deepseek.com/quick_start/pricing). Invoked with
+ * `thinking: { type: "disabled" }` for low-latency, low-cost tool calling.
+ */
+export const DEFAULT_DEEPSEEK_MODEL = "deepseek-flash";
 export const DEFAULT_OPENAI_MODEL = "gpt-4o-mini";
 export const DEFAULT_AI_TIMEOUT_MS = 30_000;
 export const DEFAULT_AI_MAX_TURNS = 4;
@@ -163,8 +167,9 @@ export function createAiModel(config: AiProviderConfig): CreatedAiModel {
     apiKey: config.apiKey,
     ...(config.baseURL ? { baseURL: config.baseURL } : {}),
     timeout: config.timeoutMs,
-    // Keep retries minimal on serverless/Workers requests to avoid compounding latency
-    maxRetries: 1,
+    // Disable automatic SDK retries so transient errors or timeouts NEVER multiply
+    // upstream provider charges or bypass per-request budget controls.
+    maxRetries: 0,
   });
 
   // Official Agents SDK adapter for OpenAI-compatible Chat Completions endpoints

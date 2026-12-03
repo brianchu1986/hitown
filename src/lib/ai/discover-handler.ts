@@ -9,12 +9,14 @@ import {
 import { AiProviderConfigError, resolveAiProviderConfig } from "@/lib/ai/provider";
 import {
   AiQuotaStoreUnavailableError,
+  AiUnknownModelPricingError,
   createSupabaseAiUsageStore,
   estimatePreFlightAiBudget,
   hasConfiguredAiTestAllowlist,
   isAiFeatureEnabled,
   isUserAllowedForControlledAiTest,
   redactAiLogString,
+  resolveAiModelPricing,
   resolveAiUsageLimits,
   type AiQuotaDenialReason,
   type AiUsageEnvLike,
@@ -293,6 +295,22 @@ export async function handleAiDiscoverRequest(
     }
   }
 
+  // Fail closed if the selected provider/model lacks an explicit verified pricing entry
+  try {
+    resolveAiModelPricing(providerName, modelName);
+  } catch (err) {
+    if (err instanceof AiUnknownModelPricingError) {
+      return errorJson(503, {
+        code: "AI_NOT_CONFIGURED",
+        message:
+          "Hi!Town AI discovery is unavailable because the selected model lacks verified pricing configuration.",
+        retryable: false,
+        provider: providerName,
+      });
+    }
+    throw err;
+  }
+
   // 6. Durable cross-isolate atomic reservation (fail closed if quota store unavailable)
   let usageStore: AiUsageStore | null;
   if (deps && "usageStore" in deps) {
@@ -325,6 +343,8 @@ export async function handleAiDiscoverRequest(
   });
 
   let reserved = false;
+  let remainingDailyTokens: number | undefined;
+  let remainingDailySpendUsd: number | undefined;
   try {
     const reservation = await usageStore.reserve({
       requestId,
@@ -366,6 +386,8 @@ export async function handleAiDiscoverRequest(
       );
     }
     reserved = true;
+    remainingDailyTokens = reservation.remainingDailyTokens;
+    remainingDailySpendUsd = reservation.remainingDailySpendUsd;
   } catch (err) {
     console.error(
       JSON.stringify({
@@ -390,6 +412,8 @@ export async function handleAiDiscoverRequest(
       ...deps?.agentOptions,
       env,
       limits,
+      remainingDailyTokens,
+      remainingDailySpendUsd,
       signal: request.signal,
     });
 
@@ -402,6 +426,7 @@ export async function handleAiDiscoverRequest(
       estimatedCostUsd: usage.estimatedCostUsd,
       toolCallsCount: usage.toolCallsCount,
       latencyMs: usage.latencyMs,
+      chargeUnknown: false,
     });
 
     return Response.json(response, {
@@ -420,6 +445,10 @@ export async function handleAiDiscoverRequest(
           estimatedCostUsd: err.usage.estimatedCostUsd,
           toolCallsCount: err.usage.toolCallsCount,
           latencyMs: err.usage.latencyMs,
+          chargeUnknown:
+            err.usage.chargeUnknown === true &&
+            err.usage.inputTokens === 0 &&
+            err.usage.outputTokens === 0,
         });
       }
 
@@ -481,6 +510,7 @@ export async function handleAiDiscoverRequest(
         estimatedCostUsd: 0,
         toolCallsCount: 0,
         latencyMs: Math.max(0, Date.now() - startedAtMs),
+        chargeUnknown: true,
       });
     }
 

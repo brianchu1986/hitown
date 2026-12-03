@@ -223,20 +223,55 @@ export function resolveAiUsageLimits(env: AiUsageEnvLike = process.env): AiUsage
 }
 
 /**
- * Documented conservative per-1M-token USD pricing used to enforce global daily spend caps.
- * Uses standard cache-miss upper-bound input pricing so spend caps never undercount.
+ * Explicit, verified per-1M-token USD pricing table used for conservative application
+ * spending estimates (NOT guaranteed upstream provider billing caps).
+ *
+ * - DeepSeek rates use official Peak Cache-Miss upper bounds from
+ *   https://api-docs.deepseek.com/quick_start/pricing (off-peak is 50% lower).
+ * - Unknown provider/model combinations FAIL CLOSED (`AiUnknownModelPricingError`)
+ *   rather than falling back to guessed or potentially inaccurate default rates.
  */
-const MODEL_PRICING_PER_MILLION_USD: Record<string, { input: number; output: number }> = {
-  // DeepSeek API documented cache-miss rates (DeepSeek-V3 / deepseek-chat)
-  "deepseek:deepseek-chat": { input: 0.28, output: 0.42 },
-  "deepseek:default": { input: 0.28, output: 0.42 },
-  // OpenAI documented standard rates
+export const MODEL_PRICING_PER_MILLION_USD: Record<string, { input: number; output: number }> = {
+  // DeepSeek official API models (Peak Cache-Miss upper-bound rates per 1M tokens)
+  "deepseek:deepseek-flash": { input: 0.3, output: 1.2 },
+  "deepseek:deepseek-v4-flash": { input: 0.3, output: 1.2 },
+  "deepseek:deepseek-v4-flash-vision-exp": { input: 0.3, output: 1.2 },
+  "deepseek:deepseek-v4-pro": { input: 1.32, output: 3.96 },
+  // Legacy DeepSeek alias explicitly bounded at DeepSeek Flash peak rates
+  "deepseek:deepseek-chat": { input: 0.3, output: 1.2 },
+  // OpenAI documented standard rates (per 1M tokens)
   "openai:gpt-4o-mini": { input: 0.15, output: 0.6 },
   "openai:gpt-4.1-mini": { input: 0.4, output: 1.6 },
   "openai:gpt-4.1-nano": { input: 0.1, output: 0.4 },
   "openai:gpt-4o": { input: 2.5, output: 10.0 },
-  "openai:default": { input: 0.5, output: 1.5 },
 };
+
+export class AiUnknownModelPricingError extends Error {
+  readonly provider: AiProviderName;
+  readonly model: string;
+
+  constructor(provider: AiProviderName, model: string) {
+    super(
+      `No verified pricing entry configured for AI model "${provider}:${model}". Failing closed to prevent unbudgeted spend.`
+    );
+    this.name = "AiUnknownModelPricingError";
+    this.provider = provider;
+    this.model = model;
+  }
+}
+
+export function resolveAiModelPricing(
+  provider: AiProviderName,
+  model: string
+): { input: number; output: number } {
+  const normalizedModel = model.trim().toLowerCase();
+  const key = `${provider}:${normalizedModel}`;
+  const pricing = MODEL_PRICING_PER_MILLION_USD[key];
+  if (!pricing) {
+    throw new AiUnknownModelPricingError(provider, normalizedModel || "(empty)");
+  }
+  return pricing;
+}
 
 export function estimateAiCostUsd(params: {
   provider: AiProviderName;
@@ -244,13 +279,7 @@ export function estimateAiCostUsd(params: {
   inputTokens: number;
   outputTokens: number;
 }): number {
-  const normalizedModel = params.model.trim().toLowerCase();
-  const key = `${params.provider}:${normalizedModel}`;
-  const pricing =
-    MODEL_PRICING_PER_MILLION_USD[key] ||
-    MODEL_PRICING_PER_MILLION_USD[`${params.provider}:default`] ||
-    { input: 0.5, output: 1.5 };
-
+  const pricing = resolveAiModelPricing(params.provider, params.model);
   const safeIn = Math.max(0, Math.floor(params.inputTokens || 0));
   const safeOut = Math.max(0, Math.floor(params.outputTokens || 0));
   const cost = (safeIn / 1_000_000) * pricing.input + (safeOut / 1_000_000) * pricing.output;
@@ -274,6 +303,8 @@ export type AiReservationOutcome =
       requestId: string;
       reservedTokens?: number;
       reservedCostUsd?: number;
+      remainingDailyTokens?: number;
+      remainingDailySpendUsd?: number;
     }
   | {
       allowed: false;
@@ -301,6 +332,7 @@ export interface AiUsageStore {
     estimatedCostUsd: number;
     toolCallsCount: number;
     latencyMs: number;
+    chargeUnknown?: boolean;
   }) => Promise<void>;
 }
 
@@ -337,16 +369,41 @@ export function createSupabaseAiUsageStore(serviceClient: SupabaseClient): AiUsa
 
       const row = data as Record<string, unknown>;
       if (row.allowed === true) {
+        const reservedTokens =
+          typeof row.reserved_tokens === "number" ? row.reserved_tokens : params.reservedTokens;
+        const reservedCostUsd =
+          typeof row.reserved_cost_usd === "number"
+            ? row.reserved_cost_usd
+            : params.reservedCostUsd;
+        const globalTokensAfter =
+          typeof row.global_daily_tokens === "number" ? row.global_daily_tokens : Number(row.global_daily_tokens);
+        const globalSpendAfter =
+          typeof row.global_daily_spend_usd === "number"
+            ? row.global_daily_spend_usd
+            : Number(row.global_daily_spend_usd);
+        // Allowance available for THIS request = remaining global headroom + this request's own reservation
+        const remainingDailyTokens = Number.isFinite(globalTokensAfter)
+          ? Math.max(
+              reservedTokens ?? 0,
+              params.limits.globalDailyTokenLimit - globalTokensAfter + (reservedTokens ?? 0)
+            )
+          : undefined;
+        const remainingDailySpendUsd = Number.isFinite(globalSpendAfter)
+          ? Number(
+              Math.max(
+                reservedCostUsd ?? 0,
+                params.limits.globalDailySpendCapUsd - globalSpendAfter + (reservedCostUsd ?? 0)
+              ).toFixed(6)
+            )
+          : undefined;
         return {
           allowed: true,
           duplicate: row.duplicate === true,
           requestId: typeof row.request_id === "string" ? row.request_id : params.requestId,
-          reservedTokens:
-            typeof row.reserved_tokens === "number" ? row.reserved_tokens : params.reservedTokens,
-          reservedCostUsd:
-            typeof row.reserved_cost_usd === "number"
-              ? row.reserved_cost_usd
-              : params.reservedCostUsd,
+          reservedTokens,
+          reservedCostUsd,
+          remainingDailyTokens,
+          remainingDailySpendUsd,
         };
       }
 
@@ -385,6 +442,7 @@ export function createSupabaseAiUsageStore(serviceClient: SupabaseClient): AiUsa
         p_estimated_cost_usd: Math.max(0, Number(params.estimatedCostUsd.toFixed(6))),
         p_tool_calls_count: Math.max(0, Math.floor(params.toolCallsCount)),
         p_latency_ms: Math.max(0, Math.floor(params.latencyMs)),
+        p_charge_unknown: params.chargeUnknown === true,
       });
 
       if (error) {

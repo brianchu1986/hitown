@@ -49,6 +49,8 @@ export interface AiExecutionUsageMetrics {
   estimatedCostUsd: number;
   toolCallsCount: number;
   latencyMs: number;
+  /** True when a provider call started and failed/timed out/aborted without exact billing tokens. */
+  chargeUnknown?: boolean;
 }
 
 export class AiAgentExecutionError extends Error {
@@ -159,43 +161,112 @@ function estimateModelRequestInputTokens(req: ModelRequest): number {
     const serialized = JSON.stringify({
       systemInstructions: req.systemInstructions ?? "",
       input: req.input ?? "",
+      tools: req.tools ?? [],
     });
-    return Math.max(128, Math.ceil(serialized.length / 4));
+    // Conservative ~3 chars/token ratio across mixed EN/BM/ZH plus tool JSON context
+    return Math.max(128, Math.ceil(serialized.length / 3));
   } catch {
     return 512;
   }
 }
 
 /**
- * Wraps an `@openai/agents` Model to meter exact input/output tokens across all turns
- * (even when a run later errors, times out, or aborts), track conservative input token
- * estimates for in-flight turns interrupted by timeout/abort, and enforce a hard
- * per-request total token budget.
+ * Wraps an `@openai/agents` Model to:
+ * 1. Enforce remaining per-request AND daily token/spend allowances BEFORE EACH model call
+ *    (accounting for system instructions, conversation history, tool schemas, and tool outputs).
+ * 2. Meter exact input/output tokens across all turns (even when a run later errors, times out,
+ *    or aborts) and track conservative input estimates when an in-flight call is interrupted.
  */
-function createMeteredModel(
-  inner: Model,
-  maxRequestTotalTokens: number
-): {
+function createMeteredModel(params: {
+  inner: Model;
+  provider: AiProviderName;
+  modelName: string;
+  maxRequestTotalTokens: number;
+  maxOutputTokens: number;
+  remainingDailyTokens?: number;
+  remainingDailySpendUsd?: number;
+}): {
   model: Model;
   getTokens: (options?: { includeUnmeteredInFlight?: boolean }) => {
     inputTokens: number;
     outputTokens: number;
     totalTokens: number;
+    hasUnmeteredInFlight: boolean;
   };
 } {
   let inputTokens = 0;
   let outputTokens = 0;
   let inFlightEstimatedInputTokens = 0;
 
+  const effectiveTokenBudget =
+    typeof params.remainingDailyTokens === "number" && Number.isFinite(params.remainingDailyTokens)
+      ? Math.min(params.maxRequestTotalTokens, Math.max(0, Math.floor(params.remainingDailyTokens)))
+      : params.maxRequestTotalTokens;
+
   const metered: Model = {
     async getResponse(req: ModelRequest): Promise<ModelResponse> {
-      if (inputTokens + outputTokens >= maxRequestTotalTokens) {
-        throw new Error("REQUEST_TOKEN_BUDGET_EXCEEDED");
-      }
       const estimatedTurnInput = estimateModelRequestInputTokens(req);
+      const requestedMaxOut =
+        typeof req.modelSettings?.maxTokens === "number" && Number.isFinite(req.modelSettings.maxTokens)
+          ? Math.min(params.maxOutputTokens, Math.max(64, Math.floor(req.modelSettings.maxTokens)))
+          : params.maxOutputTokens;
+
+      const spentTokens = inputTokens + outputTokens;
+      const remainingTokensForRun = effectiveTokenBudget - spentTokens;
+      // Require enough remaining allowance for the full serialized prompt+history+tool context
+      // plus at least a minimal completion buffer (128 tokens, or clamped requestedMaxOut).
+      const minOutputBuffer = Math.min(128, requestedMaxOut);
+      if (remainingTokensForRun < estimatedTurnInput + minOutputBuffer) {
+        throw new Error(
+          typeof params.remainingDailyTokens === "number" &&
+            params.remainingDailyTokens < params.maxRequestTotalTokens
+            ? "DAILY_TOKEN_BUDGET_EXCEEDED"
+            : "REQUEST_TOKEN_BUDGET_EXCEEDED"
+        );
+      }
+
+      // Clamp call maxTokens if remaining budget is tighter than configured maxOutputTokens
+      const boundedOutputAllowance = Math.min(
+        requestedMaxOut,
+        Math.max(minOutputBuffer, remainingTokensForRun - estimatedTurnInput)
+      );
+
+      // Check conservative estimated spend allowance BEFORE calling provider
+      if (
+        typeof params.remainingDailySpendUsd === "number" &&
+        Number.isFinite(params.remainingDailySpendUsd)
+      ) {
+        const spentCostUsd = estimateAiCostUsd({
+          provider: params.provider,
+          model: params.modelName,
+          inputTokens,
+          outputTokens,
+        });
+        const projectedTurnCostUsd = estimateAiCostUsd({
+          provider: params.provider,
+          model: params.modelName,
+          inputTokens: estimatedTurnInput,
+          outputTokens: boundedOutputAllowance,
+        });
+        if (spentCostUsd + projectedTurnCostUsd > params.remainingDailySpendUsd + 0.000001) {
+          throw new Error("DAILY_SPEND_BUDGET_EXCEEDED");
+        }
+      }
+
+      const boundedReq: ModelRequest =
+        boundedOutputAllowance < requestedMaxOut
+          ? {
+              ...req,
+              modelSettings: {
+                ...req.modelSettings,
+                maxTokens: boundedOutputAllowance,
+              },
+            }
+          : req;
+
       inFlightEstimatedInputTokens = estimatedTurnInput;
       try {
-        const res = await inner.getResponse(req);
+        const res = await params.inner.getResponse(boundedReq);
         const usage = res.usage as
           | { inputTokens?: number; outputTokens?: number; totalTokens?: number }
           | undefined;
@@ -222,17 +293,18 @@ function createMeteredModel(
       }
     },
     getStreamedResponse(req: ModelRequest) {
-      return inner.getStreamedResponse(req);
+      return params.inner.getStreamedResponse(req);
     },
   };
 
   return {
     model: metered,
     getTokens: (options) => {
+      const hasUnmeteredInFlight = inFlightEstimatedInputTokens > 0;
       const extraIn =
-        options?.includeUnmeteredInFlight && inFlightEstimatedInputTokens > 0
+        options?.includeUnmeteredInFlight && hasUnmeteredInFlight
           ? Math.min(
-              Math.max(0, maxRequestTotalTokens - (inputTokens + outputTokens)),
+              Math.max(0, params.maxRequestTotalTokens - (inputTokens + outputTokens)),
               inFlightEstimatedInputTokens
             )
           : 0;
@@ -241,6 +313,7 @@ function createMeteredModel(
         inputTokens: totalIn,
         outputTokens,
         totalTokens: totalIn + outputTokens,
+        hasUnmeteredInFlight,
       };
     },
   };
@@ -251,6 +324,10 @@ export interface RunDiscoveryAgentOptions {
   limits?: AiUsageLimitsConfig;
   repository?: AiCatalogRepository;
   signal?: AbortSignal;
+  /** Remaining global daily token allowance (including this request's reservation) enforced before each call. */
+  remainingDailyTokens?: number;
+  /** Remaining global daily spend allowance in USD (including this request's reservation) enforced before each call. */
+  remainingDailySpendUsd?: number;
   /** Optional injectable model override for deterministic unit/integration tests. */
   modelOverride?: {
     provider: AiProviderName;
@@ -287,7 +364,15 @@ export async function runHiTownDiscoveryAgentWithUsage(
       }
     : createAiModel(resolveAiProviderConfig(options?.env));
 
-  const metered = createMeteredModel(resolvedModel.model, limits.maxRequestTotalTokens);
+  const metered = createMeteredModel({
+    inner: resolvedModel.model,
+    provider: resolvedModel.provider,
+    modelName: resolvedModel.modelName,
+    maxRequestTotalTokens: limits.maxRequestTotalTokens,
+    maxOutputTokens: resolvedModel.maxOutputTokens,
+    remainingDailyTokens: options?.remainingDailyTokens,
+    remainingDailySpendUsd: options?.remainingDailySpendUsd,
+  });
   const observed = createObservedCatalogContext();
   const tools = createDiscoveryTools({
     defaultTownId: activeTownId,
@@ -310,6 +395,11 @@ export async function runHiTownDiscoveryAgentWithUsage(
     model: metered.model,
     modelSettings: {
       maxTokens: resolvedModel.maxOutputTokens,
+      // Explicitly disable thinking mode on DeepSeek V4.1 Flash (which defaults to thinking=enabled)
+      // so local discovery stays fast, economical, and within bounded output tokens.
+      ...(resolvedModel.provider === "deepseek"
+        ? { providerData: { thinking: { type: "disabled" } } }
+        : {}),
     },
     tools: [...tools],
   });
@@ -354,6 +444,7 @@ export async function runHiTownDiscoveryAgentWithUsage(
       }),
       toolCallsCount: observed.toolCallCount,
       latencyMs: Math.max(0, Date.now() - startedAtMs),
+      chargeUnknown: tokens.hasUnmeteredInFlight,
     };
   };
 
