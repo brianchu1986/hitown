@@ -57,6 +57,8 @@ export interface Dictionary {
     estimatedSubtotal: string;
     merchantQuotedFee: string;
     clear: string;
+    imageUnavailable: string;
+    loadingPhoto: string;
   };
   home: {
     greetingPrefix: string;
@@ -724,6 +726,8 @@ const en: Dictionary = {
     estimatedSubtotal: "Estimated Subtotal",
     merchantQuotedFee: "Quoted by merchant",
     clear: "Clear",
+    imageUnavailable: "Photo not available",
+    loadingPhoto: "Loading photo…",
   },
   home: {
     greetingPrefix: "Hi!",
@@ -1707,6 +1711,8 @@ const bm: Dictionary = {
     estimatedSubtotal: "Anggaran Jumlah",
     merchantQuotedFee: "Sebut harga peniaga",
     clear: "Kosongkan",
+    imageUnavailable: "Foto tidak tersedia",
+    loadingPhoto: "Memuatkan foto…",
   },
   home: {
     greetingPrefix: "Hi!",
@@ -2689,6 +2695,8 @@ const zh: Dictionary = {
     estimatedSubtotal: "预估小计",
     merchantQuotedFee: "由店家报价",
     clear: "清空",
+    imageUnavailable: "暂无图片",
+    loadingPhoto: "正在加载图片…",
   },
   home: {
     greetingPrefix: "Hi!",

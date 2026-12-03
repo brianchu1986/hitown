@@ -20,6 +20,7 @@ import {
   X,
 } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
+import { MerchantCoverImage, ProductImage } from "@/components/OptimizedProductImage";
 import type {
   AiConversationTurn,
   AiDiscoveryResponse,
@@ -654,14 +655,16 @@ export function AskHiTownAi({
                                 href={m.href}
                                 className="flex items-start gap-2.5 rounded-2xl bg-white p-2.5 border border-[#003D2B]/10 hover:border-[#FF6500] transition-colors"
                               >
-                                <img
-                                  src={m.cover_image_url}
-                                  alt={m.merchant_name}
-                                  width={56}
-                                  height={56}
-                                  loading="lazy"
-                                  className="h-14 w-14 shrink-0 rounded-xl object-cover bg-[#E8F3EC]"
-                                />
+                                <div className="h-14 w-14 shrink-0 overflow-hidden rounded-xl bg-[#E8F3EC]">
+                                  <MerchantCoverImage
+                                    coverImageUrl={m.cover_image_url}
+                                    alt={m.merchant_name}
+                                    width={56}
+                                    height={56}
+                                    loading="lazy"
+                                    compactPlaceholder
+                                  />
+                                </div>
                                 <div className="min-w-0 flex-1">
                                   <div className="flex items-center justify-between gap-1.5">
                                     <p className="truncate text-xs font-extrabold text-[#003D2B]">
@@ -718,14 +721,18 @@ export function AskHiTownAi({
                                 href={p.href}
                                 className="flex items-start gap-2.5 rounded-2xl bg-white p-2.5 border border-[#003D2B]/10 hover:border-[#FF6500] transition-colors"
                               >
-                                <img
-                                  src={p.image_url}
-                                  alt={p.name}
-                                  width={52}
-                                  height={52}
-                                  loading="lazy"
-                                  className="h-13 w-13 shrink-0 rounded-xl object-cover bg-[#E8F3EC]"
-                                />
+                                <div className="h-13 w-13 shrink-0 overflow-hidden rounded-xl bg-[#E8F3EC]">
+                                  <ProductImage
+                                    variant="listing"
+                                    imageUrl={p.image_url}
+                                    alt={p.name}
+                                    width={52}
+                                    height={52}
+                                    loading="lazy"
+                                    compactPlaceholder
+                                    placeholderLabel={t.common.imageUnavailable}
+                                  />
+                                </div>
                                 <div className="min-w-0 flex-1">
                                   <p className="truncate text-xs font-extrabold text-[#202520]">
                                     {p.name}

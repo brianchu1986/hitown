@@ -16,6 +16,7 @@ import { useApp } from "@/components/AppProvider";
 import { CategoryIcon } from "@/components/CategoryIcon";
 import { CustomizationModal } from "@/components/CustomizationModal";
 import { FloatingRequestBar } from "@/components/FloatingRequestBar";
+import { ProductImage } from "@/components/OptimizedProductImage";
 import { ProductCardSkeleton } from "@/components/Skeletons";
 import { TopHeader } from "@/components/TopHeader";
 import { TownStatusCard } from "@/components/TownStatusCard";
@@ -428,14 +429,14 @@ export function DealsClient({
                       href={`/m/${product.merchant_id}?outlet=${product.outlet_id}`}
                       className="relative block h-44 w-full overflow-hidden bg-[#E8F3EC]"
                     >
-                      <img
-                        src={product.image_url}
+                      <ProductImage
+                        variant="listing"
+                        imageUrl={product.image_url}
                         alt={pickLocalized(product.name, locale)}
                         width={420}
                         height={176}
                         loading="lazy"
-                        decoding="async"
-                        className="h-full w-full object-cover"
+                        placeholderLabel={t.common.imageUnavailable}
                       />
                       {product.badge_label && (
                         <span className="absolute top-3 left-3 rounded-full bg-[#FFC400] px-3 py-1 text-[11px] font-extrabold text-[#003D2B] shadow-xs">

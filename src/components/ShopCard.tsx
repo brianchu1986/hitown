@@ -5,6 +5,7 @@ import Link from "next/link";
 import { Bike, Clock, LocateFixed, MapPin, ShoppingBag, ChevronRight } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
 import { CategoryIcon } from "@/components/CategoryIcon";
+import { MerchantCoverImage } from "@/components/OptimizedProductImage";
 import { SaveButton } from "@/components/SaveButton";
 import { hasDistinctOutletName } from "@/lib/catalog-freshness";
 import { formatMYR, pickLocalized } from "@/lib/i18n";
@@ -41,14 +42,14 @@ export const ShopCard = React.memo(function ShopCard({
       className="group flex gap-3.5 rounded-3xl bg-white p-3 border border-[#003D2B]/8 shadow-[0_6px_20px_rgba(0,61,43,0.05)] active:scale-[0.99] transition-all"
     >
       <div className="relative h-24 w-24 shrink-0 overflow-hidden rounded-2xl bg-[#E8F3EC]">
-        <img
-          src={merchant.cover_image_url}
+        <MerchantCoverImage
+          coverImageUrl={merchant.cover_image_url}
           alt={merchant.merchant_name}
           width={96}
           height={96}
           loading="lazy"
-          decoding="async"
-          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+          compactPlaceholder
+          imgClassName="transition-transform duration-300 group-hover:scale-105"
         />
         <div className="absolute top-1.5 right-1.5">
           <SaveButton

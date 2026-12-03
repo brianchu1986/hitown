@@ -23,6 +23,7 @@ import { useApp } from "@/components/AppProvider";
 import { CategoryIcon } from "@/components/CategoryIcon";
 import { CustomizationModal } from "@/components/CustomizationModal";
 import { FloatingRequestBar } from "@/components/FloatingRequestBar";
+import { MerchantCoverImage, ProductImage } from "@/components/OptimizedProductImage";
 import { SaveButton } from "@/components/SaveButton";
 import { hasDistinctOutletName } from "@/lib/catalog-freshness";
 import { formatMYR, pickLocalized } from "@/lib/i18n";
@@ -113,7 +114,6 @@ export function OutletCatalogClient({
     : { label: t.common.closed, cls: "bg-gray-100 text-[#667085] border-gray-200" };
 
   const handleProductTap = (product: Product) => {
-    if (!product.is_available || !outlet.accepting_inquiries) return;
     setSelectedProduct(product);
   };
 
@@ -137,14 +137,13 @@ export function OutletCatalogClient({
   return (
     <div className="min-h-dvh bg-[#FFF7E8] pb-24">
       {/* Cover Hero */}
-      <div className="relative h-52 w-full bg-[#003D2B]">
-        <img
-          src={merchant.cover_image_url}
+      <div className="relative h-52 w-full bg-[#003D2B] overflow-hidden">
+        <MerchantCoverImage
+          coverImageUrl={merchant.cover_image_url}
           alt={merchant.merchant_name}
           width={640}
           height={208}
-          decoding="async"
-          className="h-full w-full object-cover"
+          loading="eager"
         />
         <div className="absolute inset-0 bg-gradient-to-t from-[#003D2B]/90 via-[#003D2B]/25 to-black/25" />
 
@@ -509,7 +508,6 @@ export function OutletCatalogClient({
                       <div className="flex-1 min-w-0 flex flex-col justify-between">
                         <button
                           type="button"
-                          disabled={!canAdd}
                           onClick={() => {
                             markProductViewed({
                               itemId: product.id,
@@ -520,7 +518,7 @@ export function OutletCatalogClient({
                             });
                             handleProductTap(product);
                           }}
-                          className="text-left focus:outline-none disabled:cursor-default"
+                          className="text-left focus:outline-none"
                         >
                           {product.badge_label && (
                             <span className="inline-block mb-1 rounded-full bg-[#FFC400] px-2 py-0.5 text-[10px] font-extrabold text-[#003D2B]">
@@ -588,22 +586,37 @@ export function OutletCatalogClient({
                         </div>
                       </div>
 
-                      <div className="relative h-24 w-24 shrink-0 overflow-hidden rounded-2xl bg-[#E8F3EC]">
-                        <img
-                          src={product.image_url}
-                          alt={pickLocalized(product.name, locale)}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          markProductViewed({
+                            itemId: product.id,
+                            merchantId: merchant.id,
+                            outletId: outlet.id,
+                            townId: outlet.town_id,
+                            categoryId: product.category_id,
+                          });
+                          handleProductTap(product);
+                        }}
+                        aria-label={productLabel}
+                        className="relative h-24 w-24 shrink-0 overflow-hidden rounded-2xl bg-[#E8F3EC] focus:outline-none focus:ring-2 focus:ring-[#FF6500]/40"
+                      >
+                        <ProductImage
+                          variant="listing"
+                          imageUrl={product.image_url}
+                          alt={productLabel}
                           width={96}
                           height={96}
                           loading="lazy"
-                          decoding="async"
-                          className="h-full w-full object-cover"
+                          compactPlaceholder
+                          placeholderLabel={t.common.imageUnavailable}
                         />
                         {!product.is_available && (
                           <div className="absolute inset-0 flex items-center justify-center bg-black/55 text-[11px] font-extrabold text-white">
                             {t.common.soldOut}
                           </div>
                         )}
-                      </div>
+                      </button>
                     </div>
                   );
                 })}

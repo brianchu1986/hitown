@@ -32,6 +32,14 @@ import {
   validateCoordinates,
 } from "@/lib/location";
 import {
+  advanceImageCandidateIndex,
+  buildDetailImageCandidates,
+  buildListingImageCandidates,
+  isDemoStockImageUrl,
+  isRenderableImageUrl,
+  normalizeUpstreamImageUrl,
+} from "@/lib/product-images";
+import {
   INQUIRY_RETRY_WINDOW_MS,
   buildGatewayHeaders,
   submitInquiryWithTimeoutRecovery,
@@ -6774,6 +6782,313 @@ describe("HT-LOC02 — Hi!Town GPS, Nearby Merchant Discovery & Location Awarene
       for (const key of OUTLET_ACCESSIBILITY_KEYS) {
         assert.ok(loc.accessibilityLabels[key].length > 0);
       }
+    }
+  });
+});
+
+describe("HT-IMG02 — Optimized Product Images & High-Quality Product Details", () => {
+  it("normalizes optional detail_image_url authoritatively without rewriting URLs or substituting /images/demo/ stock images", () => {
+    // 1. Valid HTTPS URLs accepted verbatim without path/query mutation
+    const thumbUrl =
+      "https://niagaai.my/hitown-media/image/tenants/muutea/uploads/items/item_a_thumb.webp";
+    const detailUrl =
+      "https://niagaai.my/hitown-media/image/tenants/muutea/uploads/items/item_a_detail.webp";
+
+    assert.equal(normalizeUpstreamImageUrl(thumbUrl), thumbUrl);
+    assert.equal(normalizeUpstreamImageUrl(`  ${detailUrl}  `), detailUrl);
+
+    // Invalid/non-HTTPS/empty/demo URLs rejected cleanly
+    assert.equal(normalizeUpstreamImageUrl(null), null);
+    assert.equal(normalizeUpstreamImageUrl(undefined), null);
+    assert.equal(normalizeUpstreamImageUrl(""), null);
+    assert.equal(normalizeUpstreamImageUrl("http://insecure.example.com/a.webp"), null);
+    assert.equal(normalizeUpstreamImageUrl("javascript:alert(1)"), null);
+    assert.equal(normalizeUpstreamImageUrl("data:image/png;base64,abc"), null);
+    assert.equal(normalizeUpstreamImageUrl("/images/demo/morning-rituals.jpg"), null);
+    assert.equal(isDemoStockImageUrl("/images/demo/morning-rituals.jpg"), true);
+    assert.equal(isRenderableImageUrl("https://niagaai.my/a.webp"), true);
+    assert.equal(isRenderableImageUrl("/images/demo/kopi-cham.jpg"), true);
+    assert.equal(isRenderableImageUrl("javascript:alert(1)"), false);
+    assert.equal(isRenderableImageUrl(""), false);
+
+    // 2. mapNiagaCatalogItems preserves distinct detail_image_url, supports older payloads without it,
+    //    NEVER synthesizes detail_image_url from image_url, and NEVER injects /images/demo/ fallbacks!
+    const mapped = mapNiagaCatalogItems({
+      merchantId: "m_muutea",
+      outletId: "out_muutea",
+      townId: "batu_pahat",
+      merchantCategoryId: "coffee_tea",
+      categories: [{ category_id: "cat_drinks", name: "Drinks", sort_order: 1 }],
+      items: [
+        {
+          item_id: "itm_with_detail",
+          name: "Matcha Latte",
+          description: "Freshly whisked matcha",
+          category_id: "cat_drinks",
+          price_sen: 1290,
+          is_available: true,
+          image_url: thumbUrl,
+          detail_image_url: detailUrl,
+          option_groups: [],
+        },
+        {
+          item_id: "itm_older_payload",
+          name: "Classic Kopi",
+          description: "Older payload without detail_image_url",
+          category_id: "cat_drinks",
+          price_sen: 650,
+          is_available: true,
+          image_url: thumbUrl,
+          option_groups: [],
+        },
+        {
+          item_id: "itm_no_photo",
+          name: "Secret Menu Tea",
+          description: null,
+          category_id: "cat_drinks",
+          price_sen: 800,
+          is_available: true,
+          image_url: null,
+          detail_image_url: null,
+          option_groups: [],
+        },
+        {
+          item_id: "itm_invalid_detail",
+          name: "Bad Detail URL Item",
+          description: null,
+          category_id: "cat_drinks",
+          price_sen: 900,
+          is_available: true,
+          image_url: thumbUrl,
+          detail_image_url: "http://not-https.example.com/bad.webp",
+          option_groups: [],
+        },
+      ],
+    });
+
+    assert.equal(mapped[0].image_url, thumbUrl);
+    assert.equal(mapped[0].detail_image_url, detailUrl);
+
+    // Older payload without detail_image_url -> null (NEVER synthesized!)
+    assert.equal(mapped[1].image_url, thumbUrl);
+    assert.equal(mapped[1].detail_image_url, null);
+
+    // Missing images -> empty string / null (NEVER /images/demo/ stock photo!)
+    assert.equal(mapped[2].image_url, "");
+    assert.equal(mapped[2].detail_image_url, null);
+    assert.equal(isDemoStockImageUrl(mapped[2].image_url), false);
+
+    // Invalid detail_image_url -> stripped to null while keeping valid image_url
+    assert.equal(mapped[3].image_url, thumbUrl);
+    assert.equal(mapped[3].detail_image_url, null);
+
+    // Merchant without cover/logo -> empty string (NEVER /images/demo/roti-bakar-shop.jpg!)
+    const mappedOutlet = mapNiagaMerchantOutlet({
+      merchant_id: "m_nocover",
+      outlet_id: "out_nocover",
+      merchant_name: "Kedai Kopi Tanpa Foto",
+      outlet_name: "Batu Pahat",
+      town_id: "batu_pahat",
+      category: "coffee_tea",
+      description: null,
+      logo_url: null,
+      cover_image_url: null,
+      address: { display_address: "Batu Pahat", latitude: null, longitude: null },
+      is_open: true,
+      accepting_inquiries: true,
+      next_open_at: null,
+      operating_hours: [],
+      fulfillment_modes: ["self_pickup"],
+      delivery: null,
+      contact_channels: { whatsapp: "60123456789", phone: null },
+      catalog_version: "cat_1",
+      updated_at: "2026-12-03T00:00:00Z",
+    });
+    assert.equal(mappedOutlet.merchant.cover_image_url, "");
+    assert.equal(isDemoStockImageUrl(mappedOutlet.merchant.cover_image_url), false);
+  });
+
+  it("enforces listing-only image_url, exact detail fallback order (detail -> image_url -> placeholder), deduplication, and zero error loops", () => {
+    const thumb = "https://niagaai.my/hitown-media/image/tenants/muutea/item_thumb.webp";
+    const detail = "https://niagaai.my/hitown-media/image/tenants/muutea/item_600.webp";
+
+    // Listing candidates use ONLY image_url
+    assert.deepEqual(buildListingImageCandidates(thumb), [thumb]);
+    assert.deepEqual(buildListingImageCandidates(""), []);
+    assert.deepEqual(buildListingImageCandidates(null), []);
+
+    // Detail candidates order: 1) detail_image_url, 2) image_url, 3) placeholder (empty)
+    const both = buildDetailImageCandidates({ image_url: thumb, detail_image_url: detail });
+    assert.deepEqual(both, [
+      { url: detail, stage: "detail" },
+      { url: thumb, stage: "listing" },
+    ]);
+
+    // Monotonic error progression: 0 (detail) -> 1 (listing) -> null (placeholder) -> null (no loop!)
+    const afterDetailErr = advanceImageCandidateIndex(0, both.length);
+    assert.equal(afterDetailErr, 1);
+    const afterListingErr = advanceImageCandidateIndex(afterDetailErr, both.length);
+    assert.equal(afterListingErr, null);
+    assert.equal(advanceImageCandidateIndex(afterListingErr, both.length), null);
+
+    // Deduplicated when detail_image_url === image_url (no duplicate fetch / retry)
+    const same = buildDetailImageCandidates({ image_url: thumb, detail_image_url: thumb });
+    assert.equal(same.length, 1);
+    assert.equal(same[0].url, thumb);
+    assert.equal(advanceImageCandidateIndex(0, same.length), null);
+
+    // When detail_image_url is absent or invalid, starts directly at image_url
+    const onlyThumb = buildDetailImageCandidates({ image_url: thumb, detail_image_url: null });
+    assert.deepEqual(onlyThumb, [{ url: thumb, stage: "listing" }]);
+
+    // When both are missing/invalid, returns [] -> immediate neutral placeholder
+    assert.deepEqual(buildDetailImageCandidates({ image_url: "", detail_image_url: null }), []);
+  });
+
+  it("propagates detail_image_url across catalog_version updates, 304 Not Modified, and 409 CATALOG_CHANGED without retaining removed URLs", async () => {
+    const cache = new CatalogSnapshotCache();
+    const t0 = 1_776_000_000_000;
+    const thumbV1 = "https://niagaai.my/hitown-media/v1_thumb.webp";
+    const detailV1 = "https://niagaai.my/hitown-media/v1_detail.webp";
+    const thumbV2 = "https://niagaai.my/hitown-media/v2_thumb.webp";
+
+    const makeProd = (img: string, detailImg: string | null) =>
+      mapNiagaCatalogItems({
+        merchantId: "m_img",
+        outletId: "out_img",
+        townId: "batu_pahat",
+        merchantCategoryId: "coffee_tea",
+        categories: [{ category_id: "c1", name: "Menu", sort_order: 1 }],
+        items: [
+          {
+            item_id: "itm_1",
+            name: "Signature Tea",
+            description: "Fresh brewed",
+            category_id: "c1",
+            price_sen: 1090,
+            is_available: true,
+            image_url: img,
+            detail_image_url: detailImg,
+            option_groups: [],
+          },
+        ],
+      });
+
+    // Initial v1 snapshot carries detail_image_url
+    const r1 = await cache.syncCatalog(
+      "m_img",
+      "out_img",
+      async () => ({
+        status: 200,
+        catalog_version: "cat_img_v1",
+        etag: '"img-v1"',
+        items: makeProd(thumbV1, detailV1),
+        next_cursor: null,
+      }),
+      { nowMs: t0 }
+    );
+    assert.equal(r1.status, "updated");
+    if (r1.status === "updated") {
+      assert.equal(r1.snapshot.products[0].image_url, thumbV1);
+      assert.equal(r1.snapshot.products[0].detail_image_url, detailV1);
+    }
+
+    // 304 Not Modified preserves existing detail_image_url & refreshes lastValidatedAt
+    const r304 = await cache.syncCatalog(
+      "m_img",
+      "out_img",
+      async ({ ifNoneMatch }) => {
+        assert.equal(ifNoneMatch, '"img-v1"');
+        return { status: 304, etag: '"img-v1"' };
+      },
+      { nowMs: t0 + 60_000 }
+    );
+    assert.equal(r304.status, "not_modified");
+    if (r304.status === "not_modified") {
+      assert.equal(r304.snapshot.products[0].detail_image_url, detailV1);
+    }
+
+    // 409 CATALOG_CHANGED restarts pagination and replaces removed detail_image_url with null immediately
+    let calls = 0;
+    const r409 = await cache.syncCatalog(
+      "m_img",
+      "out_img",
+      async ({ cursor }) => {
+        calls += 1;
+        if (calls === 1) {
+          return {
+            status: 200,
+            catalog_version: "cat_img_v1",
+            etag: '"img-v1"',
+            items: makeProd(thumbV1, detailV1),
+            next_cursor: "cur_2",
+          };
+        }
+        if (calls === 2 && cursor === "cur_2") {
+          return { status: 409, error_code: "CATALOG_CHANGED" };
+        }
+        return {
+          status: 200,
+          catalog_version: "cat_img_v2",
+          etag: '"img-v2"',
+          items: makeProd(thumbV2, null),
+          next_cursor: null,
+        };
+      },
+      { nowMs: t0 + 120_000 }
+    );
+    assert.equal(r409.status, "updated");
+    if (r409.status === "updated") {
+      assert.equal(r409.restarts, 1);
+      assert.equal(r409.snapshot.catalogVersion, "cat_img_v2");
+      assert.equal(r409.snapshot.products[0].image_url, thumbV2);
+      assert.equal(r409.snapshot.products[0].detail_image_url, null);
+    }
+  });
+
+  it("verifies listing vs detail component separation, zero /images/demo/ in catalog.ts, safe DB upserts, and EN/BM/ZH copy", () => {
+    const catalogSrc = fs.readFileSync(path.join(process.cwd(), "src/lib/catalog.ts"), "utf8");
+    const productCardSrc = fs.readFileSync(path.join(process.cwd(), "src/components/ProductCard.tsx"), "utf8");
+    const modalSrc = fs.readFileSync(path.join(process.cwd(), "src/components/CustomizationModal.tsx"), "utf8");
+    const outletSrc = fs.readFileSync(path.join(process.cwd(), "src/components/OutletCatalogClient.tsx"), "utf8");
+    const dealsSrc = fs.readFileSync(path.join(process.cwd(), "src/components/DealsClient.tsx"), "utf8");
+    const aiSrc = fs.readFileSync(path.join(process.cwd(), "src/components/AskHiTownAi.tsx"), "utf8");
+    const requestNewSrc = fs.readFileSync(path.join(process.cwd(), "src/app/request/new/page.tsx"), "utf8");
+    const meSrc = fs.readFileSync(path.join(process.cwd(), "src/app/me/page.tsx"), "utf8");
+
+    // Zero /images/demo/ stock photo fallbacks in catalog.ts
+    assert.equal(catalogSrc.includes("/images/demo/"), false);
+
+    // Supabase products upsert must NEVER send nonexistent detail_image_url column
+    const upsertSlice = catalogSrc.slice(
+      catalogSrc.indexOf('supabase.from("products").upsert('),
+      catalogSrc.indexOf('{ onConflict: "id" }', catalogSrc.indexOf('supabase.from("products").upsert('))
+    );
+    assert.equal(upsertSlice.includes("detail_image_url"), false);
+
+    // Listing surfaces NEVER reference detail_image_url and ALWAYS use variant="listing"
+    for (const [name, src] of [
+      ["ProductCard", productCardSrc],
+      ["OutletCatalogClient", outletSrc],
+      ["DealsClient", dealsSrc],
+      ["AskHiTownAi", aiSrc],
+      ["RequestNewPage", requestNewSrc],
+      ["MePage", meSrc],
+    ] as const) {
+      assert.equal(src.includes("detail_image_url"), false, `${name} must not load detail_image_url`);
+      assert.equal(src.includes('variant="listing"'), true, `${name} should use ProductImage variant="listing"`);
+    }
+
+    // CustomizationModal guards null product BEFORE rendering ProductImage variant="detail"
+    const nullReturnIdx = modalSrc.indexOf("if (!product) return null;");
+    const detailImageIdx = modalSrc.indexOf('variant="detail"');
+    assert.ok(nullReturnIdx > 0 && detailImageIdx > nullReturnIdx);
+    assert.ok(modalSrc.includes("detailImageUrl={product.detail_image_url}"));
+
+    // Localized EN / BM / ZH fallback & loading copy
+    for (const locale of ["en", "bm", "zh"] as const) {
+      assert.ok(DICTIONARIES[locale].common.imageUnavailable.length > 0);
+      assert.ok(DICTIONARIES[locale].common.loadingPhoto.length > 0);
     }
   });
 });

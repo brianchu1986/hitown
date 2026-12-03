@@ -183,6 +183,7 @@ export interface NiagaCatalogItem {
   price_sen: number;
   is_available: boolean;
   image_url: string | null;
+  detail_image_url?: string | null;
   option_groups: NiagaOptionGroup[];
 }
 

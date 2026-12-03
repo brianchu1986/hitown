@@ -29,6 +29,7 @@ import {
 import { AccountSyncSection } from "@/components/AccountSyncSection";
 import { useApp } from "@/components/AppProvider";
 import { ExplorerMissionsCard } from "@/components/ExplorerMissionsCard";
+import { MerchantCoverImage, ProductImage } from "@/components/OptimizedProductImage";
 import { usePwa } from "@/components/PwaProvider";
 import { TopHeader } from "@/components/TopHeader";
 import { useCatalogFreshness } from "@/components/useCatalogFreshness";
@@ -523,13 +524,16 @@ export default function MePage() {
                         href={`/m/${merchant.id}?outlet=${outlet.id}`}
                         className="flex items-center gap-2.5 min-w-0 flex-1"
                       >
-                        <img
-                          src={merchant.cover_image_url}
-                          alt={merchant.merchant_name}
-                          width={44}
-                          height={44}
-                          className="h-11 w-11 shrink-0 rounded-xl object-cover bg-[#E8F3EC]"
-                        />
+                        <div className="h-11 w-11 shrink-0 overflow-hidden rounded-xl bg-[#E8F3EC]">
+                          <MerchantCoverImage
+                            coverImageUrl={merchant.cover_image_url}
+                            alt={merchant.merchant_name}
+                            width={44}
+                            height={44}
+                            loading="lazy"
+                            compactPlaceholder
+                          />
+                        </div>
                         <div className="min-w-0">
                           <p className="text-xs font-extrabold text-[#003D2B] truncate">
                             {merchant.merchant_name}
@@ -638,13 +642,18 @@ export default function MePage() {
                         href={`/m/${prod.merchant_id}?outlet=${prod.outlet_id}`}
                         className="flex items-center gap-2.5 min-w-0 flex-1"
                       >
-                        <img
-                          src={prod.image_url}
-                          alt={pickLocalized(prod.name, locale)}
-                          width={44}
-                          height={44}
-                          className="h-11 w-11 shrink-0 rounded-xl object-cover bg-[#E8F3EC]"
-                        />
+                        <div className="h-11 w-11 shrink-0 overflow-hidden rounded-xl bg-[#E8F3EC]">
+                          <ProductImage
+                            variant="listing"
+                            imageUrl={prod.image_url}
+                            alt={pickLocalized(prod.name, locale)}
+                            width={44}
+                            height={44}
+                            loading="lazy"
+                            compactPlaceholder
+                            placeholderLabel={t.common.imageUnavailable}
+                          />
+                        </div>
                         <div className="min-w-0">
                           <p className="text-xs font-extrabold text-[#003D2B] truncate">
                             {pickLocalized(prod.name, locale)}
@@ -772,13 +781,16 @@ export default function MePage() {
                   className="flex items-center justify-between gap-2.5 rounded-2xl bg-[#FFF7E8]/60 border border-[#003D2B]/10 p-2.5 hover:bg-[#FFF7E8]"
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
-                    <img
-                      src={card.merchant.cover_image_url}
-                      alt={card.merchant.merchant_name}
-                      width={40}
-                      height={40}
-                      className="h-10 w-10 shrink-0 rounded-xl object-cover bg-[#E8F3EC]"
-                    />
+                    <div className="h-10 w-10 shrink-0 overflow-hidden rounded-xl bg-[#E8F3EC]">
+                      <MerchantCoverImage
+                        coverImageUrl={card.merchant.cover_image_url}
+                        alt={card.merchant.merchant_name}
+                        width={40}
+                        height={40}
+                        loading="lazy"
+                        compactPlaceholder
+                      />
+                    </div>
                     <div className="min-w-0">
                       <p className="text-xs font-extrabold text-[#003D2B] truncate">
                         {card.merchant.merchant_name}
@@ -800,13 +812,18 @@ export default function MePage() {
                   className="flex items-center justify-between gap-2.5 rounded-2xl bg-[#FFF7E8]/60 border border-[#003D2B]/10 p-2.5 hover:bg-[#FFF7E8]"
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
-                    <img
-                      src={prod.image_url}
-                      alt={pickLocalized(prod.name, locale)}
-                      width={40}
-                      height={40}
-                      className="h-10 w-10 shrink-0 rounded-xl object-cover bg-[#E8F3EC]"
-                    />
+                    <div className="h-10 w-10 shrink-0 overflow-hidden rounded-xl bg-[#E8F3EC]">
+                      <ProductImage
+                        variant="listing"
+                        imageUrl={prod.image_url}
+                        alt={pickLocalized(prod.name, locale)}
+                        width={40}
+                        height={40}
+                        loading="lazy"
+                        compactPlaceholder
+                        placeholderLabel={t.common.imageUnavailable}
+                      />
+                    </div>
                     <div className="min-w-0">
                       <p className="text-xs font-extrabold text-[#003D2B] truncate">
                         {pickLocalized(prod.name, locale)}

@@ -17,6 +17,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
+import { ProductImage } from "@/components/OptimizedProductImage";
 import { formatMYR, pickLocalized, PRIVACY_NOTICE_VERSION } from "@/lib/i18n";
 import { computeCartItemLineTotalSen } from "@/lib/pricing";
 import type { DeliveryState, FulfillmentMode, NiagaErrorCode } from "@/types/hitown";
@@ -351,11 +352,18 @@ export default function NewRequestPage() {
               const lineTotal = computeCartItemLineTotalSen(item);
               return (
                 <div key={item.cart_line_id} className="py-3 first:pt-0 last:pb-0 flex gap-3">
-                  <img
-                    src={item.image_url}
-                    alt={pickLocalized(item.product_name, locale)}
-                    className="h-14 w-14 rounded-2xl object-cover shrink-0 bg-[#E8F3EC]"
-                  />
+                  <div className="h-14 w-14 shrink-0 overflow-hidden rounded-2xl bg-[#E8F3EC]">
+                    <ProductImage
+                      variant="listing"
+                      imageUrl={item.image_url}
+                      alt={pickLocalized(item.product_name, locale)}
+                      width={56}
+                      height={56}
+                      loading="lazy"
+                      compactPlaceholder
+                      placeholderLabel={t.common.imageUnavailable}
+                    />
+                  </div>
                   <div className="flex-1 min-w-0">
                     <div className="flex items-start justify-between gap-2">
                       <p className="text-sm font-extrabold text-[#202520] leading-snug">

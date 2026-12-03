@@ -294,6 +294,7 @@ export interface Product {
   description: LocalizedText;
   price_sen: number;
   image_url: string;
+  detail_image_url?: string | null;
   badge_label?: LocalizedText | null;
   is_popular: boolean;
   is_deal: boolean;

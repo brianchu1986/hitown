@@ -4,6 +4,7 @@ import React from "react";
 import Link from "next/link";
 import { Plus, SlidersHorizontal, Store, Bike, ShoppingBag } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
+import { ProductImage } from "@/components/OptimizedProductImage";
 import { SaveButton } from "@/components/SaveButton";
 import { formatMYR, pickLocalized } from "@/lib/i18n";
 import type { ProductWithOutlet } from "@/types/hitown";
@@ -47,14 +48,15 @@ export const ProductCard = React.memo(function ProductCard({
           onClick={recordView}
           className="relative block aspect-[4/3] w-full overflow-hidden bg-[#E8F3EC]"
         >
-          <img
-            src={product.image_url}
+          <ProductImage
+            variant="listing"
+            imageUrl={product.image_url}
             alt={productLabel}
             width={240}
             height={180}
             loading="lazy"
-            decoding="async"
-            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+            placeholderLabel={t.common.imageUnavailable}
+            imgClassName="transition-transform duration-300 group-hover:scale-105"
           />
           {product.badge_label && (
             <span className="absolute top-2.5 left-2.5 rounded-full bg-[#FFC400] px-2.5 py-0.5 text-[10px] font-extrabold text-[#003D2B] shadow-xs">

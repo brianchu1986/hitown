@@ -3,8 +3,9 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { Minus, Plus, X, Check } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
+import { ProductImage } from "@/components/OptimizedProductImage";
 import { SaveButton } from "@/components/SaveButton";
-import { CustomizationOptionsSkeleton, Skeleton } from "@/components/Skeletons";
+import { CustomizationOptionsSkeleton } from "@/components/Skeletons";
 import { formatMYR, pickLocalized } from "@/lib/i18n";
 import { computeExtraChoiceSurchargeSen } from "@/lib/pricing";
 import type { Merchant, Outlet, Product, SelectedOptionSnapshot } from "@/types/hitown";
@@ -36,7 +37,6 @@ export function CustomizationModal({
   const [quantity, setQuantity] = useState(1);
   const [itemNote, setItemNote] = useState("");
   const [selections, setSelections] = useState<Record<string, string[]>>({});
-  const [imageLoaded, setImageLoaded] = useState(false);
 
   useEffect(() => {
     if (!product && !loading) return;
@@ -55,7 +55,6 @@ export function CustomizationModal({
   }, [product, merchant.id, outlet.id, outlet.town_id, markProductViewed]);
 
   useEffect(() => {
-    setImageLoaded(false);
     if (!product) return;
     setQuantity(1);
     setItemNote("");
@@ -149,27 +148,28 @@ export function CustomizationModal({
       role="dialog"
       aria-modal="true"
       data-hitown-modal="open"
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 sm:p-4 backdrop-blur-[2px]"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md max-h-[88dvh] flex flex-col rounded-t-3xl bg-[#FFF7E8] shadow-2xl overflow-hidden"
+        className="w-full max-w-md sm:max-w-lg max-h-[88dvh] flex flex-col rounded-t-3xl sm:rounded-3xl bg-[#FFF7E8] shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Top photo header */}
-        <div className="relative h-44 w-full shrink-0 bg-[#E8F3EC] overflow-hidden">
-          {!imageLoaded && <Skeleton className="absolute inset-0 h-full w-full rounded-none" />}
-          <img
-            src={product.image_url}
+        {/* Top high-resolution photo header (loads detail_image_url only while modal is open) */}
+        <div className="relative aspect-[16/10] max-h-60 w-full shrink-0 bg-[#E8F3EC] overflow-hidden">
+          <ProductImage
+            variant="detail"
+            imageUrl={product.image_url}
+            detailImageUrl={product.detail_image_url}
             alt={pickLocalized(product.name, locale)}
-            decoding="async"
-            onLoad={() => setImageLoaded(true)}
-            onError={() => setImageLoaded(true)}
-            className={`h-full w-full object-cover transition-opacity duration-200 ${
-              imageLoaded ? "opacity-100" : "opacity-0"
-            }`}
+            width={600}
+            height={375}
+            loading="eager"
+            showLoadingIndicator
+            placeholderLabel={t.common.imageUnavailable}
+            loadingLabel={t.common.loadingPhoto}
           />
-          <div className="absolute inset-0 bg-gradient-to-t from-black/50 via-transparent to-black/20" />
+          <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/55 via-transparent to-black/20" />
           <div className="absolute top-3.5 right-3.5 flex items-center gap-2">
             <SaveButton
               saved={isProductSaved(product.id, outlet.id)}

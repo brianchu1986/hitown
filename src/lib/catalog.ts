@@ -19,6 +19,7 @@ import {
   normalizeOutletLocation,
   normalizeOutletNearbyFacilities,
 } from "@/lib/location";
+import { normalizeUpstreamImageUrl } from "@/lib/product-images";
 import { getMarketplaceConfig } from "@/lib/marketplace-config";
 import {
   fetchGatewayCatalogPage,
@@ -460,7 +461,10 @@ export function mapNiagaMerchantOutlet(
     categoryOptions
   );
   const desc = raw.description || "";
-  const coverUrl = raw.cover_image_url || raw.logo_url || "/images/demo/roti-bakar-shop.jpg";
+  const coverUrl =
+    normalizeUpstreamImageUrl(raw.cover_image_url) ??
+    normalizeUpstreamImageUrl(raw.logo_url) ??
+    "";
 
   const merchant: Merchant = {
     id: raw.merchant_id,
@@ -551,6 +555,9 @@ export function mapNiagaCatalogItems(params: {
       })),
     }));
 
+    const normalizedImageUrl = normalizeUpstreamImageUrl(item.image_url) ?? "";
+    const normalizedDetailImageUrl = normalizeUpstreamImageUrl(item.detail_image_url);
+
     return {
       id: item.item_id,
       merchant_id: params.merchantId,
@@ -561,7 +568,8 @@ export function mapNiagaCatalogItems(params: {
       name: sameLocalized(item.name),
       description: sameLocalized(item.description || ""),
       price_sen: item.price_sen,
-      image_url: item.image_url || "/images/demo/morning-rituals.jpg",
+      image_url: normalizedImageUrl,
+      detail_image_url: normalizedDetailImageUrl,
       badge_label: null,
       is_popular: item.is_available,
       is_deal: false,
@@ -1131,7 +1139,7 @@ async function loadCatalogSnapshot(townId: string, forceRefresh = false): Promis
       },
       category_id: r.category_id,
       logo_url: r.logo_url,
-      cover_image_url: r.cover_image_url || "/images/demo/roti-bakar-shop.jpg",
+      cover_image_url: r.cover_image_url || "",
       is_featured: r.is_featured,
       is_active: r.is_active,
     }));
@@ -1208,7 +1216,8 @@ async function loadCatalogSnapshot(townId: string, forceRefresh = false): Promis
         zh: r.description_zh || "",
       },
       price_sen: r.price_sen,
-      image_url: r.image_url || "/images/demo/morning-rituals.jpg",
+      image_url: r.image_url || "",
+      detail_image_url: null,
       badge_label: r.badge_label_en
         ? {
             en: r.badge_label_en,
