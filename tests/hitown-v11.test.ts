@@ -13,22 +13,31 @@ import {
   mergeOutletWithCatalogSnapshot,
 } from "@/lib/catalog";
 import {
+  buildFacilityDirectionsUrl,
+  buildFilterFromExploreChipIds,
   buildOutletDirectionsUrl,
   classifyGeolocationError,
   computeHaversineDistanceMeters,
+  computeOutletToFacilityDistanceMeters,
+  describeFacilityFactually,
   evaluateSessionGpsQuality,
+  EXPLORE_FACILITY_FILTER_CHIP_IDS,
+  filterMerchantCardsByAccessibilityAndFacilities,
   formatApproximateDistance,
   formatCompactApproximateDistance,
   getOutletCoordinates,
   GPS_LOW_ACCURACY_THRESHOLD_METERS,
   GPS_STALE_THRESHOLD_MS,
+  isOnsiteFacilityType,
   normalizeOutletAccessibility,
   normalizeOutletLocation,
   normalizeOutletNearbyFacilities,
   OUTLET_ACCESSIBILITY_KEYS,
+  OUTLET_NEARBY_FACILITY_TYPES,
   rankMerchantCardsByDistance,
   suggestNearestAuthoritativeTown,
   summarizeOutletAccessibility,
+  summarizeOutletNearbyFacilities,
   validateCoordinates,
 } from "@/lib/location";
 import {
@@ -7495,5 +7504,366 @@ describe("HT-AI02 — Multilingual Voice Interaction for Hi!Town AI (EN / BM / �
       assert.ok(v.replayCta.length > 0);
       assert.ok(v.playbackNoMatchingVoiceNotice("English").length > 0);
     }
+  });
+});
+
+describe("HT-LOC03 — Nearby Facilities & Accessibility Discovery", () => {
+  const makeFixtureCard = (opts: {
+    outletId: string;
+    merchantId: string;
+    townId?: string;
+    isActive?: boolean;
+    coords?: { latitude: number; longitude: number } | null;
+    accessibility?: Parameters<typeof normalizeOutletAccessibility>[0];
+    nearbyFacilities?: Parameters<typeof normalizeOutletNearbyFacilities>[0];
+  }) => {
+    const mapped = mapNiagaMerchantOutlet({
+      merchant_id: opts.merchantId,
+      outlet_id: opts.outletId,
+      merchant_name: `Fixture Shop ${opts.merchantId}`,
+      outlet_name: `Outlet ${opts.outletId}`,
+      town_id: opts.townId ?? "batu_pahat",
+      category: "coffee_tea",
+      description: null,
+      logo_url: null,
+      cover_image_url: null,
+      address: { display_address: "Jalan Rahmat, Batu Pahat", latitude: null, longitude: null },
+      location: {
+        public_address: "Jalan Rahmat, Batu Pahat",
+        coordinates: opts.coords ?? null,
+        verification_status: opts.coords ? "merchant_declared" : "unverified",
+        source: opts.coords ? "merchant_declared" : null,
+        last_verified_at: null,
+      },
+      accessibility: opts.accessibility as never,
+      nearby_facilities: opts.nearbyFacilities as never,
+      is_open: true,
+      accepting_inquiries: true,
+      next_open_at: null,
+      operating_hours: [],
+      fulfillment_modes: ["self_pickup"],
+      delivery: null,
+      contact_channels: { whatsapp: "60123456789", phone: null },
+      catalog_version: "cat_loc03_v1",
+      updated_at: "2026-12-03T00:00:00Z",
+    });
+    if (opts.isActive === false) {
+      mapped.outlet.is_active = false;
+    }
+    return {
+      merchant: mapped.merchant,
+      outlet: mapped.outlet,
+      product_count: 2,
+      highlight_price_sen: 650,
+    };
+  };
+
+  it("summarizes all 5 facility types, distinguishes onsite vs nearby, guards missing coordinates, and generates factual descriptions", () => {
+    assert.equal(isOnsiteFacilityType("onsite_surau"), true);
+    assert.equal(isOnsiteFacilityType("nearby_surau"), false);
+    assert.equal(isOnsiteFacilityType("public_parking"), false);
+    assert.equal(isOnsiteFacilityType("accessible_parking"), false);
+    assert.equal(isOnsiteFacilityType("nearby_public_toilets"), false);
+
+    // Empty nearby_facilities -> undisclosed (NOT fabricated)
+    const emptySummary = summarizeOutletNearbyFacilities({
+      location: normalizeOutletLocation({
+        public_address: "Batu Pahat",
+        coordinates: { latitude: 1.8548, longitude: 102.9325 },
+        verification_status: "merchant_declared",
+        source: "merchant_declared",
+        last_verified_at: null,
+      }),
+      nearby_facilities: [],
+    });
+    assert.equal(emptySummary.hasAnyDisclosed, false);
+    assert.equal(emptySummary.items.length, 0);
+
+    // Isolated fixture with all 5 facility types (some with coordinates, some without)
+    const fixtureCard = makeFixtureCard({
+      outletId: "out_fac_all",
+      merchantId: "m_fac_all",
+      coords: { latitude: 1.8548, longitude: 102.9325 },
+      nearbyFacilities: [
+        {
+          type: "onsite_surau",
+          name: "Surau Tingkat 1",
+          coordinates: null,
+          source: "merchant_declared",
+          last_verified_at: "2026-12-01T08:00:00Z",
+        },
+        {
+          type: "nearby_surau",
+          name: "Masjid Jamek Dato' Bentara Luar",
+          coordinates: { latitude: 1.8568, longitude: 102.9325 },
+          source: "independently_verified",
+          last_verified_at: "2026-12-02T09:00:00Z",
+        },
+        {
+          type: "public_parking",
+          name: "MPBP Jalan Rahmat Lot",
+          coordinates: { latitude: 1.8552, longitude: 102.9328 },
+          source: "independently_verified",
+          last_verified_at: null,
+        },
+        {
+          type: "accessible_parking",
+          name: "OKU Bay Front Entrance",
+          coordinates: { latitude: 1.8549, longitude: 102.9325 },
+          source: "merchant_declared",
+          last_verified_at: null,
+        },
+        {
+          type: "nearby_public_toilets",
+          name: "Dataran Penggaram Public Restroom",
+          coordinates: null,
+          source: "merchant_declared",
+          last_verified_at: null,
+        },
+      ],
+    });
+
+    const summary = summarizeOutletNearbyFacilities(fixtureCard.outlet);
+    assert.equal(summary.hasAnyDisclosed, true);
+    assert.equal(summary.items.length, 5);
+
+    const onsiteSurau = summary.items.find((i) => i.facility.type === "onsite_surau")!;
+    assert.equal(onsiteSurau.isOnsite, true);
+    // Missing facility coordinates MUST NOT substitute outlet coordinates or build a fake directions link!
+    assert.equal(onsiteSurau.distanceFromOutletMeters, null);
+    assert.equal(onsiteSurau.directionsUrl, null);
+    assert.equal(
+      computeOutletToFacilityDistanceMeters(fixtureCard.outlet, onsiteSurau.facility),
+      null
+    );
+    assert.equal(buildFacilityDirectionsUrl(onsiteSurau.facility), null);
+
+    const nearbySurau = summary.items.find((i) => i.facility.type === "nearby_surau")!;
+    assert.equal(nearbySurau.isOnsite, false);
+    assert.equal(nearbySurau.provenance, "independently_verified");
+    assert.ok(
+      nearbySurau.distanceFromOutletMeters !== null &&
+        nearbySurau.distanceFromOutletMeters > 200 &&
+        nearbySurau.distanceFromOutletMeters < 240
+    );
+    assert.ok(nearbySurau.directionsUrl?.includes("destination=1.8568%2C102.9325"));
+    assert.equal(nearbySurau.directionsUrl?.includes("origin="), false);
+
+    // Factual descriptions across EN / BM / ZH never infer halal or ownership
+    for (const locale of ["en", "bm", "zh"] as const) {
+      const desc = describeFacilityFactually(nearbySurau, locale);
+      assert.ok(desc.includes("Masjid Jamek Dato' Bentara Luar"));
+      assert.equal(/halal|muslim-owned/i.test(desc), false);
+    }
+  });
+
+  it("filters published outlets strictly by explicit yes accessibility assertions and disclosed facilities without matching unknown/no", () => {
+    const cardVerifiedAccessible = makeFixtureCard({
+      outletId: "out_acc_yes",
+      merchantId: "m_acc_yes",
+      townId: "batu_pahat",
+      coords: { latitude: 1.8548, longitude: 102.9325 },
+      accessibility: {
+        wheelchair_accessible_entrance: {
+          status: "yes",
+          source: "independently_verified",
+          last_verified_at: "2026-12-03T01:00:00Z",
+        },
+        step_free_access: {
+          status: "yes",
+          source: "merchant_declared",
+          last_verified_at: "2026-12-02T01:00:00Z",
+        },
+        family_friendly_facilities: {
+          status: "yes",
+          source: "merchant_declared",
+          last_verified_at: null,
+        },
+      },
+      nearbyFacilities: [
+        {
+          type: "onsite_surau",
+          name: "Surau Kedai",
+          coordinates: null,
+          source: "merchant_declared",
+          last_verified_at: null,
+        },
+        {
+          type: "public_parking",
+          name: "Jalan Rahmat Parking",
+          coordinates: null,
+          source: "independently_verified",
+          last_verified_at: null,
+        },
+      ],
+    });
+
+    const cardExplicitNoAndUnknown = makeFixtureCard({
+      outletId: "out_acc_no",
+      merchantId: "m_acc_no",
+      townId: "batu_pahat",
+      accessibility: {
+        wheelchair_accessible_entrance: {
+          status: "no",
+          source: "merchant_declared",
+          last_verified_at: "2026-12-01T00:00:00Z",
+        },
+        step_free_access: {
+          status: "unknown",
+          source: null,
+          last_verified_at: null,
+        },
+      },
+      nearbyFacilities: [],
+    });
+
+    const cardUnpublished = makeFixtureCard({
+      outletId: "out_unpublished",
+      merchantId: "m_unpublished",
+      townId: "batu_pahat",
+      isActive: false,
+      accessibility: {
+        wheelchair_accessible_entrance: {
+          status: "yes",
+          source: "independently_verified",
+          last_verified_at: null,
+        },
+      },
+      nearbyFacilities: [
+        {
+          type: "nearby_surau",
+          name: "Surau Taman",
+          coordinates: null,
+          source: "merchant_declared",
+          last_verified_at: null,
+        },
+      ],
+    });
+
+    const cardOtherTown = makeFixtureCard({
+      outletId: "out_other_town_fac",
+      merchantId: "m_other_town_fac",
+      townId: "muar",
+      accessibility: {
+        wheelchair_accessible_entrance: {
+          status: "yes",
+          source: "independently_verified",
+          last_verified_at: null,
+        },
+      },
+      nearbyFacilities: [
+        {
+          type: "nearby_surau",
+          name: "Masjid Muar",
+          coordinates: null,
+          source: "independently_verified",
+          last_verified_at: null,
+        },
+      ],
+    });
+
+    const allCards = [
+      cardVerifiedAccessible,
+      cardExplicitNoAndUnknown,
+      cardUnpublished,
+      cardOtherTown,
+    ];
+
+    // Combined surau + wheelchair_accessible_entrance + step_free_access + town filter
+    const combinedFilter = buildFilterFromExploreChipIds([
+      "surau",
+      "parking",
+      "wheelchair_accessible_entrance",
+      "step_free_access",
+    ]);
+    const matched = filterMerchantCardsByAccessibilityAndFacilities(allCards, {
+      ...combinedFilter,
+      townId: "batu_pahat",
+      publishedOnly: true,
+    });
+
+    assert.equal(matched.length, 1);
+    assert.equal(matched[0].card.outlet.id, "out_acc_yes");
+    // Evidence provenance preserved distinctly per matched criterion
+    const wcEv = matched[0].matchedEvidence.find((e) => e.key === "wheelchair_accessible_entrance");
+    const surauEv = matched[0].matchedEvidence.find((e) => e.key === "onsite_surau");
+    assert.equal(wcEv?.source, "independently_verified");
+    assert.equal(surauEv?.source, "merchant_declared");
+
+    // Positive filter for accessible_toilet (unknown on all fixtures) -> 0 matches!
+    const toiletMatches = filterMerchantCardsByAccessibilityAndFacilities(allCards, {
+      ...buildFilterFromExploreChipIds(["accessible_toilet"]),
+      townId: "batu_pahat",
+    });
+    assert.equal(toiletMatches.length, 0);
+  });
+
+  it("replaces removed or updated nearby_facilities on catalog_version refresh and verifies EN/BM/ZH copy & UI hooks", async () => {
+    const cache = new CatalogSnapshotCache();
+    const t0 = 1_777_000_000_000;
+
+    const initialCard = makeFixtureCard({
+      outletId: "out_fac_sync",
+      merchantId: "m_fac_sync",
+      nearbyFacilities: [
+        {
+          type: "onsite_surau",
+          name: "Old Surau",
+          coordinates: null,
+          source: "merchant_declared",
+          last_verified_at: "2026-12-01T00:00:00Z",
+        },
+      ],
+    });
+    assert.equal(initialCard.outlet.nearby_facilities?.length, 1);
+
+    // Upstream removes facilities on v2 -> merged outlet MUST have empty nearby_facilities immediately
+    const syncRes = await cache.syncCatalog(
+      "m_fac_sync",
+      "out_fac_sync",
+      async () => ({
+        status: 200,
+        catalog_version: "cat_loc03_v2",
+        etag: '"loc03-v2"',
+        items: [],
+        next_cursor: null,
+        nearby_facilities: normalizeOutletNearbyFacilities([]),
+      }),
+      { nowMs: t0 }
+    );
+    assert.equal(syncRes.status, "updated");
+    if (syncRes.status === "updated") {
+      const merged = mergeOutletWithCatalogSnapshot(initialCard.outlet, syncRes.snapshot);
+      assert.deepEqual(merged.nearby_facilities, []);
+      assert.equal(summarizeOutletNearbyFacilities(merged).hasAnyDisclosed, false);
+    }
+
+    // EN / BM / ZH copy completeness for all 5 facility types & all 10 Explore filter chips
+    for (const locale of ["en", "bm", "zh"] as const) {
+      const loc = DICTIONARIES[locale].location;
+      assert.ok(loc.facilitiesSectionTitle.length > 0);
+      assert.ok(loc.facilitiesNoneDisclosed.length > 0);
+      assert.ok(loc.facilitiesDisclaimer.length > 0);
+      assert.ok(loc.onsiteBadge.length > 0);
+      assert.ok(loc.nearbyBadge.length > 0);
+      assert.ok(loc.noFacilityMatchesTitle.length > 0);
+      assert.ok(loc.noFacilityMatchesBody.length > 0);
+      for (const facType of OUTLET_NEARBY_FACILITY_TYPES) {
+        assert.ok(loc.facilityTypes[facType].length > 0);
+      }
+      for (const chipId of EXPLORE_FACILITY_FILTER_CHIP_IDS) {
+        assert.ok(loc.filterChips[chipId].length > 0);
+      }
+    }
+
+    // Structural UI & guardrail verification
+    const outletSrc = fs.readFileSync(path.join(process.cwd(), "src/components/OutletCatalogClient.tsx"), "utf8");
+    const exploreSrc = fs.readFileSync(path.join(process.cwd(), "src/components/ExploreClient.tsx"), "utf8");
+    const shopCardSrc = fs.readFileSync(path.join(process.cwd(), "src/components/ShopCard.tsx"), "utf8");
+    assert.ok(outletSrc.includes('data-testid="outlet-nearby-facilities"'));
+    assert.ok(exploreSrc.includes('data-testid="explore-facility-filters-toggle"'));
+    assert.ok(exploreSrc.includes('data-testid="explore-facility-filters-panel"'));
+    assert.ok(shopCardSrc.includes('data-testid="shop-card-facility-evidence"'));
+    assert.equal(PRIMARY_NAV_ITEMS.length, 5);
   });
 });

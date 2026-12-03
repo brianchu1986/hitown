@@ -4,9 +4,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import {
+  Accessibility,
   AlertCircle,
   ArrowRight,
   Bike,
+  ChevronDown,
+  ChevronUp,
   Compass,
   Loader2,
   LocateFixed,
@@ -32,8 +35,12 @@ import { TownStatusCard } from "@/components/TownStatusCard";
 import { useCatalogFreshness } from "@/components/useCatalogFreshness";
 import { pickLocalized } from "@/lib/i18n";
 import {
+  buildFilterFromExploreChipIds,
   evaluateSessionGpsQuality,
+  EXPLORE_FACILITY_FILTER_CHIP_IDS,
+  filterMerchantCardsByAccessibilityAndFacilities,
   rankMerchantCardsByDistance,
+  type ExploreFacilityFilterChipId,
 } from "@/lib/location";
 import {
   isEventsCategoryId,
@@ -135,6 +142,10 @@ export function ExploreClient({
     );
   });
   const [fulfillment, setFulfillment] = useState<FulfillmentMode | "all">("all");
+  const [selectedFacilityChips, setSelectedFacilityChips] = useState<ExploreFacilityFilterChipId[]>(
+    []
+  );
+  const [facilityFiltersOpen, setFacilityFiltersOpen] = useState(false);
   const [query, setQuery] = useState<string>(searchParams.get("q") || "");
   const [debouncedQuery, setDebouncedQuery] = useState<string>(searchParams.get("q") || "");
 
@@ -323,17 +334,63 @@ export function ExploreClient({
     [sessionLocation, gpsCheckNowMs]
   );
 
+  const toggleFacilityChip = useCallback((chipId: ExploreFacilityFilterChipId) => {
+    setSelectedFacilityChips((prev) =>
+      prev.includes(chipId) ? prev.filter((id) => id !== chipId) : [...prev, chipId]
+    );
+  }, []);
+
+  const filteredMerchantResults = useMemo(() => {
+    if (selectedFacilityChips.length === 0) {
+      return merchantCards.map((card) => ({ card, matchedEvidence: [] }));
+    }
+    return filterMerchantCardsByAccessibilityAndFacilities(merchantCards, {
+      ...buildFilterFromExploreChipIds(selectedFacilityChips),
+      townId: normalizedTownId,
+      publishedOnly: true,
+    });
+  }, [merchantCards, selectedFacilityChips, normalizedTownId]);
+
+  const filteredMerchantCards = useMemo(
+    () => filteredMerchantResults.map((r) => r.card),
+    [filteredMerchantResults]
+  );
+
+  const matchedEvidenceByOutletId = useMemo(() => {
+    const map = new Map<string, Array<{ label: string; source: "merchant_declared" | "independently_verified" | null }>>();
+    for (const item of filteredMerchantResults) {
+      if (item.matchedEvidence.length === 0) continue;
+      map.set(
+        item.card.outlet.id,
+        item.matchedEvidence.map((ev) => ({
+          label:
+            ev.kind === "facility"
+              ? t.location.facilityTypes[ev.key as keyof typeof t.location.facilityTypes]
+              : t.location.accessibilityLabels[ev.key as keyof typeof t.location.accessibilityLabels],
+          source: ev.source,
+        }))
+      );
+    }
+    return map;
+  }, [filteredMerchantResults, t.location.accessibilityLabels, t.location.facilityTypes]);
+
+  const filteredProducts = useMemo(() => {
+    if (selectedFacilityChips.length === 0) return products;
+    const allowedOutlets = new Set(filteredMerchantCards.map((c) => c.outlet.id));
+    return products.filter((p) => allowedOutlets.has(p.outlet_id));
+  }, [products, selectedFacilityChips.length, filteredMerchantCards]);
+
   const nearbyRanking = useMemo(
     () =>
       rankMerchantCardsByDistance(
-        merchantCards,
+        filteredMerchantCards,
         sessionLocation.status === "granted" ? sessionLocation.coordinates : null,
         {
           townId: normalizedTownId,
           maxDistanceKm: discoveryMode === "nearby" ? maxRadiusKm : null,
         }
       ),
-    [merchantCards, sessionLocation.status, sessionLocation.coordinates, normalizedTownId, discoveryMode, maxRadiusKm]
+    [filteredMerchantCards, sessionLocation.status, sessionLocation.coordinates, normalizedTownId, discoveryMode, maxRadiusKm]
   );
 
   const distanceByOutletId = useMemo(() => {
@@ -362,20 +419,26 @@ export function ExploreClient({
   const resetFilters = () => {
     setSelectedCategory("all");
     setFulfillment("all");
+    setSelectedFacilityChips([]);
     setQuery("");
     setDebouncedQuery("");
     setMaxRadiusKm(null);
   };
 
+  const hasFacilityFilters = selectedFacilityChips.length > 0;
   const hasActiveFilters =
     selectedCategory !== "all" ||
     fulfillment !== "all" ||
+    hasFacilityFilters ||
     query.trim().length > 0 ||
     (discoveryMode === "nearby" && maxRadiusKm !== null);
 
   const activeCount = useMemo(
-    () => (discoveryMode === "discover" && viewMode === "products" ? products.length : merchantCards.length),
-    [discoveryMode, viewMode, products.length, merchantCards.length]
+    () =>
+      discoveryMode === "discover" && viewMode === "products"
+        ? filteredProducts.length
+        : filteredMerchantCards.length,
+    [discoveryMode, viewMode, filteredProducts.length, filteredMerchantCards.length]
   );
 
   const isInitialLoading = fetchState === "initial_loading";
@@ -682,7 +745,7 @@ export function ExploreClient({
                     }`}
                   >
                     <Utensils className="h-3.5 w-3.5" />
-                    {t.explore.productsTab} ({products.length})
+                    {t.explore.productsTab} ({filteredProducts.length})
                   </button>
                   <button
                     type="button"
@@ -692,7 +755,7 @@ export function ExploreClient({
                     }`}
                   >
                     <Store className="h-3.5 w-3.5" />
-                    {t.explore.shopsTab} ({merchantCards.length})
+                    {t.explore.shopsTab} ({filteredMerchantCards.length})
                   </button>
                 </div>
               )}
@@ -770,7 +833,78 @@ export function ExploreClient({
                   </button>
                 );
               })}
+
+              {/* Compact HT-LOC03 Facilities & Accessibility Filter Drawer Toggle */}
+              <button
+                type="button"
+                aria-expanded={facilityFiltersOpen}
+                data-testid="explore-facility-filters-toggle"
+                onClick={() => setFacilityFiltersOpen((prev) => !prev)}
+                className={`inline-flex min-h-[36px] shrink-0 whitespace-nowrap items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-extrabold border transition-all ${
+                  hasFacilityFilters
+                    ? "bg-[#003D2B] text-white border-[#003D2B]"
+                    : "bg-white text-[#003D2B] border-[#003D2B]/15 hover:border-[#FF6500]"
+                }`}
+              >
+                <Accessibility className={`h-3.5 w-3.5 ${hasFacilityFilters ? "text-[#FFC400]" : "text-[#FF6500]"}`} />
+                <span>{t.location.filtersToggleLabel}</span>
+                {hasFacilityFilters && (
+                  <span className="rounded-full bg-[#FFC400] px-1.5 py-0.2 text-[10px] font-extrabold text-[#003D2B]">
+                    {selectedFacilityChips.length}
+                  </span>
+                )}
+                {facilityFiltersOpen ? (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                )}
+              </button>
             </div>
+
+            {/* Expandable HT-LOC03 Facility & Accessibility Filter Chips */}
+            {(facilityFiltersOpen || hasFacilityFilters) && (
+              <div
+                data-testid="explore-facility-filters-panel"
+                className="rounded-3xl bg-white p-3.5 border border-[#003D2B]/10 shadow-xs space-y-2.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-extrabold uppercase tracking-wider text-[#003D2B] flex items-center gap-1.5">
+                    <Accessibility className="h-3.5 w-3.5 text-[#FF6500]" />
+                    {t.location.filtersToggleLabel}
+                  </span>
+                  {hasFacilityFilters && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedFacilityChips([])}
+                      className="text-[11px] font-extrabold text-[#FF6500] hover:underline"
+                    >
+                      {t.location.clearFacilityFilters}
+                    </button>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {EXPLORE_FACILITY_FILTER_CHIP_IDS.map((chipId) => {
+                    const active = selectedFacilityChips.includes(chipId);
+                    return (
+                      <button
+                        key={chipId}
+                        type="button"
+                        aria-pressed={active}
+                        data-testid={`facility-chip-${chipId}`}
+                        onClick={() => toggleFacilityChip(chipId)}
+                        className={`inline-flex min-h-[34px] items-center rounded-full px-3 py-1 text-xs font-bold border transition-all ${
+                          active
+                            ? "bg-[#003D2B] text-white border-[#003D2B]"
+                            : "bg-[#FFF7E8] text-[#003D2B] border-[#003D2B]/12 hover:border-[#FF6500]"
+                        }`}
+                      >
+                        {t.location.filterChips[chipId]}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {/* Non-blocking error notice if cached results are still displayed */}
             {(fetchState === "network_error" || fetchState === "unavailable") && activeCount > 0 && (
@@ -842,16 +976,33 @@ export function ExploreClient({
                 {hasActiveFilters ? (
                   <>
                     <h3 className="text-base font-extrabold text-[#003D2B]">
-                      {t.explore.noResultsTitle}
+                      {hasFacilityFilters && merchantCards.length > 0
+                        ? t.location.noFacilityMatchesTitle
+                        : t.explore.noResultsTitle}
                     </h3>
-                    <p className="text-xs text-[#667085]">{t.explore.noResultsBody}</p>
-                    <button
-                      type="button"
-                      onClick={resetFilters}
-                      className="mt-2 rounded-2xl px-4 py-2.5 text-xs font-extrabold btn-tactile-orange"
-                    >
-                      {t.explore.resetFilters}
-                    </button>
+                    <p className="text-xs text-[#667085] leading-relaxed">
+                      {hasFacilityFilters && merchantCards.length > 0
+                        ? t.location.noFacilityMatchesBody
+                        : t.explore.noResultsBody}
+                    </p>
+                    <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
+                      {hasFacilityFilters && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedFacilityChips([])}
+                          className="rounded-2xl border border-[#003D2B]/15 bg-[#FFF7E8] px-4 py-2.5 text-xs font-extrabold text-[#003D2B]"
+                        >
+                          {t.location.clearFacilityFilters}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={resetFilters}
+                        className="rounded-2xl px-4 py-2.5 text-xs font-extrabold btn-tactile-orange"
+                      >
+                        {t.explore.resetFilters}
+                      </button>
+                    </div>
                   </>
                 ) : (
                   <>
@@ -893,6 +1044,7 @@ export function ExploreClient({
                         key={item.card.outlet.id}
                         card={item.card}
                         distanceMeters={item.distanceMeters}
+                        matchedEvidence={matchedEvidenceByOutletId.get(item.card.outlet.id)}
                       />
                     ))}
                   </div>
@@ -931,6 +1083,7 @@ export function ExploreClient({
                           key={card.outlet.id}
                           card={card}
                           showUnknownDistance
+                          matchedEvidence={matchedEvidenceByOutletId.get(card.outlet.id)}
                         />
                       ))}
                     </div>
@@ -939,7 +1092,7 @@ export function ExploreClient({
               </div>
             ) : viewMode === "products" && discoveryMode === "discover" ? (
               <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-3.5">
-                {products.map((product) => (
+                {filteredProducts.map((product) => (
                   <ProductCard
                     key={product.id}
                     product={product}
@@ -949,11 +1102,12 @@ export function ExploreClient({
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
-                {merchantCards.map((card) => (
+                {filteredMerchantCards.map((card) => (
                   <ShopCard
                     key={card.outlet.id}
                     card={card}
                     distanceMeters={distanceByOutletId.get(card.outlet.id) ?? null}
+                    matchedEvidence={matchedEvidenceByOutletId.get(card.outlet.id)}
                   />
                 ))}
               </div>

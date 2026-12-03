@@ -1,3 +1,4 @@
+import type { ExploreFacilityFilterChipId } from "@/lib/location";
 import type { DiscoveryMilestoneId } from "@/lib/personalization";
 import type {
   DeliveryState,
@@ -9,6 +10,7 @@ import type {
   MerchantInquiryStatus,
   NiagaErrorCode,
   OutletAccessibilityKey,
+  OutletNearbyFacilityType,
 } from "@/types/hitown";
 
 export const PRIVACY_NOTICE_VERSION = "2026-11-v1";
@@ -718,6 +720,20 @@ export interface Dictionary {
     accessibilityNoneDisclosed: string;
     accessibilityUndisclosedToggle: (count: number) => string;
     accessibilityLabels: Record<OutletAccessibilityKey, string>;
+    facilitiesSectionTitle: string;
+    facilitiesNoneDisclosed: string;
+    facilitiesDisclaimer: string;
+    onsiteBadge: string;
+    nearbyBadge: string;
+    distanceFromOutlet: (compactDist: string) => string;
+    facilityDirectionsCta: string;
+    facilityDirectionsUnavailable: string;
+    facilityTypes: Record<OutletNearbyFacilityType, string>;
+    filtersToggleLabel: string;
+    clearFacilityFilters: string;
+    noFacilityMatchesTitle: string;
+    noFacilityMatchesBody: string;
+    filterChips: Record<ExploreFacilityFilterChipId, string>;
   };
   deliveryStates: Record<DeliveryState, { label: string; description: string }>;
   merchantStatuses: Record<MerchantInquiryStatus, { label: string; description: string }>;
@@ -1754,6 +1770,40 @@ const en: Dictionary = {
       family_friendly_facilities: "Family-friendly facilities",
       baby_changing_facilities: "Baby changing facilities",
     },
+    facilitiesSectionTitle: "Nearby Facilities",
+    facilitiesNoneDisclosed:
+      "Onsite or nearby facility details have not been provided for this outlet yet.",
+    facilitiesDisclaimer:
+      "Facility details come from merchant declarations or independent checks and may change. Surau information does not indicate halal certification or business ownership.",
+    onsiteBadge: "Onsite",
+    nearbyBadge: "Nearby",
+    distanceFromOutlet: (compactDist) => `${compactDist} from outlet`,
+    facilityDirectionsCta: "Directions",
+    facilityDirectionsUnavailable: "Map pin not provided",
+    facilityTypes: {
+      onsite_surau: "Onsite surau",
+      nearby_surau: "Nearby surau",
+      public_parking: "Public parking",
+      accessible_parking: "Accessible parking",
+      nearby_public_toilets: "Nearby public toilets",
+    },
+    filtersToggleLabel: "Facilities & accessibility",
+    clearFacilityFilters: "Clear facility filters",
+    noFacilityMatchesTitle: "No outlets match these facility or accessibility filters",
+    noFacilityMatchesBody:
+      "Only outlets with explicitly disclosed details are shown for these filters. Try clearing one or more filters to see all shops in this town.",
+    filterChips: {
+      surau: "Surau (onsite / nearby)",
+      parking: "Parking info",
+      nearby_public_toilets: "Nearby public toilets",
+      wheelchair_accessible_entrance: "Wheelchair entrance",
+      step_free_access: "Step-free access",
+      accessible_toilet: "Accessible toilet",
+      oku_parking: "OKU parking",
+      family_friendly_facilities: "Family-friendly",
+      baby_changing_facilities: "Baby changing",
+      wheelchair_accessible_seating: "Wheelchair seating",
+    },
   },
 };
 
@@ -2786,6 +2836,40 @@ const bm: Dictionary = {
       family_friendly_facilities: "Kemudahan mesra keluarga",
       baby_changing_facilities: "Kemudahan tukar lampin bayi",
     },
+    facilitiesSectionTitle: "Kemudahan Berdekatan",
+    facilitiesNoneDisclosed:
+      "Maklumat kemudahan di premis atau berdekatan belum disediakan untuk cawangan ini.",
+    facilitiesDisclaimer:
+      "Butiran kemudahan adalah daripada pengisytiharan peniaga atau semakan bebas dan boleh berubah. Maklumat surau tidak menandakan pensijilan halal atau pemilikan perniagaan.",
+    onsiteBadge: "Di premis",
+    nearbyBadge: "Berdekatan",
+    distanceFromOutlet: (compactDist) => `${compactDist} dari cawangan`,
+    facilityDirectionsCta: "Arah",
+    facilityDirectionsUnavailable: "Pin peta belum disediakan",
+    facilityTypes: {
+      onsite_surau: "Surau di premis",
+      nearby_surau: "Surau berdekatan",
+      public_parking: "Parkir awam",
+      accessible_parking: "Parkir OKU",
+      nearby_public_toilets: "Tandas awam berdekatan",
+    },
+    filtersToggleLabel: "Kemudahan & kebolehcapaian",
+    clearFacilityFilters: "Kosongkan penapis kemudahan",
+    noFacilityMatchesTitle: "Tiada cawangan sepadan dengan penapis kemudahan ini",
+    noFacilityMatchesBody:
+      "Hanya cawangan dengan maklumat yang diisytiharkan secara jelas dipaparkan. Cuba kosongkan satu atau lebih penapis untuk melihat semua kedai di bandar ini.",
+    filterChips: {
+      surau: "Surau (di premis / berdekatan)",
+      parking: "Maklumat parkir",
+      nearby_public_toilets: "Tandas awam berdekatan",
+      wheelchair_accessible_entrance: "Laluan kerusi roda",
+      step_free_access: "Akses tanpa tangga",
+      accessible_toilet: "Tandas OKU",
+      oku_parking: "Parkir OKU",
+      family_friendly_facilities: "Mesra keluarga",
+      baby_changing_facilities: "Tukar lampin bayi",
+      wheelchair_accessible_seating: "Tempat duduk kerusi roda",
+    },
   },
 };
 
@@ -3761,6 +3845,39 @@ const zh: Dictionary = {
       oku_parking: "残障人士（OKU）停车位",
       family_friendly_facilities: "家庭友好设施",
       baby_changing_facilities: "母婴护理台",
+    },
+    facilitiesSectionTitle: "附近设施",
+    facilitiesNoneDisclosed: "该门店暂未提供店内或附近设施信息。",
+    facilitiesDisclaimer:
+      "设施信息来自商家申报或独立核实，实际情况可能变动。祈祷室信息不代表清真认证或商家归属。",
+    onsiteBadge: "店内",
+    nearbyBadge: "附近",
+    distanceFromOutlet: (compactDist) => `距门店${compactDist}`,
+    facilityDirectionsCta: "导航",
+    facilityDirectionsUnavailable: "暂未提供地图坐标",
+    facilityTypes: {
+      onsite_surau: "店内祈祷室",
+      nearby_surau: "附近祈祷室",
+      public_parking: "公共停车位",
+      accessible_parking: "无障碍停车位",
+      nearby_public_toilets: "附近公共洗手间",
+    },
+    filtersToggleLabel: "设施与无障碍",
+    clearFacilityFilters: "清除设施筛选",
+    noFacilityMatchesTitle: "暂无符合所选设施或无障碍条件的门店",
+    noFacilityMatchesBody:
+      "筛选仅显示已明确披露相关信息的门店。请尝试减少筛选条件以查看本镇所有商家。",
+    filterChips: {
+      surau: "祈祷室（店内/附近）",
+      parking: "停车位信息",
+      nearby_public_toilets: "附近公共洗手间",
+      wheelchair_accessible_entrance: "轮椅入口",
+      step_free_access: "无台阶通道",
+      accessible_toilet: "无障碍洗手间",
+      oku_parking: "OKU 停车位",
+      family_friendly_facilities: "家庭友好",
+      baby_changing_facilities: "母婴护理台",
+      wheelchair_accessible_seating: "轮椅座位",
     },
   },
 };

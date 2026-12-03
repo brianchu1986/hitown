@@ -2,7 +2,7 @@
 
 import React from "react";
 import Link from "next/link";
-import { Bike, Clock, LocateFixed, MapPin, ShoppingBag, ChevronRight } from "lucide-react";
+import { Bike, Clock, LocateFixed, MapPin, ShieldCheck, ShoppingBag, ChevronRight } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
 import { CategoryIcon } from "@/components/CategoryIcon";
 import { MerchantCoverImage } from "@/components/OptimizedProductImage";
@@ -10,18 +10,20 @@ import { SaveButton } from "@/components/SaveButton";
 import { hasDistinctOutletName } from "@/lib/catalog-freshness";
 import { formatMYR, pickLocalized } from "@/lib/i18n";
 import { formatCompactApproximateDistance } from "@/lib/location";
-import type { MerchantOutletCard } from "@/types/hitown";
+import type { MerchantOutletCard, OutletLocationSource } from "@/types/hitown";
 
 interface ShopCardProps {
   card: MerchantOutletCard;
   distanceMeters?: number | null;
   showUnknownDistance?: boolean;
+  matchedEvidence?: Array<{ label: string; source: OutletLocationSource }>;
 }
 
 export const ShopCard = React.memo(function ShopCard({
   card,
   distanceMeters,
   showUnknownDistance = false,
+  matchedEvidence,
 }: ShopCardProps) {
   const { locale, t, categories, isMerchantSaved, toggleFavouriteMerchant } = useApp();
   const { merchant, outlet } = card;
@@ -120,6 +122,30 @@ export const ShopCard = React.memo(function ShopCard({
           <p className="mt-1 line-clamp-1 text-xs text-[#667085]">
             {pickLocalized(merchant.tagline, locale)}
           </p>
+
+          {matchedEvidence && matchedEvidence.length > 0 && (
+            <div className="mt-1.5 flex flex-wrap gap-1" data-testid="shop-card-facility-evidence">
+              {matchedEvidence.slice(0, 3).map((ev, idx) => {
+                const prov =
+                  ev.source === "independently_verified"
+                    ? t.location.verificationIndependentlyVerified
+                    : ev.source === "merchant_declared"
+                    ? t.location.verificationMerchantDeclared
+                    : null;
+                return (
+                  <span
+                    key={`${ev.label}-${idx}`}
+                    className="inline-flex items-center gap-1 rounded-full bg-[#E8F3EC] border border-[#003D2B]/15 px-2 py-0.5 text-[10px] font-bold text-[#003D2B]"
+                  >
+                    <ShieldCheck className="h-2.5 w-2.5 text-[#FF6500] shrink-0" />
+                    <span className="truncate max-w-[180px]">
+                      {prov ? `${ev.label} · ${prov}` : ev.label}
+                    </span>
+                  </span>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         <div className="mt-2 flex items-center justify-between gap-2">

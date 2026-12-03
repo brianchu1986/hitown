@@ -6,10 +6,13 @@ import {
   Accessibility,
   ArrowLeft,
   Bike,
+  Building2,
+  Car,
   CheckCircle2,
   Clock,
   ExternalLink,
   Info,
+  Landmark,
   LocateFixed,
   MapPin,
   Navigation,
@@ -31,9 +34,11 @@ import {
   buildOutletDirectionsUrl,
   computeHaversineDistanceMeters,
   formatApproximateDistance,
+  formatCompactApproximateDistance,
   formatVerificationDateMYT,
   getOutletCoordinates,
   summarizeOutletAccessibility,
+  summarizeOutletNearbyFacilities,
 } from "@/lib/location";
 import type { Category, Merchant, Outlet, Product } from "@/types/hitown";
 
@@ -105,6 +110,10 @@ export function OutletCatalogClient({
   const accessibilitySummary = useMemo(
     () => summarizeOutletAccessibility(outlet.accessibility),
     [outlet.accessibility]
+  );
+  const facilitiesSummary = useMemo(
+    () => summarizeOutletNearbyFacilities(outlet),
+    [outlet]
   );
 
   const statusPill = outlet.is_open
@@ -444,6 +453,134 @@ export function OutletCatalogClient({
             </p>
           </section>
         </div>
+
+        {/* HT-LOC03 Compact Nearby Facilities Card */}
+        <section
+          aria-label={t.location.facilitiesSectionTitle}
+          data-testid="outlet-nearby-facilities"
+          className="rounded-3xl bg-white p-4 border border-[#003D2B]/10 shadow-xs space-y-3"
+        >
+          <h2 className="text-sm font-extrabold text-[#003D2B] flex items-center gap-1.5">
+            <Building2 className="h-4 w-4 text-[#FF6500]" />
+            <span>{t.location.facilitiesSectionTitle}</span>
+          </h2>
+
+          {facilitiesSummary.hasAnyDisclosed ? (
+            <ul className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              {facilitiesSummary.items.map((item) => {
+                const { facility } = item;
+                const verifiedDate = formatVerificationDateMYT(item.lastVerifiedAt, locale);
+                const provenanceLabel =
+                  item.provenance === "independently_verified"
+                    ? t.location.verificationIndependentlyVerified
+                    : item.provenance === "merchant_declared"
+                    ? t.location.verificationMerchantDeclared
+                    : null;
+                const distLabel =
+                  item.distanceFromOutletMeters !== null
+                    ? t.location.distanceFromOutlet(
+                        formatCompactApproximateDistance(item.distanceFromOutletMeters, locale)
+                      )
+                    : null;
+
+                const FacilityIcon =
+                  facility.type === "onsite_surau" || facility.type === "nearby_surau"
+                    ? Landmark
+                    : facility.type === "accessible_parking"
+                    ? Accessibility
+                    : facility.type === "public_parking"
+                    ? Car
+                    : MapPin;
+
+                return (
+                  <li
+                    key={facility.type}
+                    className="rounded-2xl bg-[#FFF7E8]/70 border border-[#003D2B]/10 p-3 space-y-2"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-start gap-2 min-w-0">
+                        <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-white border border-[#003D2B]/10 text-[#FF6500]">
+                          <FacilityIcon className="h-4 w-4" />
+                        </span>
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-xs font-extrabold text-[#003D2B]">
+                              {t.location.facilityTypes[facility.type]}
+                            </span>
+                            <span
+                              className={`rounded-full px-2 py-0.5 text-[10px] font-extrabold ${
+                                item.isOnsite
+                                  ? "bg-[#003D2B] text-[#FFC400]"
+                                  : "bg-[#E8F3EC] text-[#003D2B]"
+                              }`}
+                            >
+                              {item.isOnsite ? t.location.onsiteBadge : t.location.nearbyBadge}
+                            </span>
+                          </div>
+                          <p className="mt-0.5 text-xs font-semibold text-[#202520] break-words">
+                            {facility.name}
+                          </p>
+                        </div>
+                      </div>
+
+                      {item.directionsUrl ? (
+                        <a
+                          href={item.directionsUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-xl bg-[#003D2B] px-2.5 py-1 text-[11px] font-extrabold text-white hover:bg-[#004D36] transition-colors"
+                        >
+                          <Navigation className="h-3 w-3 text-[#FFC400]" />
+                          <span>{t.location.facilityDirectionsCta}</span>
+                          <ExternalLink className="h-2.5 w-2.5 opacity-80" />
+                        </a>
+                      ) : (
+                        <span className="shrink-0 text-[10px] font-semibold text-[#667085]">
+                          {t.location.facilityDirectionsUnavailable}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                      {distLabel && (
+                        <span
+                          title={t.location.approximateNote}
+                          className="inline-flex items-center gap-1 rounded-full bg-white border border-[#003D2B]/12 px-2 py-0.5 font-extrabold text-[#003D2B]"
+                        >
+                          <LocateFixed className="h-2.5 w-2.5 text-[#FF6500]" />
+                          <span>{distLabel}</span>
+                        </span>
+                      )}
+                      {provenanceLabel && (
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-bold border ${
+                            item.provenance === "independently_verified"
+                              ? "bg-[#E8F3EC] text-[#003D2B] border-[#003D2B]/20"
+                              : "bg-white text-[#667085] border-[#003D2B]/12"
+                          }`}
+                        >
+                          <ShieldCheck className="h-2.5 w-2.5 text-[#FF6500]" />
+                          <span>
+                            {provenanceLabel}
+                            {verifiedDate ? ` · ${verifiedDate}` : ""}
+                          </span>
+                        </span>
+                      )}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          ) : (
+            <p className="rounded-2xl bg-[#FFF7E8]/60 border border-[#003D2B]/8 px-3 py-2.5 text-xs font-medium text-[#667085]">
+              {t.location.facilitiesNoneDisclosed}
+            </p>
+          )}
+
+          <p className="text-[11px] text-[#667085] leading-relaxed">
+            {t.location.facilitiesDisclaimer}
+          </p>
+        </section>
 
         {/* Pre-order / Paused notice */}
         {!outlet.is_open && outlet.accepting_inquiries && (

@@ -609,3 +609,321 @@ export function evaluateSessionGpsQuality(
     nowMs - state.observedAtMs > GPS_STALE_THRESHOLD_MS;
   return { isLowAccuracy, isStale };
 }
+
+// ============================================================================
+// HT-LOC03 Reusable Nearby Facilities & Accessibility Discovery Helpers
+// Designed for direct UI use AND future HT-AI03 location/facility-aware discovery
+// (pure, side-effect-free, zero AI/GPS schema changes).
+// ============================================================================
+
+export type ExploreFacilityFilterChipId =
+  | "surau"
+  | "parking"
+  | "nearby_public_toilets"
+  | "wheelchair_accessible_entrance"
+  | "step_free_access"
+  | "accessible_toilet"
+  | "oku_parking"
+  | "family_friendly_facilities"
+  | "baby_changing_facilities"
+  | "wheelchair_accessible_seating";
+
+export const EXPLORE_FACILITY_FILTER_CHIP_IDS: readonly ExploreFacilityFilterChipId[] = [
+  "surau",
+  "parking",
+  "nearby_public_toilets",
+  "wheelchair_accessible_entrance",
+  "step_free_access",
+  "accessible_toilet",
+  "oku_parking",
+  "family_friendly_facilities",
+  "baby_changing_facilities",
+  "wheelchair_accessible_seating",
+] as const;
+
+export function isOnsiteFacilityType(type: OutletNearbyFacilityType): boolean {
+  return type === "onsite_surau";
+}
+
+/**
+ * Computes straight-line Haversine distance in meters from outlet coordinates
+ * to facility coordinates ONLY when both coordinate pairs are valid.
+ * Never substitutes outlet coordinates as facility coordinates or invents walking times.
+ */
+export function computeOutletToFacilityDistanceMeters(
+  outlet: Pick<Outlet, "location">,
+  facility: Pick<OutletNearbyFacility, "coordinates">
+): number | null {
+  const outletCoords = getOutletCoordinates(outlet);
+  const facilityCoords = validateCoordinates(facility.coordinates);
+  if (!outletCoords || !facilityCoords) return null;
+  return computeHaversineDistanceMeters(outletCoords, facilityCoords);
+}
+
+/**
+ * Builds a destination-only Google Maps directions URL for a facility ONLY when
+ * valid facility coordinates exist.
+ * PRIVACY & ACCURACY INVARIANTS:
+ * - NEVER substitutes outlet coordinates when facility coordinates are missing.
+ * - NEVER invents a facility street address.
+ * - NEVER attaches customer GPS coordinates as `origin`.
+ */
+export function buildFacilityDirectionsUrl(
+  facility: Pick<OutletNearbyFacility, "coordinates">
+): string | null {
+  const coords = validateCoordinates(facility.coordinates);
+  if (!coords) return null;
+  const dest = `${coords.latitude},${coords.longitude}`;
+  return `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(dest)}`;
+}
+
+export interface FacilityDisplayItem {
+  facility: OutletNearbyFacility;
+  isOnsite: boolean;
+  distanceFromOutletMeters: number | null;
+  directionsUrl: string | null;
+  provenance: OutletLocationSource;
+  lastVerifiedAt: string | null;
+}
+
+/**
+ * Summarizes an outlet's normalized `nearby_facilities` without over-merging distinct
+ * facilities by name alone. Empty `[]` means undisclosed (NOT proven absent).
+ */
+export function summarizeOutletNearbyFacilities(
+  outlet: Pick<Outlet, "location" | "nearby_facilities">
+): {
+  items: FacilityDisplayItem[];
+  hasAnyDisclosed: boolean;
+} {
+  const normalized = normalizeOutletNearbyFacilities(outlet.nearby_facilities);
+  const items: FacilityDisplayItem[] = normalized.map((facility) => ({
+    facility,
+    isOnsite: isOnsiteFacilityType(facility.type),
+    distanceFromOutletMeters: computeOutletToFacilityDistanceMeters(outlet, facility),
+    directionsUrl: buildFacilityDirectionsUrl(facility),
+    provenance: facility.source,
+    lastVerifiedAt: facility.last_verified_at,
+  }));
+
+  return {
+    items,
+    hasAnyDisclosed: items.length > 0,
+  };
+}
+
+const FACILITY_TYPE_FACTUAL_LABELS: Record<Locale, Record<OutletNearbyFacilityType, string>> = {
+  en: {
+    onsite_surau: "Onsite surau",
+    nearby_surau: "Nearby surau",
+    public_parking: "Public parking",
+    accessible_parking: "Accessible parking",
+    nearby_public_toilets: "Nearby public toilets",
+  },
+  bm: {
+    onsite_surau: "Surau di premis",
+    nearby_surau: "Surau berdekatan",
+    public_parking: "Parkir awam",
+    accessible_parking: "Parkir OKU",
+    nearby_public_toilets: "Tandas awam berdekatan",
+  },
+  zh: {
+    onsite_surau: "店内祈祷室",
+    nearby_surau: "附近祈祷室",
+    public_parking: "公共停车位",
+    accessible_parking: "无障碍停车位",
+    nearby_public_toilets: "附近公共洗手间",
+  },
+};
+
+function formatProvenanceShortLabel(source: OutletLocationSource, locale: Locale): string | null {
+  if (source === "independently_verified") {
+    return locale === "bm"
+      ? "Disahkan secara bebas"
+      : locale === "zh"
+      ? "独立核实"
+      : "Independently verified";
+  }
+  if (source === "merchant_declared") {
+    return locale === "bm"
+      ? "Diisytihar peniaga"
+      : locale === "zh"
+      ? "商家申报"
+      : "Merchant declared";
+  }
+  return null;
+}
+
+/**
+ * Produces a concise, strictly factual description for a facility item in EN / BM / ZH.
+ * Never fabricates dates, addresses, walking times, halal status, or ownership claims.
+ */
+export function describeFacilityFactually(item: FacilityDisplayItem, locale: Locale): string {
+  const typeLabel = FACILITY_TYPE_FACTUAL_LABELS[locale][item.facility.type];
+  const metaParts: string[] = [];
+
+  if (item.distanceFromOutletMeters !== null) {
+    metaParts.push(formatCompactApproximateDistance(item.distanceFromOutletMeters, locale));
+  }
+  const prov = formatProvenanceShortLabel(item.provenance, locale);
+  if (prov) {
+    metaParts.push(prov);
+  }
+  const verifiedDate = formatVerificationDateMYT(item.lastVerifiedAt, locale);
+  if (verifiedDate) {
+    metaParts.push(verifiedDate);
+  }
+
+  const base = `${typeLabel}: ${item.facility.name}`;
+  return metaParts.length > 0 ? `${base} (${metaParts.join(" · ")})` : base;
+}
+
+export interface OutletFacilityAccessibilityFilter {
+  /** All listed accessibility keys MUST have explicit `status === "yes"` (never matches `unknown`/`no`). */
+  requiredAccessibilityKeys?: readonly OutletAccessibilityKey[];
+  /** All listed facility types MUST be explicitly present in `outlet.nearby_facilities`. */
+  requiredFacilityTypes?: readonly OutletNearbyFacilityType[];
+  /** Each group requires at least one matching disclosed facility type (e.g. onsite_surau OR nearby_surau). */
+  anyFacilityGroups?: ReadonlyArray<readonly OutletNearbyFacilityType[]>;
+  /** Optional strict town boundary isolation. */
+  townId?: string;
+  /** Defaults to `true`: excludes inactive/unpublished outlets and merchants. */
+  publishedOnly?: boolean;
+}
+
+export interface MatchedOutletEvidence {
+  kind: "accessibility" | "facility";
+  key: OutletAccessibilityKey | OutletNearbyFacilityType;
+  facilityName?: string;
+  source: OutletLocationSource;
+  lastVerifiedAt: string | null;
+}
+
+export interface FilteredMerchantCardResult {
+  card: MerchantOutletCard;
+  matchedEvidence: MatchedOutletEvidence[];
+}
+
+export function buildFilterFromExploreChipIds(
+  chipIds: readonly ExploreFacilityFilterChipId[]
+): OutletFacilityAccessibilityFilter {
+  const requiredAccessibilityKeys: OutletAccessibilityKey[] = [];
+  const requiredFacilityTypes: OutletNearbyFacilityType[] = [];
+  const anyFacilityGroups: Array<readonly OutletNearbyFacilityType[]> = [];
+
+  for (const chip of chipIds) {
+    if (chip === "surau") {
+      anyFacilityGroups.push(["onsite_surau", "nearby_surau"]);
+    } else if (chip === "parking") {
+      anyFacilityGroups.push(["public_parking", "accessible_parking"]);
+    } else if (chip === "nearby_public_toilets") {
+      requiredFacilityTypes.push("nearby_public_toilets");
+    } else {
+      requiredAccessibilityKeys.push(chip);
+    }
+  }
+
+  return {
+    requiredAccessibilityKeys,
+    requiredFacilityTypes,
+    anyFacilityGroups,
+  };
+}
+
+/**
+ * Pure, deterministic filter for published outlets by explicit accessibility assertions
+ * (`status === "yes"`) and disclosed `nearby_facilities`, returning evidence provenance.
+ *
+ * Guardrails:
+ * - Never matches `unknown` or `no` on positive accessibility filters.
+ * - Never invents facilities when `nearby_facilities` is empty or omitted.
+ * - Respects published outlet eligibility (`is_active`) and optional `townId` scoping.
+ */
+export function filterMerchantCardsByAccessibilityAndFacilities(
+  cards: readonly MerchantOutletCard[],
+  filter: OutletFacilityAccessibilityFilter
+): FilteredMerchantCardResult[] {
+  const requiredAcc = filter.requiredAccessibilityKeys ?? [];
+  const requiredFacs = filter.requiredFacilityTypes ?? [];
+  const anyGroups = filter.anyFacilityGroups ?? [];
+  const targetTown = filter.townId ? normalizeTownId(filter.townId) : null;
+  const publishedOnly = filter.publishedOnly !== false;
+
+  const results: FilteredMerchantCardResult[] = [];
+
+  for (const card of cards) {
+    if (publishedOnly && (!card.outlet.is_active || !card.merchant.is_active)) {
+      continue;
+    }
+    if (targetTown && normalizeTownId(card.outlet.town_id) !== targetTown) {
+      continue;
+    }
+
+    const matchedEvidence: MatchedOutletEvidence[] = [];
+    let allMatched = true;
+
+    // 1. Explicit accessibility assertions (strictly status === "yes")
+    for (const accKey of requiredAcc) {
+      const assertion = card.outlet.accessibility?.[accKey];
+      if (!assertion || assertion.status !== "yes") {
+        allMatched = false;
+        break;
+      }
+      matchedEvidence.push({
+        kind: "accessibility",
+        key: accKey,
+        source: assertion.source,
+        lastVerifiedAt: assertion.last_verified_at,
+      });
+    }
+    if (!allMatched) continue;
+
+    const facilities = normalizeOutletNearbyFacilities(card.outlet.nearby_facilities);
+    const facilityByType = new Map(facilities.map((f) => [f.type, f]));
+
+    // 2. Exact required facility types
+    for (const facType of requiredFacs) {
+      const found = facilityByType.get(facType);
+      if (!found) {
+        allMatched = false;
+        break;
+      }
+      matchedEvidence.push({
+        kind: "facility",
+        key: found.type,
+        facilityName: found.name,
+        source: found.source,
+        lastVerifiedAt: found.last_verified_at,
+      });
+    }
+    if (!allMatched) continue;
+
+    // 3. Disjunctive facility groups (e.g. onsite_surau OR nearby_surau)
+    for (const group of anyGroups) {
+      let groupMatch: OutletNearbyFacility | null = null;
+      for (const candidateType of group) {
+        const found = facilityByType.get(candidateType);
+        if (found) {
+          groupMatch = found;
+          break;
+        }
+      }
+      if (!groupMatch) {
+        allMatched = false;
+        break;
+      }
+      matchedEvidence.push({
+        kind: "facility",
+        key: groupMatch.type,
+        facilityName: groupMatch.name,
+        source: groupMatch.source,
+        lastVerifiedAt: groupMatch.last_verified_at,
+      });
+    }
+    if (!allMatched) continue;
+
+    results.push({ card, matchedEvidence });
+  }
+
+  return results;
+}
