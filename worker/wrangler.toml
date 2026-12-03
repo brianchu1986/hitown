@@ -1,5 +1,7 @@
 name = "hitown-edge-gateway"
 main = "src/index.ts"
+# Version previews inherit the production bindings and would share their counters.
+preview_urls = false
 compatibility_date = "2025-03-01"
 compatibility_flags = ["nodejs_compat"]
 
@@ -17,6 +19,38 @@ OUTBOUND_KEY_ID = "hitown-production-20261128-v1"
 binding = "NONCE_STORE"
 id = "903620d3b4724b3793c63e2767050ba2"
 preview_id = "bffa0e6e848748ea91de188fe03da392"
+
+# Reserve these IDs for this production Worker. Separate preview Workers need their own IDs.
+# Discovery, marketplace config, and event routes use separate keys within the 60/min binding.
+[[ratelimits]]
+name = "PRE_AUTH_RATE_LIMIT"
+namespace_id = "1849734201"
+simple = { limit = 120, period = 60 }
+
+[[ratelimits]]
+name = "DISCOVERY_RATE_LIMIT"
+namespace_id = "1849734202"
+simple = { limit = 60, period = 60 }
+
+[[ratelimits]]
+name = "CATALOG_RATE_LIMIT"
+namespace_id = "1849734203"
+simple = { limit = 120, period = 60 }
+
+[[ratelimits]]
+name = "INQUIRY_CREATE_RATE_LIMIT"
+namespace_id = "1849734204"
+simple = { limit = 30, period = 60 }
+
+[[ratelimits]]
+name = "INQUIRY_OUTLET_RATE_LIMIT"
+namespace_id = "1849734205"
+simple = { limit = 10, period = 60 }
+
+[[ratelimits]]
+name = "INQUIRY_STATUS_RATE_LIMIT"
+namespace_id = "1849734206"
+simple = { limit = 120, period = 60 }
 
 # Secrets (NEVER commit real values; configure via `npx wrangler secret put <NAME>`):
 # - NIAGA_API_KEY

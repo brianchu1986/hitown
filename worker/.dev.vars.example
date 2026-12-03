@@ -1,5 +1,6 @@
 # Local Worker secrets only. Use a mock Niaga origin and development keys.
 # Store real production values using Wrangler instead of a file in the project.
+# Native rate limiters and NONCE_STORE are configured in wrangler.toml.
 NIAGA_API_KEY=
 NIAGA_SIGNING_KEY_HEX=
 HITOWN_GATEWAY_AUTH_TOKEN=

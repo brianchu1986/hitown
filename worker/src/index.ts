@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import {
   buildCanonicalString,
   constantTimeEqualString,
@@ -20,6 +21,12 @@ export interface Env {
   EXPECTED_NIAGA_KEY_ID?: string;
 
   NONCE_STORE: KVNamespace;
+  PRE_AUTH_RATE_LIMIT: RateLimit;
+  DISCOVERY_RATE_LIMIT: RateLimit;
+  CATALOG_RATE_LIMIT: RateLimit;
+  INQUIRY_CREATE_RATE_LIMIT: RateLimit;
+  INQUIRY_OUTLET_RATE_LIMIT: RateLimit;
+  INQUIRY_STATUS_RATE_LIMIT: RateLimit;
 
   NIAGA_API_KEY: string;
   NIAGA_SIGNING_KEY_HEX: string;
@@ -28,20 +35,13 @@ export interface Env {
   HITOWN_GATEWAY_AUTH_TOKEN?: string;
 }
 
-export const MAX_INQUIRY_BODY_BYTES = 32 * 1024; // 32 KiB
-export const MAX_WEBHOOK_BODY_BYTES = 4 * 1024; // 4 KiB
+const MAX_INQUIRY_BODY_BYTES = 32 * 1024; // 32 KiB
+const MAX_WEBHOOK_BODY_BYTES = 4 * 1024; // 4 KiB
 const DEFAULT_TOLERANCE_SECONDS = 300;
 const EVENT_DEDUP_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
 
-// Rate limit thresholds (per minute)
-export const RATE_LIMITS = {
-  preAuthPerSource: 120,
-  discoveryPerPrincipal: 60,
-  catalogPerPrincipal: 120,
-  inquiryCreatePerPrincipal: 30,
-  inquiryCreatePerOutlet: 10,
-  inquiryStatusPerPrincipal: 120,
-} as const;
+// Native rate limiting reports a decision without a reset time. Each window lasts 60 seconds.
+const RATE_LIMIT_RETRY_AFTER = "60";
 
 const MARKETPLACE_CONFIG_PATH = /^\/v1\/hitown\/marketplace-config$/;
 const EVENTS_PATH = /^\/v1\/hitown\/events$/;
@@ -120,67 +120,53 @@ function isJsonContentType(contentType: string | null): boolean {
 }
 
 function getSourceIdentifier(request: Request): string {
+  // Cloudflare sets CF-Connecting-IP on edge requests. A service binding can lack client metadata.
   const cfIp = request.headers.get("CF-Connecting-IP")?.trim();
-  if (cfIp) return cfIp;
-  const xff = request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim();
-  if (xff) return xff;
-  return "unknown";
+  return request.cf?.colo && cfIp && cfIp.length <= 45 && isIP(cfIp) ? cfIp : "unknown";
 }
 
-type RateLimitOutcome =
-  | { ok: true; remaining: number }
-  | { ok: false; status: 429; retryAfterSeconds: number }
-  | { ok: false; status: 503 };
+type PrincipalRateLimitBinding =
+  | "DISCOVERY_RATE_LIMIT"
+  | "CATALOG_RATE_LIMIT"
+  | "INQUIRY_CREATE_RATE_LIMIT"
+  | "INQUIRY_STATUS_RATE_LIMIT";
+type RateLimitBinding = PrincipalRateLimitBinding | "PRE_AUTH_RATE_LIMIT" | "INQUIRY_OUTLET_RATE_LIMIT";
+type RouteCategory = ProxyRouteConfig["kind"] | "webhook";
 
-/**
- * Fixed-minute window rate limiter backed by NONCE_STORE KV.
- * Fails closed with 503 if KV throws or is unavailable.
- */
 async function checkRateLimit(
-  kv: KVNamespace,
-  bucket: string,
-  limitPerMinute: number,
-  nowMs: number = Date.now()
-): Promise<RateLimitOutcome> {
-  const minuteBucket = Math.floor(nowMs / 60_000);
-  const secondsIntoMinute = Math.floor((nowMs % 60_000) / 1000);
-  const retryAfterSeconds = Math.max(1, 60 - secondsIntoMinute);
-  const key = `rl:${bucket}:${minuteBucket}`;
-
-  try {
-    const raw = await kv.get(key);
-    const current = raw ? Number.parseInt(raw, 10) : 0;
-    const safeCurrent = Number.isFinite(current) && current >= 0 ? current : 0;
-    if (safeCurrent >= limitPerMinute) {
-      return { ok: false, status: 429, retryAfterSeconds };
-    }
-    await kv.put(key, String(safeCurrent + 1), { expirationTtl: 120 });
-    return { ok: true, remaining: Math.max(0, limitPerMinute - safeCurrent - 1) };
-  } catch {
-    return { ok: false, status: 503 };
-  }
-}
-
-function rateLimitFailureResponse(
-  outcome: Exclude<RateLimitOutcome, { ok: true }>,
+  env: Env,
+  binding: RateLimitBinding,
+  key: string,
+  route: RouteCategory,
   requestId: string
-): Response {
-  if (outcome.status === 503) {
+): Promise<Response | null> {
+  try {
+    const { success } = await env[binding].limit({ key });
+    if (success === true) return null;
+    if (success !== false) throw new Error("Invalid rate-limit decision");
+  } catch {
+    console.error(JSON.stringify({
+      event: "rate_limit_binding_unavailable", route, binding, request_id: requestId,
+    }));
     return v11ErrorResponse(
       503,
       "TEMPORARILY_UNAVAILABLE",
       "Rate-limit storage is temporarily unavailable.",
-      {
-        retryable: true,
-        requestId,
-        headers: { "Retry-After": "30" },
-      }
+      { requestId, headers: { "Retry-After": "30" } }
     );
   }
+  console.warn(JSON.stringify({ event: "rate_limit_exceeded", route, binding, request_id: requestId }));
   return v11ErrorResponse(429, "RATE_LIMIT_EXCEEDED", "Rate limit exceeded. Please retry later.", {
-    retryable: true,
     requestId,
-    headers: { "Retry-After": String(outcome.retryAfterSeconds) },
+    headers: { "Retry-After": RATE_LIMIT_RETRY_AFTER },
+  });
+}
+
+function nonceStorageFailure(route: RouteCategory, requestId: string, message: string): Response {
+  console.error(JSON.stringify({ event: "nonce_storage_unavailable", route, request_id: requestId }));
+  return v11ErrorResponse(503, "TEMPORARILY_UNAVAILABLE", message, {
+    requestId,
+    headers: { "Retry-After": "30" },
   });
 }
 
@@ -290,7 +276,7 @@ interface ProxyRouteConfig {
   validateEventId?: string;
   requireIdempotencyKey: boolean;
   hasBody: boolean;
-  principalRateLimit: number;
+  principalRateLimit: PrincipalRateLimitBinding;
 }
 
 async function proxyToNiagaAI(
@@ -299,18 +285,14 @@ async function proxyToNiagaAI(
   config: ProxyRouteConfig,
   requestId: string
 ): Promise<Response> {
-  // 1. Pre-auth per-source rate limit (120/min)
-  const sourceLimit = await checkRateLimit(
-    env.NONCE_STORE,
-    `src:${getSourceIdentifier(request)}`,
-    RATE_LIMITS.preAuthPerSource
-  );
-  if (!sourceLimit.ok) {
-    return rateLimitFailureResponse(sourceLimit, requestId);
-  }
+  // Only a verified caller can use the gateway-client source bucket.
+  // This prevents public traffic from exhausting the PWA's shared service-binding bucket.
+  const authenticated = await verifyInternalCaller(request, env);
+  const sourceKey = `${authenticated ? "gateway" : "public"}:${getSourceIdentifier(request)}`;
+  const sourceFailure = await checkRateLimit(env, "PRE_AUTH_RATE_LIMIT", sourceKey, config.kind, requestId);
+  if (sourceFailure) return sourceFailure;
 
-  // 2. Internal caller auth check
-  if (!(await verifyInternalCaller(request, env))) {
+  if (!authenticated) {
     console.warn(JSON.stringify({ event: "gateway_auth_failed", route: config.kind, request_id: requestId }));
     return v11ErrorResponse(401, "UNAUTHORIZED", "Unauthorized gateway caller.", {
       retryable: false,
@@ -348,7 +330,7 @@ async function proxyToNiagaAI(
     );
   }
 
-  // 3. Validate raw query string (no bare ?, no duplicate decoded keys, no unsupported keys)
+  // Validate raw query string (no bare ?, no duplicate decoded keys, no unsupported keys)
   const queryCheck = extractAndValidateRawQuery(request.url, config.allowedQueryKeys);
   if (!queryCheck.ok) {
     return v11ErrorResponse(400, queryCheck.code, queryCheck.message, {
@@ -373,7 +355,12 @@ async function proxyToNiagaAI(
     }
   }
 
-  // 4. Optional inbound nonce replay check if caller supplies X-HiTown-Nonce on signed caller requests
+  // Apply the principal and route limit before allowing writes for optional caller nonces.
+  const principalFailure = await checkRateLimit(
+    env, config.principalRateLimit, `${outboundKeyId}:${config.kind}`, config.kind, requestId
+  );
+  if (principalFailure) return principalFailure;
+
   const callerNonce = request.headers.get("X-HiTown-Nonce");
   if (callerNonce !== null) {
     if (!isValidLowercaseUuidV4(callerNonce)) {
@@ -396,25 +383,11 @@ async function proxyToNiagaAI(
           requestId,
         });
       }
-      return v11ErrorResponse(503, "TEMPORARILY_UNAVAILABLE", "Nonce storage is unavailable.", {
-        retryable: true,
-        requestId,
-        headers: { "Retry-After": "30" },
-      });
+      return nonceStorageFailure(config.kind, requestId, "Nonce storage is unavailable.");
     }
   }
 
-  // 5. Per-principal rate limit
-  const principalLimit = await checkRateLimit(
-    env.NONCE_STORE,
-    `principal:${outboundKeyId}:${config.kind}`,
-    config.principalRateLimit
-  );
-  if (!principalLimit.ok) {
-    return rateLimitFailureResponse(principalLimit, requestId);
-  }
-
-  // 6. Content-Type, Idempotency-Key & Body size enforcement on inquiry creation
+  // Content-Type, Idempotency-Key & Body size enforcement on inquiry creation
   let idempotencyKey = "";
   let rawBodyBytes: Uint8Array = new Uint8Array(0);
 
@@ -452,31 +425,27 @@ async function proxyToNiagaAI(
     }
     rawBodyBytes = bodyRead.bytes;
 
-    // Enforce per-outlet inquiry create rate limit (10/min) without logging payload
+    let parsed: unknown;
     try {
-      const parsed: unknown = JSON.parse(new TextDecoder().decode(rawBodyBytes));
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        const outletId = (parsed as Record<string, unknown>).outlet_id;
-        if (typeof outletId === "string" && outletId.trim().length > 0) {
-          const outletLimit = await checkRateLimit(
-            env.NONCE_STORE,
-            `outlet:${outletId.trim()}`,
-            RATE_LIMITS.inquiryCreatePerOutlet
-          );
-          if (!outletLimit.ok) {
-            return rateLimitFailureResponse(outletLimit, requestId);
-          }
-        }
-      }
+      parsed = JSON.parse(new TextDecoder().decode(rawBodyBytes));
     } catch {
       return v11ErrorResponse(400, "INVALID_JSON", "Malformed JSON inquiry payload.", {
         retryable: false,
         requestId,
       });
     }
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const outletId = (parsed as Record<string, unknown>).outlet_id;
+      if (typeof outletId === "string" && outletId.trim()) {
+        // Preserve the existing trimmed outlet identity with a fixed-size binding key.
+        const key = await sha256Hex(new TextEncoder().encode(outletId.trim()));
+        const outletFailure = await checkRateLimit(env, "INQUIRY_OUTLET_RATE_LIMIT", key, config.kind, requestId);
+        if (outletFailure) return outletFailure;
+      }
+    }
   }
 
-  // 7. Build canonical v1.1 signature over exact path, raw query, and raw body bytes
+  // Build canonical v1.1 signature over exact path, raw query, and raw body bytes
   const url = new URL(request.url);
   const requestPath = url.pathname;
   const method = request.method.toUpperCase();
@@ -531,7 +500,7 @@ async function proxyToNiagaAI(
 
     console.info(
       JSON.stringify({
-        event: "niaga_proxy_completed",
+        event: upstreamRes.status >= 500 ? "upstream_unavailable" : "niaga_proxy_completed",
         route: config.kind,
         status: upstreamRes.status,
         request_id: requestId,
@@ -579,7 +548,7 @@ async function proxyToNiagaAI(
   } catch {
     console.error(
       JSON.stringify({
-        event: "niaga_proxy_network_error",
+        event: "upstream_unavailable",
         route: config.kind,
         request_id: requestId,
       })
@@ -600,15 +569,10 @@ async function handleNiagaWebhook(
   env: Env,
   requestId: string
 ): Promise<Response> {
-  // 1. Pre-auth per-source rate limit (120/min, fail-closed 503)
-  const sourceLimit = await checkRateLimit(
-    env.NONCE_STORE,
-    `src:${getSourceIdentifier(request)}`,
-    RATE_LIMITS.preAuthPerSource
+  const sourceFailure = await checkRateLimit(
+    env, "PRE_AUTH_RATE_LIMIT", `public:${getSourceIdentifier(request)}`, "webhook", requestId
   );
-  if (!sourceLimit.ok) {
-    return rateLimitFailureResponse(sourceLimit, requestId);
-  }
+  if (sourceFailure) return sourceFailure;
 
   if (!env.NIAGA_WEBHOOK_SECRET || !env.HITOWN_WEBHOOK_SYNC_URL || !env.HITOWN_INTERNAL_WEBHOOK_TOKEN) {
     console.error(JSON.stringify({ event: "webhook_misconfigured", request_id: requestId }));
@@ -743,11 +707,7 @@ async function handleNiagaWebhook(
         requestId,
       });
     }
-    return v11ErrorResponse(503, "TEMPORARILY_UNAVAILABLE", "Nonce storage is temporarily unavailable.", {
-      retryable: true,
-      requestId,
-      headers: { "Retry-After": "30" },
-    });
+    return nonceStorageFailure("webhook", requestId, "Nonce storage is temporarily unavailable.");
   }
 
   // 7. Parse payload & verify event_id === X-Event-Id
@@ -789,18 +749,14 @@ async function handleNiagaWebhook(
   try {
     const alreadyProcessed = await env.NONCE_STORE.get(eventDedupKey);
     if (alreadyProcessed !== null) {
-      console.info(JSON.stringify({ event: "webhook_deduplicated", event_id: payloadEventId, request_id: requestId }));
+      console.info(JSON.stringify({ event: "webhook_deduplicated", route: "webhook", request_id: requestId }));
       return new Response(null, {
         status: 204,
         headers: { "X-Request-Id": requestId, "Cache-Control": "no-store" },
       });
     }
   } catch {
-    return v11ErrorResponse(503, "TEMPORARILY_UNAVAILABLE", "Deduplication storage is unavailable.", {
-      retryable: true,
-      requestId,
-      headers: { "Retry-After": "30" },
-    });
+    return nonceStorageFailure("webhook", requestId, "Deduplication storage is unavailable.");
   }
 
   // 9. Forward verified raw bytes to the configured Hi!Town webhook sync endpoint.
@@ -818,8 +774,8 @@ async function handleNiagaWebhook(
     if (!forwardRes.ok) {
       console.error(
         JSON.stringify({
-          event: "webhook_forward_failed",
-          event_id: payloadEventId,
+          event: "upstream_unavailable",
+          route: "webhook",
           status: forwardRes.status,
           request_id: requestId,
         })
@@ -841,13 +797,16 @@ async function handleNiagaWebhook(
     try {
       await env.NONCE_STORE.put(eventDedupKey, "1", { expirationTtl: EVENT_DEDUP_TTL_SECONDS });
     } catch {
-      // Downstream already succeeded durably; do not fail webhook delivery
+      // Downstream already succeeded durably; do not fail webhook delivery.
+      console.error(JSON.stringify({
+        event: "nonce_storage_unavailable", route: "webhook", request_id: requestId,
+      }));
     }
 
     console.info(
       JSON.stringify({
         event: "webhook_forwarded",
-        event_id: payloadEventId,
+        route: "webhook",
         downstream_status: forwardRes.status,
         request_id: requestId,
       })
@@ -878,8 +837,8 @@ async function handleNiagaWebhook(
   } catch {
     console.error(
       JSON.stringify({
-        event: "webhook_forward_network_error",
-        event_id: payloadEventId,
+        event: "upstream_unavailable",
+        route: "webhook",
         request_id: requestId,
       })
     );
@@ -948,7 +907,7 @@ export default {
           allowedQueryKeys: ALLOWED_QUERY_MARKETPLACE_CONFIG,
           requireIdempotencyKey: false,
           hasBody: false,
-          principalRateLimit: RATE_LIMITS.discoveryPerPrincipal,
+          principalRateLimit: "DISCOVERY_RATE_LIMIT",
         },
         requestId
       );
@@ -971,7 +930,7 @@ export default {
           requireTownQuery: true,
           requireIdempotencyKey: false,
           hasBody: false,
-          principalRateLimit: RATE_LIMITS.discoveryPerPrincipal,
+          principalRateLimit: "DISCOVERY_RATE_LIMIT",
         },
         requestId
       );
@@ -995,7 +954,7 @@ export default {
           validateEventId: eventDetailMatch[1] || "",
           requireIdempotencyKey: false,
           hasBody: false,
-          principalRateLimit: RATE_LIMITS.discoveryPerPrincipal,
+          principalRateLimit: "DISCOVERY_RATE_LIMIT",
         },
         requestId
       );
@@ -1017,7 +976,7 @@ export default {
           allowedQueryKeys: ALLOWED_QUERY_DISCOVERY,
           requireIdempotencyKey: false,
           hasBody: false,
-          principalRateLimit: RATE_LIMITS.discoveryPerPrincipal,
+          principalRateLimit: "DISCOVERY_RATE_LIMIT",
         },
         requestId
       );
@@ -1039,7 +998,7 @@ export default {
           allowedQueryKeys: ALLOWED_QUERY_CATALOG,
           requireIdempotencyKey: false,
           hasBody: false,
-          principalRateLimit: RATE_LIMITS.catalogPerPrincipal,
+          principalRateLimit: "CATALOG_RATE_LIMIT",
         },
         requestId
       );
@@ -1061,7 +1020,7 @@ export default {
           allowedQueryKeys: ALLOWED_QUERY_NONE,
           requireIdempotencyKey: true,
           hasBody: true,
-          principalRateLimit: RATE_LIMITS.inquiryCreatePerPrincipal,
+          principalRateLimit: "INQUIRY_CREATE_RATE_LIMIT",
         },
         requestId
       );
@@ -1083,7 +1042,7 @@ export default {
           allowedQueryKeys: ALLOWED_QUERY_NONE,
           requireIdempotencyKey: false,
           hasBody: false,
-          principalRateLimit: RATE_LIMITS.inquiryStatusPerPrincipal,
+          principalRateLimit: "INQUIRY_STATUS_RATE_LIMIT",
         },
         requestId
       );

@@ -1,12 +1,7 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { describe, it, beforeEach, afterEach } from "node:test";
-import worker, {
-  MAX_INQUIRY_BODY_BYTES,
-  MAX_WEBHOOK_BODY_BYTES,
-  RATE_LIMITS,
-  type Env,
-} from "../src/index.ts";
+import worker, { type Env } from "../src/index.ts";
 import {
   buildCanonicalString,
   extractAndValidateRawQuery,
@@ -20,29 +15,67 @@ import {
 
 class MockKVNamespace {
   private store = new Map<string, string>();
-  public failNext = false;
+  public failReads = false;
+  public failWrites = false;
+  readonly reads: string[] = [];
+  readonly writes: string[] = [];
 
   async get(key: string): Promise<string | null> {
-    if (this.failNext) throw new Error("Simulated KV outage");
+    this.reads.push(key);
+    if (this.failReads) throw new Error("Simulated KV read outage");
     return this.store.has(key) ? this.store.get(key)! : null;
   }
 
   async put(key: string, value: string): Promise<void> {
-    if (this.failNext) throw new Error("Simulated KV outage");
+    this.writes.push(key);
+    if (this.failWrites) throw new Error("Simulated KV write outage");
     this.store.set(key, value);
   }
 
-  async delete(key: string): Promise<void> {
-    this.store.delete(key);
+}
+
+const MAX_INQUIRY_BODY_BYTES = 32 * 1024;
+const MAX_WEBHOOK_BODY_BYTES = 4 * 1024;
+
+const bindingThresholds = {
+  PRE_AUTH_RATE_LIMIT: 120,
+  DISCOVERY_RATE_LIMIT: 60,
+  CATALOG_RATE_LIMIT: 120,
+  INQUIRY_CREATE_RATE_LIMIT: 30,
+  INQUIRY_OUTLET_RATE_LIMIT: 10,
+  INQUIRY_STATUS_RATE_LIMIT: 120,
+} as const;
+
+class MockRateLimit implements RateLimit {
+  private readonly counters = new Map<string, number>();
+  readonly calls: string[] = [];
+  failure = false;
+
+  constructor(threshold: number) {
+    this.threshold = threshold;
+  }
+
+  private readonly threshold: number;
+
+  async limit({ key }: { key: string }): Promise<{ success: boolean }> {
+    this.calls.push(key);
+    if (this.failure) throw new Error("Simulated rate-limit outage");
+    const count = this.counters.get(key) ?? 0;
+    this.counters.set(key, count + 1);
+    return { success: count < this.threshold };
   }
 }
 
 const gatewayToken = "fixture-gateway-caller-token";
 const gatewayAuthHeader = { Authorization: "Bearer " + gatewayToken };
 
-function createTestEnv(): { env: Env; kv: MockKVNamespace } {
+function createTestEnv() {
   const kv = new MockKVNamespace();
+  const limits = Object.fromEntries(
+    Object.entries(bindingThresholds).map(([binding, threshold]) => [binding, new MockRateLimit(threshold)])
+  ) as Record<keyof typeof bindingThresholds, MockRateLimit>;
   const env: Env = {
+    ...limits,
     NIAGA_AI_BASE_URL: "https://niaga-mock.internal",
     HITOWN_WEBHOOK_SYNC_URL: "https://hitown-mock.internal/api/webhooks/niaga-ai/inquiry-status",
     TIMESTAMP_TOLERANCE_SECONDS: "300",
@@ -55,7 +88,7 @@ function createTestEnv(): { env: Env; kv: MockKVNamespace } {
     NIAGA_WEBHOOK_SECRET: "test-inbound-webhook-secret",
     HITOWN_INTERNAL_WEBHOOK_TOKEN: "test-internal-webhook-token",
   };
-  return { env, kv };
+  return { env, kv, limits };
 }
 
 function makeUuidV4(): string {
@@ -211,6 +244,144 @@ describe("hitown-edge-gateway runtime alignment (v1.1)", () => {
     globalThis.fetch = originalFetch;
   });
 
+  it("checks the appropriate native binding for each route without touching KV", async () => {
+    const { env, kv, limits } = createTestEnv();
+    const routes = [
+      ["/v1/hitown/merchants?town=batu_pahat", "DISCOVERY_RATE_LIMIT", "discovery"],
+      ["/v1/hitown/marketplace-config", "DISCOVERY_RATE_LIMIT", "marketplace_config"],
+      ["/v1/hitown/events?town=batu_pahat", "DISCOVERY_RATE_LIMIT", "events_list"],
+      ["/v1/hitown/events/evt_test", "DISCOVERY_RATE_LIMIT", "event_detail"],
+      ["/v1/hitown/merchants/m_1/catalog?outlet_id=out_1", "CATALOG_RATE_LIMIT", "catalog"],
+      ["/v1/hitown/inquiries/inq_test/status", "INQUIRY_STATUS_RATE_LIMIT", "inquiry_status"],
+    ] as const;
+
+    for (const [path, binding, category] of routes) {
+      const res = await worker.fetch(new Request("https://gateway.hitown.my" + path, {
+        headers: gatewayAuthHeader,
+      }), env);
+      assert.equal(res.status, 200, path);
+      assert.equal(limits[binding].calls.at(-1), env.OUTBOUND_KEY_ID + ":" + category);
+    }
+    assert.deepEqual(limits.PRE_AUTH_RATE_LIMIT.calls, routes.map(() => "gateway:unknown"));
+    assert.equal(limits.DISCOVERY_RATE_LIMIT.calls.length, 4);
+    assert.equal(limits.CATALOG_RATE_LIMIT.calls.length, 1);
+    assert.equal(limits.INQUIRY_STATUS_RATE_LIMIT.calls.length, 1);
+    assert.equal(limits.INQUIRY_CREATE_RATE_LIMIT.calls.length, 0);
+    assert.equal(limits.INQUIRY_OUTLET_RATE_LIMIT.calls.length, 0);
+    assert.deepEqual(kv.reads, []);
+    assert.deepEqual(kv.writes, []);
+  });
+
+  it("throttles public requests per trusted edge IP and ignores spoofed forwarding headers", async () => {
+    const { env, kv, limits } = createTestEnv();
+    const url = "https://gateway.hitown.my/v1/hitown/merchants?town=batu_pahat";
+    for (let i = 0; i <= bindingThresholds.PRE_AUTH_RATE_LIMIT; i++) {
+      const res = await worker.fetch(new Request(url, {
+        headers: {
+          Authorization: "Bearer invalid-" + i,
+          "X-Forwarded-For": "198.51.100." + i,
+          "CF-Connecting-IP": "192.0.2." + i,
+          "X-HiTown-Nonce": makeUuidV4(),
+        },
+      }), env);
+      const rejected = i === bindingThresholds.PRE_AUTH_RATE_LIMIT;
+      assert.equal(res.status, rejected ? 429 : 401);
+      assert.equal(res.headers.get("Retry-After"), rejected ? "60" : null);
+    }
+    assert.deepEqual(new Set(limits.PRE_AUTH_RATE_LIMIT.calls), new Set(["public:unknown"]));
+    assert.equal(capturedFetches.length, 0);
+    assert.equal(limits.DISCOVERY_RATE_LIMIT.calls.length, 0);
+
+    // Only Cloudflare requests with metadata can use a validated edge IP.
+    const atEdge = new Request(url, { headers: { "CF-Connecting-IP": "2001:db8::1" } });
+    Object.defineProperty(atEdge, "cf", { value: { colo: "KUL" } });
+    assert.equal((await worker.fetch(atEdge, env)).status, 401);
+    assert.equal(limits.PRE_AUTH_RATE_LIMIT.calls.at(-1), "public:2001:db8::1");
+
+    const serviceRequest = new Request(url, { headers: gatewayAuthHeader });
+    assert.equal((await worker.fetch(serviceRequest, env)).status, 200);
+    assert.equal(limits.PRE_AUTH_RATE_LIMIT.calls.at(-1), "gateway:unknown");
+    assert.deepEqual(kv.reads, []);
+    assert.deepEqual(kv.writes, []);
+  });
+
+  it("keeps the discovery, marketplace config, catalog, and events buckets independent", async () => {
+    const { env, kv } = createTestEnv();
+    const url = "https://gateway.hitown.my/v1/hitown";
+    const send = (path: string, headers: Record<string, string> = gatewayAuthHeader) =>
+      worker.fetch(new Request(url + path, { headers }), env);
+
+    for (let i = 0; i < bindingThresholds.DISCOVERY_RATE_LIMIT; i++) {
+      assert.equal((await send("/merchants?town=batu_pahat")).status, 200);
+    }
+    const nonce = makeUuidV4();
+    const res = await send("/merchants?town=batu_pahat", { ...gatewayAuthHeader, "X-HiTown-Nonce": nonce });
+    assert.equal(res.status, 429);
+    assert.equal(res.headers.get("Retry-After"), "60");
+    assert.equal(((await res.json()) as { error: { code: string } }).error.code, "RATE_LIMIT_EXCEEDED");
+    assert.equal(capturedFetches.length, bindingThresholds.DISCOVERY_RATE_LIMIT);
+    assert.deepEqual(kv.writes, []);
+
+    for (const path of ["/marketplace-config", "/events?town=batu_pahat", "/events/evt_test", "/merchants/m_1/catalog"]) {
+      assert.equal((await send(path)).status, 200);
+    }
+  });
+
+  it("permits parallel ordinary reads during KV failure and fails closed for caller nonce operations", async () => {
+    const { env, kv } = createTestEnv();
+    const base = "https://gateway.hitown.my/v1/hitown";
+    const discovery = base + "/merchants?town=batu_pahat";
+    const send = (url: string, nonce?: string) => {
+      const headers = new Headers(gatewayAuthHeader);
+      if (nonce) headers.set("X-HiTown-Nonce", nonce);
+      return worker.fetch(new Request(url, { headers }), env);
+    };
+    kv.failWrites = true;
+    const urls = [discovery, base + "/marketplace-config", base + "/merchants/m_1/catalog"];
+    const ordinary = await Promise.all(Array.from({ length: 18 }, (_, i) => send(urls[i % urls.length])));
+    assert.ok(ordinary.every((res) => res.status === 200));
+    assert.deepEqual(kv.reads, []);
+    assert.deepEqual(kv.writes, []);
+    const signingNonces = capturedFetches.map(({ init }) => new Headers(init.headers).get("X-HiTown-Nonce"));
+    assert.equal(new Set(signingNonces).size, ordinary.length);
+
+    assert.equal((await send(discovery, "invalid-nonce")).status, 400);
+    assert.deepEqual(kv.writes, []);
+    const nonce = makeUuidV4();
+    const failedWrite = await send(discovery, nonce);
+    assert.equal(failedWrite.status, 503);
+    assert.equal(failedWrite.headers.get("Retry-After"), "30");
+    assert.equal(((await failedWrite.json()) as { error: { message: string } }).error.message, "Nonce storage is unavailable.");
+    assert.equal(capturedFetches.length, ordinary.length);
+
+    kv.failWrites = false;
+    assert.equal((await send(discovery, nonce)).status, 200);
+    assert.notEqual(new Headers(capturedFetches.at(-1)?.init.headers).get("X-HiTown-Nonce"), nonce);
+    const replayed = await send(discovery, nonce);
+    assert.equal(replayed.status, 409);
+    assert.equal(((await replayed.json()) as { error: { code: string } }).error.code, "REPLAY_DETECTED");
+    assert.equal(capturedFetches.length, ordinary.length + 1);
+    assert.deepEqual(kv.writes, Array(2).fill("nonce:outbound:" + env.OUTBOUND_KEY_ID + ":" + nonce));
+  });
+
+  it("fails closed when a native binding is missing or throws", async () => {
+    const { env, kv, limits } = createTestEnv();
+    const url = "https://gateway.hitown.my/v1/hitown/merchants?town=batu_pahat";
+    const send = (override: Env) => worker.fetch(new Request(url, { headers: gatewayAuthHeader }), override);
+    limits.DISCOVERY_RATE_LIMIT.failure = true;
+    const { PRE_AUTH_RATE_LIMIT: _missing, ...withoutPreAuth } = env;
+    for (const failure of [await send(withoutPreAuth as Env), await send(env)]) {
+      assert.equal(failure.status, 503);
+      assert.equal(failure.headers.get("Retry-After"), "30");
+      const body = await failure.json() as { request_id: string; error: { code: string } };
+      assert.equal(body.error.code, "TEMPORARILY_UNAVAILABLE");
+      assert.equal(body.request_id, failure.headers.get("X-Request-Id"));
+    }
+    assert.equal(capturedFetches.length, 0);
+    assert.deepEqual(kv.reads, []);
+    assert.deepEqual(kv.writes, []);
+  });
+
   it("signs outbound discovery with the exact raw query and forwards 429 Retry-After", async () => {
     const { env } = createTestEnv();
     nextUpstreamStatus = 429;
@@ -282,7 +453,7 @@ describe("hitown-edge-gateway runtime alignment (v1.1)", () => {
     assert.equal(capturedFetches.length, 0);
   });
 
-  it("enforces <= 32 KiB inquiry body, UUIDv4 Idempotency-Key, per-outlet 10/min rate limit, and 409 REPLAY_DETECTED", async () => {
+  it("enforces <= 32 KiB inquiry body, UUIDv4 Idempotency-Key, per-outlet 10/min rate limit, and Retry-After", async () => {
     const { env } = createTestEnv();
 
     // Non-UUIDv4 Idempotency-Key -> 400
@@ -313,7 +484,7 @@ describe("hitown-edge-gateway runtime alignment (v1.1)", () => {
     assert.equal(((await bigRes.json()) as { error: { code: string } }).error.code, "PAYLOAD_TOO_LARGE");
 
     // Per-outlet 10/min limit -> 11th request returns 429 + Retry-After
-    for (let i = 0; i < RATE_LIMITS.inquiryCreatePerOutlet; i++) {
+    for (let i = 0; i < bindingThresholds.INQUIRY_OUTLET_RATE_LIMIT; i++) {
       const r = await worker.fetch(
         new Request("https://gateway.hitown.my/v1/hitown/inquiries", {
           method: "POST",
@@ -344,8 +515,50 @@ describe("hitown-edge-gateway runtime alignment (v1.1)", () => {
       env
     );
     assert.equal(eleventh.status, 429);
-    assert.ok(Number(eleventh.headers.get("Retry-After")) >= 1);
+    assert.equal(eleventh.headers.get("Retry-After"), "60");
     assert.equal(((await eleventh.json()) as { error: { code: string } }).error.code, "RATE_LIMIT_EXCEEDED");
+  });
+
+  it("preserves inquiry idempotency and exact signed bytes while isolating outlet buckets", async () => {
+    const { env, kv, limits } = createTestEnv();
+    const path = "/v1/hitown/inquiries";
+    const idem = makeUuidV4();
+    const body = '{ "outlet_id" : "out_a", "notes" : "Ã¨Å’Â¶" }';
+    const send = (rawBody: string) => worker.fetch(new Request("https://gateway.hitown.my" + path, {
+      method: "POST",
+      headers: { ...gatewayAuthHeader, "Content-Type": "application/json", "Idempotency-Key": idem },
+      body: rawBody,
+    }), env);
+
+    assert.equal((await send(body)).status, 200);
+    assert.equal((await send(body)).status, 200);
+    const nonces = new Set<string>();
+    for (const fetch of capturedFetches) {
+      const headers = new Headers(fetch.init.headers);
+      const nonce = headers.get("X-HiTown-Nonce")!;
+      nonces.add(nonce);
+      assert.equal(fetch.bodyText, body);
+      assert.equal(headers.get("Idempotency-Key"), idem);
+      const bodyHash = await sha256Hex(new TextEncoder().encode(body));
+      const canonical = ["POST", path, "", headers.get("X-HiTown-Timestamp"), nonce, env.OUTBOUND_KEY_ID, idem, bodyHash].join("\n");
+      const signature = createHmac("sha256", Buffer.from(env.NIAGA_SIGNING_KEY_HEX, "hex"))
+        .update(canonical).digest("hex");
+      assert.equal(headers.get("X-HiTown-Signature"), "sha256=" + signature);
+    }
+    assert.equal(nonces.size, 2);
+    assert.equal((await send('{"outlet_id":"out_b"}')).status, 200);
+    assert.equal(limits.INQUIRY_CREATE_RATE_LIMIT.calls.length, 3);
+    assert.equal(new Set(limits.INQUIRY_OUTLET_RATE_LIMIT.calls).size, 2);
+    assert.deepEqual(kv.reads, []);
+    assert.deepEqual(kv.writes, []);
+
+    for (let i = 3; i < bindingThresholds.INQUIRY_CREATE_RATE_LIMIT; i++) {
+      assert.equal((await send(JSON.stringify({ outlet_id: "out_" + i }))).status, 200);
+    }
+    const throttled = await send('{"outlet_id":"out_new"}');
+    assert.equal(throttled.status, 429);
+    assert.equal(throttled.headers.get("Retry-After"), "60");
+    assert.equal(limits.INQUIRY_OUTLET_RATE_LIMIT.calls.length, bindingThresholds.INQUIRY_CREATE_RATE_LIMIT);
   });
 
   it("verifies webhook <= 4 KiB, 409 REPLAY_DETECTED, 204/202 passthrough, and 503 fail-closed on KV error", async () => {
@@ -365,6 +578,14 @@ describe("hitown-edge-gateway runtime alignment (v1.1)", () => {
       eventIdHeader: "evt_big",
     });
     assert.equal((await worker.fetch(hugeWebhook, env)).status, 413);
+
+    const invalidSignature = await signWebhookRequest({
+      env, bodyText: payload, eventIdHeader: "evt_v11_01", overrideSignature: "sha256=" + "0".repeat(64),
+    });
+    assert.equal((await worker.fetch(invalidSignature, env)).status, 401);
+    assert.deepEqual(kv.reads, []);
+    assert.deepEqual(kv.writes, []);
+    assert.equal(capturedFetches.length, 0);
 
     // 2. Downstream returns 204 -> Worker preserves 204
     nextUpstreamStatus = 204;
@@ -390,6 +611,11 @@ describe("hitown-edge-gateway runtime alignment (v1.1)", () => {
     assert.equal(replayRes.status, 409);
     assert.equal(((await replayRes.json()) as { error: { code: string } }).error.code, "REPLAY_DETECTED");
 
+    const duplicateEvent = await signWebhookRequest({ env, bodyText: payload, eventIdHeader: "evt_v11_01" });
+    assert.equal((await worker.fetch(duplicateEvent, env)).status, 204);
+    assert.equal(capturedFetches.length, 1);
+    assert.equal(kv.writes.filter((key) => key === "event:evt_v11_01").length, 1);
+
     // 4. Downstream returns 202 (staged unknown inquiry) -> Worker preserves 202
     nextUpstreamStatus = 202;
     const unknownPayload = JSON.stringify({
@@ -408,7 +634,7 @@ describe("hitown-edge-gateway runtime alignment (v1.1)", () => {
     assert.equal(res202.status, 202);
 
     // 5. KV failure -> fail closed with 503 TEMPORARILY_UNAVAILABLE + Retry-After
-    kv.failNext = true;
+    kv.failReads = true;
     const failClosedReq = await signWebhookRequest({
       env,
       bodyText: payload,
