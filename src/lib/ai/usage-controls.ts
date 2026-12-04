@@ -138,7 +138,9 @@ export function estimatePreFlightAiBudget(params: {
     128,
     Math.min(params.limits.maxOutputTokens, params.limits.maxRequestTotalTokens)
   );
-  const rawInputTokens = 1_400 + userContextTokens * 2;
+  // Two fixture turns consume roughly 5,000 input tokens with the expanded schemas and
+  // observed evidence. The per-turn meter checks the full context before each provider call.
+  const rawInputTokens = 5_400 + userContextTokens * 2;
   const maxAllowedInput = Math.max(0, params.limits.maxRequestTotalTokens - reservedOutputTokens);
   const reservedInputTokens = Math.max(256, Math.min(maxAllowedInput, rawInputTokens));
   const reservedTokens = Math.min(

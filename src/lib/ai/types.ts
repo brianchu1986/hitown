@@ -3,7 +3,7 @@
 // Safe for both client and server imports (contains zero secrets or SDK imports).
 // ============================================================================
 
-import type { FulfillmentMode, Locale, TownStatus } from "@/types/hitown";
+import type { FulfillmentMode, Locale, OutletCoordinates, TownStatus } from "@/types/hitown";
 
 export type AiProviderName = "deepseek" | "openai";
 
@@ -27,7 +27,25 @@ export interface AiDiscoveryRequest {
   personalizationContext?: AiPersonalizationHints;
 }
 
-export interface AiMerchantRecommendation {
+export interface AiOutletEvidence {
+  outlet_coordinates?: OutletCoordinates | null;
+  evidence?: string[];
+}
+
+export interface AiEventRecommendation {
+  event_id: string;
+  title: string;
+  starts_at: string;
+  ends_at: string;
+  venue: string;
+  organizer_name: string;
+  participation_fee_sen: number | null;
+  cover_image_url: string | null;
+  href: string;
+  reason: string;
+}
+
+export interface AiMerchantRecommendation extends AiOutletEvidence {
   merchant_id: string;
   outlet_id: string;
   town_id: string;
@@ -46,7 +64,7 @@ export interface AiMerchantRecommendation {
   reason: string;
 }
 
-export interface AiProductRecommendation {
+export interface AiProductRecommendation extends AiOutletEvidence {
   product_id: string;
   merchant_id: string;
   outlet_id: string;
@@ -82,6 +100,8 @@ export interface AiDiscoverySuccessResponse {
   town_status: TownStatus;
   merchants: AiMerchantRecommendation[];
   products: AiProductRecommendation[];
+  events?: AiEventRecommendation[];
+  nearby?: boolean;
   budget_summary: AiBudgetSummary | null;
   follow_up_suggestions: string[];
   data_notes: string[];

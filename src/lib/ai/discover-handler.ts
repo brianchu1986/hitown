@@ -1,3 +1,4 @@
+import { redactCoordinateText } from "@/lib/ai/intent";
 import crypto from "crypto";
 import { MaxTurnsExceededError } from "@openai/agents";
 import { z } from "zod";
@@ -30,7 +31,7 @@ import {
 } from "@/lib/supabase/server";
 
 const DiscoverRequestSchema = z.object({
-  prompt: z.string().trim().min(1, "Please enter a question.").max(500),
+  prompt: z.string().trim().min(1, "Please enter a question.").max(500).transform(redactCoordinateText),
   townId: z.string().trim().min(1).max(80).default("batu_pahat"),
   locale: z.enum(["en", "bm", "zh"]).default("en"),
   budgetMaxRm: z.number().positive().max(1000).nullable().optional(),
@@ -38,7 +39,7 @@ const DiscoverRequestSchema = z.object({
     .array(
       z.object({
         role: z.enum(["user", "assistant"]),
-        content: z.string().trim().min(1).max(600),
+        content: z.string().trim().min(1).max(600).transform(redactCoordinateText),
       })
     )
     .max(12)

@@ -4,6 +4,11 @@
 // Zero write permissions, zero SQL, zero unrestricted HTTP, bounded outputs.
 // ============================================================================
 
+import { eventAvailability, isEligibleAiEvent, type AiEventsStatus } from "@/lib/ai/event-discovery";
+import { resolveEventDateWindow, type DiscoveryIntent } from "@/lib/ai/intent";
+import { findEventsByDate, getEventDetails, searchEvents } from "@/lib/events";
+import { EVENT_CATEGORIES, isValidEventId } from "@/lib/events-shared";
+import { filterMerchantCardsByAccessibilityAndFacilities, OUTLET_ACCESSIBILITY_KEYS, OUTLET_NEARBY_FACILITY_TYPES, type OutletFacilityAccessibilityFilter } from "@/lib/location";
 import { tool } from "@openai/agents";
 import { z } from "zod";
 import { searchMalaysiaTowns } from "@/data/malaysia-locations";
@@ -14,6 +19,8 @@ import { normalizeTownId } from "@/lib/pricing";
 import { matchPostalParentByQuery, resolveTownSelection } from "@/lib/town-compatibility";
 import type {
   Category,
+  CommunityEvent,
+  Locale,
   FulfillmentMode,
   MarketplaceConfigSnapshot,
   MerchantOutletCard,
@@ -47,6 +54,9 @@ export interface AiCatalogRepository {
   getCatalogData: typeof getCatalogData;
   getOutletCatalog: typeof getOutletCatalog;
   getMarketplaceConfig: typeof getMarketplaceConfig;
+  searchEvents?: typeof searchEvents;
+  getEventDetails?: typeof getEventDetails;
+  findEventsByDate?: typeof findEventsByDate;
 }
 
 export const defaultAiCatalogRepository: AiCatalogRepository = {
@@ -59,6 +69,12 @@ export interface ObservedCatalogContext {
   merchantsByOutletKey: Map<string, MerchantOutletCard>;
   merchantsByMerchantId: Map<string, MerchantOutletCard[]>;
   productsById: Map<string, ProductWithOutlet>;
+  productsByOutletKey: Map<string, ProductWithOutlet>;
+  eventsById: Map<string, CommunityEvent>;
+  eventsStatus: AiEventsStatus | null;
+  eventsTownId: string | null;
+  catalogTownId: string | null;
+  outletRequirements: OutletFacilityAccessibilityFilter;
   townsById: Map<string, Town>;
   categoriesById: Map<string, Category>;
   toolsUsed: string[];
@@ -73,6 +89,12 @@ export function createObservedCatalogContext(): ObservedCatalogContext {
     merchantsByOutletKey: new Map(),
     merchantsByMerchantId: new Map(),
     productsById: new Map(),
+    productsByOutletKey: new Map(),
+    eventsById: new Map(),
+    eventsStatus: null,
+    eventsTownId: null,
+    catalogTownId: null,
+    outletRequirements: {},
     townsById: new Map(),
     categoriesById: new Map(),
     toolsUsed: [],
@@ -104,6 +126,7 @@ function recordProducts(ctx: ObservedCatalogContext, products: ProductWithOutlet
   for (const product of products) {
     if (!product.is_available) continue;
     ctx.productsById.set(product.id, product);
+    ctx.productsByOutletKey.set(product.merchant_id + "::" + product.outlet_id + "::" + product.id, product);
   }
 }
 
@@ -206,11 +229,86 @@ export function createDiscoveryTools(params: {
   repository?: AiCatalogRepository;
   observed: ObservedCatalogContext;
   maxToolCalls?: number;
+  intent?: DiscoveryIntent;
+  locale?: Locale;
+  nowMs?: number;
+  prompt?: string;
 }) {
   const repo = params.repository ?? defaultAiCatalogRepository;
   const defaultTownId = normalizeTownId(params.defaultTownId || "batu_pahat");
   const observed = params.observed;
   const maxToolCalls = Math.max(1, Math.min(6, Math.floor(params.maxToolCalls ?? 6)));
+
+  const intent = params.intent;
+  const locale = params.locale ?? "en";
+  const nowMs = params.nowMs ?? Date.now();
+  observed.outletRequirements = intent?.filter ?? {};
+  let configPromise: ReturnType<AiCatalogRepository["getMarketplaceConfig"]> | undefined;
+  let explicitlyNamedTown = false;
+  const getConfig = () => configPromise ??= repo.getMarketplaceConfig().then((config) => {
+    if (params.prompt !== undefined) {
+      const prompt = params.prompt.normalize("NFKC").toLowerCase();
+      const latinWords = " " + prompt.replace(/[^a-z0-9]+/g, " ").trim() + " ";
+      const namedTown = config.towns
+        .map((town) => ({
+          town,
+          matchedLength: Math.max(0, ...[town.name.en, town.name.bm, town.name.zh, town.id]
+            .filter((name) => {
+              const key = name.normalize("NFKC").toLowerCase().trim();
+              return key.length >= 2 && (/^[a-z0-9_\s-]+$/.test(key)
+                ? latinWords.includes(" " + key.replace(/[_-]/g, " ") + " ")
+                : prompt.includes(key));
+            })
+            .map((name) => name.length)),
+        }))
+        .filter(({ matchedLength }) => matchedLength > 0)
+        .sort((a, b) => b.matchedLength - a.matchedLength)[0]?.town;
+      const inferredTown = namedTown?.id ?? (prompt.includes("峇株") && config.towns.some((t) => t.id === "batu_pahat")
+        ? "batu_pahat" : null);
+      explicitlyNamedTown = Boolean(inferredTown);
+      observed.catalogTownId = inferredTown ?? defaultTownId;
+    }
+    return config;
+  });
+  function townInput(modelTown?: string) {
+    if (!params.prompt || explicitlyNamedTown || !modelTown) return observed.catalogTownId ?? modelTown;
+    const words = (value: string) => " " + value.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim() + " ";
+    const explicitlyMentioned = modelTown.length > 1 && words(params.prompt).includes(words(modelTown));
+    if (explicitlyMentioned) observed.catalogTownId = normalizeTownId(modelTown);
+    return explicitlyMentioned ? modelTown : observed.catalogTownId ?? modelTown;
+  }
+  const townCatalogs = new Map<string, ReturnType<AiCatalogRepository["getCatalogData"]>>();
+  const getTownCatalog = (townId: string) => {
+    const previous = townCatalogs.get(townId);
+    if (previous) return previous;
+    const result = repo.getCatalogData({ townId, limit: 50 });
+    townCatalogs.set(townId, result);
+    return result;
+  };
+  const filterSchema = {
+    accessibility: z.array(z.enum(OUTLET_ACCESSIBILITY_KEYS)).max(7).optional(),
+    facilities: z.array(z.enum(OUTLET_NEARBY_FACILITY_TYPES)).max(5).optional(),
+  };
+  const filterProperties = {
+    accessibility: { type: "array", items: { type: "string", enum: [...OUTLET_ACCESSIBILITY_KEYS] }, maxItems: 7 },
+    facilities: { type: "array", items: { type: "string", enum: [...OUTLET_NEARBY_FACILITY_TYPES] }, maxItems: 5 },
+  };
+  function requireOutletFilters(input: z.infer<z.ZodObject<typeof filterSchema>>) {
+    const current = observed.outletRequirements;
+    observed.outletRequirements = {
+      ...current,
+      requiredAccessibilityKeys: [...new Set([...(current.requiredAccessibilityKeys ?? []), ...(input.accessibility ?? [])])],
+      requiredFacilityTypes: [...new Set([...(current.requiredFacilityTypes ?? []), ...(input.facilities ?? [])])],
+    };
+  }
+  function eligibleCards(cards: MerchantOutletCard[], townId: string, category?: string, fulfillment?: FulfillmentMode) {
+    return filterMerchantCardsByAccessibilityAndFacilities(cards, {
+      ...observed.outletRequirements, townId,
+    }).map(({ card }) => card).filter((card) =>
+      (!category || card.category?.id === category || card.merchant.category_id === category) &&
+      (!fulfillment || card.outlet.fulfillment_modes.includes(fulfillment))
+    );
+  }
 
   const consumeToolBudget = (toolName: string): string | null => {
     if (observed.toolCallCount >= maxToolCalls) {
@@ -226,6 +324,7 @@ export function createDiscoveryTools(params: {
   };
 
   const SearchMerchantsSchema = z.object({
+    ...filterSchema,
     town_id: z.string().max(80).optional(),
     category_id: z.string().max(60).optional(),
     query: z.string().max(120).optional(),
@@ -243,6 +342,7 @@ export function createDiscoveryTools(params: {
     parameters: {
       type: "object" as const,
       properties: {
+        ...filterProperties,
         town_id: {
           type: "string",
           description: "Town ID or town name (e.g. 'batu_pahat', 'yong_peng', '永平'). Defaults to active town.",
@@ -281,9 +381,11 @@ export function createDiscoveryTools(params: {
       const limitErr = consumeToolBudget("search_merchants");
       if (limitErr) return limitErr;
       const parsed = SearchMerchantsSchema.safeParse(rawInput ?? {});
-      const input = parsed.success ? parsed.data : {};
+      if (!parsed.success) return JSON.stringify({ error: "invalid_search_parameters" });
+      const input = parsed.data;
+      requireOutletFilters(input);
       const limit = clampToolLimit(input.limit, 8, MAX_MERCHANT_TOOL_RESULTS);
-      const config = await repo.getMarketplaceConfig();
+      const config = await getConfig();
       if (config.is_expired) {
         observed.catalogErrors.push("marketplace_config_expired");
         return JSON.stringify({
@@ -298,10 +400,10 @@ export function createDiscoveryTools(params: {
       recordConfigMeta(observed, config.towns, config.categories);
 
       const postalParentMatch =
-        matchPostalParentByQuery(input.town_id || defaultTownId, config.towns, config.compatibility) ??
+        matchPostalParentByQuery(townInput(input.town_id) || defaultTownId, config.towns, config.compatibility) ??
         (() => {
           const sel = resolveTownSelection(
-            input.town_id || defaultTownId,
+            townInput(input.town_id) || defaultTownId,
             config.towns,
             config.compatibility
           );
@@ -324,10 +426,11 @@ export function createDiscoveryTools(params: {
         });
       }
 
-      const resolvedTown = resolveTownQuery(input.town_id, config.towns, defaultTownId);
+      const resolvedTown = resolveTownQuery(townInput(input.town_id), config.towns, defaultTownId);
       const effectiveTownId = resolvedTown
         ? normalizeTownId(resolvedTown.id)
-        : normalizeTownId(input.town_id || defaultTownId);
+        : normalizeTownId(townInput(input.town_id) || defaultTownId);
+      if (params.prompt !== undefined) observed.catalogTownId = effectiveTownId;
 
       const resolvedCategoryFilter =
         input.category_id && input.category_id !== "all"
@@ -338,12 +441,7 @@ export function createDiscoveryTools(params: {
             ) ?? input.category_id
           : undefined;
 
-      const catalog = await repo.getCatalogData({
-        townId: effectiveTownId,
-        categoryId: resolvedCategoryFilter,
-        fulfillmentMode: input.fulfillment_mode as FulfillmentMode | undefined,
-        limit: 50,
-      });
+      const catalog = await getTownCatalog(effectiveTownId);
 
       recordConfigMeta(observed, catalog.towns, catalog.categories);
       observed.lastResolvedTownId = effectiveTownId;
@@ -382,7 +480,7 @@ export function createDiscoveryTools(params: {
         );
       }
 
-      const scored = catalog.merchantCards
+      const scored = eligibleCards(catalog.merchantCards, effectiveTownId, resolvedCategoryFilter, input.fulfillment_mode)
         .filter((card) => {
           if (!isEligibleMerchantCard(card)) return false;
           if (excludedSet.has(card.merchant.id)) return false;
@@ -430,7 +528,7 @@ export function createDiscoveryTools(params: {
           outlet_name: c.outlet.outlet_name,
           area_label: c.outlet.area_label,
           category_id: c.merchant.category_id,
-          category_name: c.category?.name ?? null,
+          category_name: c.category?.name[locale]?.slice(0, 80) ?? null,
           is_open: c.outlet.is_open,
           accepting_inquiries: c.outlet.accepting_inquiries,
           operating_hours_text: c.outlet.operating_hours_text || "Not specified",
@@ -438,18 +536,19 @@ export function createDiscoveryTools(params: {
           product_count: c.product_count,
           starting_price_rm:
             c.highlight_price_sen > 0 ? Number((c.highlight_price_sen / 100).toFixed(2)) : null,
-          tagline: c.merchant.tagline.en,
         })),
       });
     },
   });
 
   const SearchProductsSchema = z.object({
+    ...filterSchema,
     town_id: z.string().max(80).optional(),
     query: z.string().max(120).optional(),
     category_id: z.string().max(60).optional(),
     budget_max_rm: z.number().positive().max(1000).optional(),
     outlet_id: z.string().max(100).optional(),
+    fulfillment_mode: z.enum(["self_pickup", "merchant_delivery"]).optional(),
     open_only: z.boolean().optional(),
     exclude_product_ids: z.array(z.string().max(100)).max(25).optional(),
     limit: z.number().int().min(1).max(MAX_PRODUCT_TOOL_RESULTS).optional(),
@@ -463,6 +562,7 @@ export function createDiscoveryTools(params: {
     parameters: {
       type: "object" as const,
       properties: {
+        ...filterProperties,
         town_id: {
           type: "string",
           description: "Town ID or name (e.g. 'batu_pahat', 'yong_peng'). Defaults to active town.",
@@ -483,6 +583,7 @@ export function createDiscoveryTools(params: {
           type: "string",
           description: "Optional specific outlet ID filter.",
         },
+        fulfillment_mode: { type: "string", enum: ["self_pickup", "merchant_delivery"] },
         open_only: {
           type: "boolean",
           description: "Set true to include only currently open outlets.",
@@ -504,9 +605,11 @@ export function createDiscoveryTools(params: {
       const limitErr = consumeToolBudget("search_products");
       if (limitErr) return limitErr;
       const parsed = SearchProductsSchema.safeParse(rawInput ?? {});
-      const input = parsed.success ? parsed.data : {};
+      if (!parsed.success) return JSON.stringify({ error: "invalid_search_parameters" });
+      const input = parsed.data;
+      requireOutletFilters(input);
       const limit = clampToolLimit(input.limit, 10, MAX_PRODUCT_TOOL_RESULTS);
-      const config = await repo.getMarketplaceConfig();
+      const config = await getConfig();
       if (config.is_expired) {
         observed.catalogErrors.push("marketplace_config_expired");
         return JSON.stringify({
@@ -521,10 +624,10 @@ export function createDiscoveryTools(params: {
       recordConfigMeta(observed, config.towns, config.categories);
 
       const postalParentMatch =
-        matchPostalParentByQuery(input.town_id || defaultTownId, config.towns, config.compatibility) ??
+        matchPostalParentByQuery(townInput(input.town_id) || defaultTownId, config.towns, config.compatibility) ??
         (() => {
           const sel = resolveTownSelection(
-            input.town_id || defaultTownId,
+            townInput(input.town_id) || defaultTownId,
             config.towns,
             config.compatibility
           );
@@ -547,10 +650,11 @@ export function createDiscoveryTools(params: {
         });
       }
 
-      const resolvedTown = resolveTownQuery(input.town_id, config.towns, defaultTownId);
+      const resolvedTown = resolveTownQuery(townInput(input.town_id), config.towns, defaultTownId);
       const effectiveTownId = resolvedTown
         ? normalizeTownId(resolvedTown.id)
-        : normalizeTownId(input.town_id || defaultTownId);
+        : normalizeTownId(townInput(input.town_id) || defaultTownId);
+      if (params.prompt !== undefined) observed.catalogTownId = effectiveTownId;
 
       const resolvedCategoryFilter =
         input.category_id && input.category_id !== "all"
@@ -561,11 +665,7 @@ export function createDiscoveryTools(params: {
             ) ?? input.category_id
           : undefined;
 
-      const catalog = await repo.getCatalogData({
-        townId: effectiveTownId,
-        categoryId: resolvedCategoryFilter,
-        limit: 50,
-      });
+      const catalog = await getTownCatalog(effectiveTownId);
 
       recordConfigMeta(observed, catalog.towns, catalog.categories);
       observed.lastResolvedTownId = effectiveTownId;
@@ -590,25 +690,21 @@ export function createDiscoveryTools(params: {
         });
       }
 
-      const maxSen =
-        typeof input.budget_max_rm === "number" && Number.isFinite(input.budget_max_rm)
-          ? Math.round(input.budget_max_rm * 100)
-          : null;
+      const maxSen = Math.round(Math.min(intent?.budgetMaxRm ?? Infinity, input.budget_max_rm ?? Infinity) * 100);
       const excludedIds = new Set(input.exclude_product_ids ?? []);
       const terms = expandMultilingualSearchTerms(input.query);
 
-      const eligibleOutletIds = new Set(
-        catalog.merchantCards.filter(isEligibleMerchantCard).map((c) => c.outlet.id)
-      );
+      const cards = eligibleCards(catalog.merchantCards, effectiveTownId, resolvedCategoryFilter, input.fulfillment_mode);
+      const eligibleOutlets = new Set(cards.map((c) => c.merchant.id + "::" + c.outlet.id));
 
       const scored = catalog.products
         .filter((p) => {
           if (!p.is_available) return false;
-          if (!eligibleOutletIds.has(p.outlet_id)) return false;
+          if (!eligibleOutlets.has(p.merchant_id + "::" + p.outlet_id) || p.town_id !== effectiveTownId) return false;
           if (excludedIds.has(p.id)) return false;
           if (input.outlet_id && p.outlet_id !== input.outlet_id) return false;
           if (input.open_only && !p.is_open) return false;
-          if (maxSen !== null && p.price_sen > maxSen) return false;
+          if (p.price_sen > maxSen) return false;
           return true;
         })
         .map((p) => {
@@ -639,11 +735,8 @@ export function createDiscoveryTools(params: {
       recordProducts(observed, selectedProducts);
 
       // Also record matching merchant cards for selected products so grounding can hydrate merchant cards if recommended
-      const matchedOutletIds = new Set(selectedProducts.map((p) => p.outlet_id));
-      recordMerchants(
-        observed,
-        catalog.merchantCards.filter((c) => matchedOutletIds.has(c.outlet.id))
-      );
+      const matches = new Set(selectedProducts.map((p) => p.merchant_id + "::" + p.outlet_id));
+      recordMerchants(observed, cards.filter((c) => matches.has(c.merchant.id + "::" + c.outlet.id)));
 
       return JSON.stringify({
         town_id: effectiveTownId,
@@ -656,8 +749,7 @@ export function createDiscoveryTools(params: {
           product_id: p.id,
           merchant_id: p.merchant_id,
           outlet_id: p.outlet_id,
-          name: p.name,
-          description: p.description.en.slice(0, 140),
+          name: p.name[locale]?.slice(0, 100),
           catalog_section: p.catalog_section,
           price_rm: Number((p.price_sen / 100).toFixed(2)),
           price_sen: p.price_sen,
@@ -716,12 +808,18 @@ export function createDiscoveryTools(params: {
         return JSON.stringify({ found: false, note: "Invalid merchant_id parameter." });
       }
       const input = parsed.data;
+      const config = await getConfig();
+      if (config.is_expired) {
+        observed.catalogErrors.push("marketplace_config_expired");
+        return JSON.stringify({ found: false, catalog_unavailable: true });
+      }
       const limit = clampToolLimit(input.limit, 15, MAX_OUTLET_CATALOG_RESULTS);
       const detail = await repo.getOutletCatalog(input.merchant_id, input.outlet_id);
       if (
         !detail ||
         !detail.merchant.is_active ||
         !detail.outlet.is_active ||
+        (observed.catalogTownId && detail.outlet.town_id !== observed.catalogTownId) ||
         (input.outlet_id && detail.outlet.id !== input.outlet_id)
       ) {
         return JSON.stringify({
@@ -733,14 +831,13 @@ export function createDiscoveryTools(params: {
       }
 
       recordConfigMeta(observed, detail.towns, detail.categories);
+      observed.lastResolvedTownId = detail.outlet.town_id;
+      observed.lastResolvedTownStatus = detail.towns.find((town) => town.id === detail.outlet.town_id)?.status ?? null;
 
-      const maxSen =
-        typeof input.budget_max_rm === "number" && Number.isFinite(input.budget_max_rm)
-          ? Math.round(input.budget_max_rm * 100)
-          : null;
+      const maxSen = Math.round(Math.min(intent?.budgetMaxRm ?? Infinity, input.budget_max_rm ?? Infinity) * 100);
 
       const availableProducts = detail.products.filter(
-        (p) => p.is_available && (maxSen === null || p.price_sen <= maxSen)
+        (p) => p.is_available && p.price_sen <= maxSen
       );
       const highlightPriceSen = availableProducts.length
         ? Math.min(...availableProducts.map((p) => p.price_sen))
@@ -753,9 +850,13 @@ export function createDiscoveryTools(params: {
         product_count: availableProducts.length,
         highlight_price_sen: highlightPriceSen,
       };
+      if (!eligibleCards([card], detail.outlet.town_id).length || observed.lastResolvedTownStatus === "suspended" ||
+          observed.lastResolvedTownStatus === "coming_soon") {
+        return JSON.stringify({ found: false, note: "No eligible outlet matching the requirements." });
+      }
       recordMerchants(observed, [card]);
 
-      const productsWithOutlet: ProductWithOutlet[] = availableProducts.slice(0, limit).map((p) => ({
+      const productsWithOutlet: ProductWithOutlet[] = availableProducts.filter((p) => p.merchant_id === detail.merchant.id && p.outlet_id === detail.outlet.id && p.town_id === detail.outlet.town_id).slice(0, limit).map((p) => ({
         ...p,
         merchant_name: detail.merchant.merchant_name,
         outlet_name: detail.outlet.outlet_name,
@@ -782,7 +883,7 @@ export function createDiscoveryTools(params: {
         total_available_items: availableProducts.length,
         items: productsWithOutlet.map((p) => ({
           product_id: p.id,
-          name: p.name,
+          name: p.name[locale]?.slice(0, 100),
           catalog_section: p.catalog_section,
           price_rm: Number((p.price_sen / 100).toFixed(2)),
           price_sen: p.price_sen,
@@ -818,7 +919,7 @@ export function createDiscoveryTools(params: {
       if (limitErr) return limitErr;
       const parsed = GetTownInfoSchema.safeParse(rawInput ?? {});
       const input = parsed.success ? parsed.data : {};
-      const config: MarketplaceConfigSnapshot = await repo.getMarketplaceConfig();
+      const config: MarketplaceConfigSnapshot = await getConfig();
       if (config.is_expired) {
         observed.catalogErrors.push("marketplace_config_expired");
         return JSON.stringify({
@@ -833,13 +934,13 @@ export function createDiscoveryTools(params: {
       recordConfigMeta(observed, config.towns, config.categories);
 
       const postalParentMatch = matchPostalParentByQuery(
-        input.town_query || defaultTownId,
+        townInput(input.town_query) || defaultTownId,
         config.towns,
         config.compatibility
       );
       const resolved = postalParentMatch
         ? null
-        : resolveTownQuery(input.town_query, config.towns, defaultTownId);
+        : resolveTownQuery(townInput(input.town_query), config.towns, defaultTownId);
       const activeTowns = config.towns
         .filter((t) => t.status === "active")
         .slice(0, 12)
@@ -883,10 +984,134 @@ export function createDiscoveryTools(params: {
     },
   });
 
+  const eventSchema = z.object({
+    town_id: z.string().max(80).optional(),
+    category: z.enum(EVENT_CATEGORIES).optional(),
+    keyword: z.string().trim().min(1).max(80).optional(),
+    timeframe: z.enum(["today", "tomorrow", "weekend", "week", "saturday", "sunday"]).optional(),
+    from: z.string().length(10).optional(),
+    to: z.string().length(10).optional(),
+  });
+  function eventResult(status: AiEventsStatus, events: CommunityEvent[] = [], more = false) {
+    if (events.length > 0 || observed.eventsById.size === 0) observed.eventsStatus = status;
+    return JSON.stringify({
+      status,
+      events: events.map((ev) => ({
+        event_id: ev.event_id,
+        title: ev.title[locale].slice(0, 120),
+        starts_at: ev.starts_at,
+        ends_at: ev.ends_at,
+        fee_sen: ev.participation_fee_sen,
+        venue: ev.venue.name.slice(0, 100),
+      })),
+      more,
+    });
+  }
+
+  const searchEventsTool = tool({
+    name: "search_events",
+    description: "Find approved Hi!Town community events by town, date, category or keyword. Timeframes use Malaysia time.",
+    strict: false,
+    parameters: {
+      type: "object" as const,
+      properties: {
+        town_id: { type: "string" },
+        category: { type: "string", enum: [...EVENT_CATEGORIES] },
+        keyword: { type: "string" },
+        timeframe: { type: "string", enum: ["today", "tomorrow", "weekend", "week", "saturday", "sunday"] },
+        from: { type: "string", description: "Inclusive Malaysia YYYY-MM-DD" },
+        to: { type: "string", description: "Inclusive Malaysia YYYY-MM-DD" },
+      },
+      required: [],
+      additionalProperties: true as const,
+    },
+    execute: async (rawInput) => {
+      const limitError = consumeToolBudget("search_events");
+      if (limitError) return limitError;
+      const parsed = eventSchema.safeParse(rawInput);
+      if (!parsed.success) return eventResult("invalid_dates");
+      const input = parsed.data;
+      const config = await getConfig();
+      const status = eventAvailability(config);
+      if (status !== "available") return eventResult(status);
+      const town = resolveTownQuery(townInput(input.town_id), config.towns, defaultTownId);
+      if (!town || town.status !== "active") return eventResult("town_inactive");
+      const window = intent?.eventWindow === undefined ? resolveEventDateWindow(input, nowMs) : intent.eventWindow;
+      if (!window) return eventResult("invalid_dates");
+
+      const query = {
+        townId: town.id,
+        ...window,
+        category: input.category,
+        upcoming: true,
+        limit: 6,
+        devPreviewOverride: false,
+        configOverride: config,
+        nowMs,
+      };
+      const search = repo.searchEvents ?? searchEvents;
+      const byDate = repo.findEventsByDate ?? findEventsByDate;
+      const result = input.keyword
+        ? await search({ ...query, q: input.keyword })
+        : await byDate({ ...query, limit: 6 });
+      if (!result.enabled) return eventResult("disabled");
+      if (result.previewMode || result.errorKind) return eventResult("unavailable");
+      const events = result.events.filter((ev) =>
+        ev.town_id === town.id && isEligibleAiEvent(ev, config, nowMs, window)
+      ).slice(0, 6);
+      if (result.nextCursor && events.length === 0) return eventResult("unavailable");
+      observed.eventsTownId = town.id;
+      for (const ev of events) observed.eventsById.set(ev.event_id, ev);
+      return eventResult(events.length ? "available" : "no_matches", events, Boolean(result.nextCursor));
+    },
+  });
+
+  const getEventDetailsTool = tool({
+    name: "get_event_details",
+    description: "Fetch an approved Hi!Town event by exact event ID. Returns public details only.",
+    strict: false,
+    parameters: {
+      type: "object" as const,
+      properties: { event_id: { type: "string" } },
+      required: ["event_id"] as ("event_id")[],
+      additionalProperties: true as const,
+    },
+    execute: async (rawInput) => {
+      const limitError = consumeToolBudget("get_event_details");
+      if (limitError) return limitError;
+      const input = z.object({ event_id: z.string().max(80) }).safeParse(rawInput);
+      const config = await getConfig();
+      const status = eventAvailability(config);
+      if (status !== "available") return eventResult(status);
+      if (!input.success || !isValidEventId(input.data.event_id) || input.data.event_id.startsWith("evt_preview_")) {
+        return eventResult("no_matches");
+      }
+      const eventId = input.data.event_id;
+      const read = repo.getEventDetails ?? getEventDetails;
+      const result = await read({
+        eventId, configOverride: config, nowMs, devPreviewOverride: false,
+      });
+      if (!result.enabled) return eventResult("disabled");
+      if (result.previewMode || result.errorKind) return eventResult("unavailable");
+      if (intent?.eventWindow === null) return eventResult("invalid_dates");
+      const ev = result.event;
+      if (!ev || ev.event_id !== eventId ||
+          (observed.catalogTownId && ev.town_id !== observed.catalogTownId && !params.prompt?.includes(eventId)) ||
+          !isEligibleAiEvent(ev, config, nowMs, intent?.eventWindow)) {
+        return eventResult("no_matches");
+      }
+      observed.eventsTownId = ev.town_id;
+      observed.eventsById.set(ev.event_id, ev);
+      return eventResult("available", [ev]);
+    },
+  });
+
   return [
     searchMerchantsTool,
     searchProductsTool,
     getMerchantCatalogTool,
     getTownInformationTool,
+    searchEventsTool,
+    getEventDetailsTool,
   ] as const;
 }

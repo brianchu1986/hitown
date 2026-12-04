@@ -1374,6 +1374,7 @@ export async function findEventsByDate(params: {
   townId: string;
   from: string;
   to: string;
+  limit?: number;
   category?: EventCategory | null;
   configOverride?: MarketplaceConfigSnapshot;
   fetchPageOverride?: EventsPageFetcher;
@@ -1387,7 +1388,8 @@ export async function findEventsByDate(params: {
     to: params.to,
     category: params.category,
     upcoming: true,
-    sweepAll: true,
+    limit: params.limit,
+    sweepAll: params.limit === undefined,
     configOverride: params.configOverride,
     fetchPageOverride: params.fetchPageOverride,
     cacheOverride: params.cacheOverride,

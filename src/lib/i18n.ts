@@ -3883,3 +3883,42 @@ const zh: Dictionary = {
 };
 
 export const DICTIONARIES: Record<Locale, Dictionary> = { en, bm, zh };
+
+export const AI_CONTEXTUAL_DISCOVERY_COPY = {
+  en: {
+    prompts: [
+      "Find shops near me",
+      "Find breakfast below RM15",
+      "Find shops with a disclosed nearby surau",
+      "Find shops with step-free access and OKU parking",
+    ],
+    eventsPrompt: "What community events are on this weekend?",
+    eventsHeading: "Community events",
+    nearbyRanked: "Sorted by approximate straight-line distance among these results.",
+    nearbyTown: "Showing town-based matches.",
+  },
+  bm: {
+    prompts: [
+      "Cari kedai dekat saya",
+      "Cari sarapan bawah RM15",
+      "Ada kedai makan yang berdekatan dengan surau?",
+      "Cari kedai dengan akses tanpa tangga dan parkir OKU",
+    ],
+    eventsPrompt: "Apakah acara komuniti pada hujung minggu ini?",
+    eventsHeading: "Acara komuniti",
+    nearbyRanked: "Hasil ini diisih mengikut anggaran jarak garis lurus.",
+    nearbyTown: "Memaparkan padanan berdasarkan bandar.",
+  },
+  zh: {
+    prompts: [
+      "找我附近的店铺",
+      "找低于RM15的早餐",
+      "找附近有祈祷室的商家",
+      "找无台阶入口并设有无障碍停车位的商家",
+    ],
+    eventsPrompt: "这个周末有什么社区活动？",
+    eventsHeading: "社区活动",
+    nearbyRanked: "这些结果按估算直线距离排序。",
+    nearbyTown: "按城镇显示匹配结果。",
+  },
+} as const;

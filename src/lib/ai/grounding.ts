@@ -5,16 +5,24 @@
 // ============================================================================
 
 import { z } from "zod";
-import { formatMYR, pickLocalized } from "@/lib/i18n";
+import { hasOutletRequirements, type DiscoveryIntent } from "@/lib/ai/intent";
+import type { AiEventsStatus } from "@/lib/ai/event-discovery";
+import {
+  describeFacilityFactually, filterMerchantCardsByAccessibilityAndFacilities, getOutletCoordinates,
+  normalizeOutletAccessibility, summarizeOutletNearbyFacilities,
+} from "@/lib/location";
+import { DICTIONARIES, formatMYR, pickLocalized } from "@/lib/i18n";
 import type { ObservedCatalogContext } from "@/lib/ai/tools";
 import type {
   AiBudgetSummary,
+  AiEventRecommendation,
+  AiOutletEvidence,
   AiDiscoverySuccessResponse,
   AiMerchantRecommendation,
   AiProductRecommendation,
   AiProviderName,
 } from "@/lib/ai/types";
-import type { Locale, TownStatus } from "@/types/hitown";
+import type { Locale, MerchantOutletCard, TownStatus } from "@/types/hitown";
 
 const RawMerchantPickSchema = z.object({
   merchant_id: z.string().min(1).max(120),
@@ -39,6 +47,7 @@ export const AgentRawOutputSchema = z.object({
   reply: z.string().min(1).max(1500),
   merchants: z.array(RawMerchantPickSchema).max(6).optional().default([]),
   products: z.array(RawProductPickSchema).max(8).optional().default([]),
+  events: z.array(z.object({ event_id: z.string().min(1).max(80) })).max(6).optional(),
   budget_summary: RawBudgetSummarySchema.nullable().optional().default(null),
   follow_up_suggestions: z.array(z.string().min(1).max(100)).max(3).optional().default([]),
   data_notes: z.array(z.string().min(1).max(200)).max(4).optional().default([]),
@@ -223,6 +232,85 @@ function buildDeterministicSummaryReply(params: {
   return `Here are ${merchants.length} verified Hi!Town shop(s) and ${products.length} published catalog item(s) matching your request.`;
 }
 
+function outletEvidence(
+  card: MerchantOutletCard,
+  locale: Locale,
+  requirements: ObservedCatalogContext["outletRequirements"],
+  nearby: boolean,
+): AiOutletEvidence {
+  const labels = DICTIONARIES[locale].location;
+  const matches = filterMerchantCardsByAccessibilityAndFacilities([card], requirements)[0]?.matchedEvidence ?? [];
+  const { items } = summarizeOutletNearbyFacilities(card.outlet);
+  const evidence = items.filter(({ facility }) => matches.some(
+    (match) => match.kind === "facility" && match.key === facility.type
+  )).slice(0, 5).map((item) => describeFacilityFactually(item, locale));
+
+  const assertions = normalizeOutletAccessibility(card.outlet.accessibility);
+  for (const key of Object.keys(assertions) as (keyof typeof assertions)[]) {
+    if (!matches.some((match) => match.kind === "accessibility" && match.key === key)) continue;
+    const source = assertions[key].source;
+    const provenance = source === "independently_verified" ? labels.verificationIndependentlyVerified
+      : source === "merchant_declared" ? labels.verificationMerchantDeclared : labels.accessibilityUnknown;
+    evidence.push(labels.accessibilityLabels[key] + " · " + provenance);
+  }
+  return {
+    ...(nearby ? { outlet_coordinates: getOutletCoordinates(card.outlet) } : {}),
+    ...(evidence.length ? { evidence } : {}),
+  };
+}
+
+const eventCopy: Record<Locale, Record<AiEventsStatus, string>> = {
+  en: {
+    available: "Published community event",
+    no_matches: "No approved community events matched your request.",
+    disabled: "Community event discovery is not available yet.",
+    unavailable: "Community event information is temporarily unavailable.",
+    town_inactive: "Community events are unavailable for this town.",
+    invalid_dates: "Choose a valid date or range within the next 60 days, spanning at most 31 days.",
+  },
+  bm: {
+    available: "Acara komuniti yang diterbitkan",
+    no_matches: "Tiada acara komuniti yang diluluskan sepadan dengan permintaan anda.",
+    disabled: "Carian acara komuniti belum tersedia.",
+    unavailable: "Maklumat acara komuniti tidak dapat dicapai buat sementara waktu.",
+    town_inactive: "Acara komuniti tidak tersedia untuk bandar ini.",
+    invalid_dates: "Pilih tarikh sah dalam 60 hari akan datang, dengan julat maksimum 31 hari.",
+  },
+  zh: {
+    available: "已发布的社区活动",
+    no_matches: "未找到符合您要求的已批准社区活动。",
+    disabled: "社区活动搜索尚未开放。",
+    unavailable: "暂时无法获取社区活动信息。",
+    town_inactive: "该城镇暂未开放社区活动。",
+    invalid_dates: "请选择未来 60 天内的有效日期，日期范围最多 31 天。",
+  },
+};
+
+function eventRecommendations(raw: AgentRawOutput, observed: ObservedCatalogContext, locale: Locale) {
+  const events: AiEventRecommendation[] = [];
+  const seen = new Set<string>();
+  if (observed.eventsStatus !== "available") return events;
+  for (const pick of raw.events ?? []) {
+    const event = observed.eventsById.get(pick.event_id);
+    if (!event || seen.has(event.event_id) || event.town_id !== observed.eventsTownId) continue;
+    seen.add(event.event_id);
+    events.push({
+      event_id: event.event_id,
+      title: pickLocalized(event.title, locale),
+      starts_at: event.starts_at,
+      ends_at: event.ends_at,
+      venue: event.venue.name,
+      organizer_name: event.organizer_name,
+      participation_fee_sen: event.participation_fee_sen,
+      cover_image_url: event.cover_image_url,
+      href: "/events/" + encodeURIComponent(event.event_id),
+      reason: eventCopy[locale].available,
+    });
+    if (events.length >= 4) break;
+  }
+  return events;
+}
+
 /**
  * Strictly grounds an AI discovery response against backend-observed catalog records:
  * - Enforces exact `merchant_id` + `outlet_id` matching (rejects mismatched outlet IDs;
@@ -240,8 +328,18 @@ export function groundDiscoveryResponse(params: {
   requestedTownId: string;
   locale: Locale;
   budgetMaxRm?: number | null;
+  intent?: DiscoveryIntent;
 }): AiDiscoverySuccessResponse {
-  const { raw, observed, provider, model, requestedTownId, locale, budgetMaxRm } = params;
+  const { raw, observed, provider, model, requestedTownId, locale, intent } = params;
+  const budgetMaxRm = intent?.budgetMaxRm ?? params.budgetMaxRm;
+  const requiresOutletEvidence = hasOutletRequirements(observed.outletRequirements);
+  const contextual = Boolean(intent?.nearby || intent?.events || requiresOutletEvidence || observed.eventsStatus);
+  const townScope = observed.catalogTownId;
+  const eligibleOutlet = (card: MerchantOutletCard) =>
+    (!townScope || card.outlet.town_id === townScope) &&
+    (observed.townsById.get(card.outlet.town_id)?.status ?? "active") === "active" &&
+    filterMerchantCardsByAccessibilityAndFacilities([card], observed.outletRequirements).length === 1;
+  const maxBudgetSen = budgetMaxRm == null ? null : Math.round(budgetMaxRm * 100);
 
   const seenMerchants = new Set<string>();
   const groundedMerchants: AiMerchantRecommendation[] = [];
@@ -269,7 +367,8 @@ export function groundDiscoveryResponse(params: {
       }
     }
 
-    if (card.merchant.is_active === false || card.outlet.is_active === false) {
+    if (!eligibleOutlet(card) ||
+        (intent && maxBudgetSen !== null && (card.product_count === 0 || card.highlight_price_sen > maxBudgetSen))) {
       droppedInvalidEntities = true;
       continue;
     }
@@ -298,22 +397,24 @@ export function groundDiscoveryResponse(params: {
       product_count: card.product_count,
       cover_image_url: card.merchant.cover_image_url,
       href: `/m/${encodeURIComponent(card.merchant.id)}?outlet=${encodeURIComponent(card.outlet.id)}`,
-      reason: (cleanedReason.cleaned || pickLocalized(card.merchant.tagline, locale)).slice(0, 180),
+      reason: intent || contextual ? "" : (cleanedReason.cleaned || pickLocalized(card.merchant.tagline, locale)).slice(0, 180),
+      ...outletEvidence(card, locale, observed.outletRequirements, intent?.nearby === true),
     });
 
     if (groundedMerchants.length >= 4) break;
   }
 
-  const maxBudgetSen =
-    typeof budgetMaxRm === "number" && Number.isFinite(budgetMaxRm) && budgetMaxRm > 0
-      ? Math.round(budgetMaxRm * 100)
-      : null;
-
   const seenProducts = new Set<string>();
   const groundedProducts: AiProductRecommendation[] = [];
 
   for (const pick of raw.products) {
-    const prod = observed.productsById.get(pick.product_id);
+    const exact = pick.merchant_id && pick.outlet_id
+      ? observed.productsByOutletKey.get(pick.merchant_id + "::" + pick.outlet_id + "::" + pick.product_id)
+      : undefined;
+    const candidates = [...observed.productsByOutletKey.values()].filter((p) =>
+      p.id === pick.product_id && (!pick.merchant_id || p.merchant_id === pick.merchant_id) &&
+      (!pick.outlet_id || p.outlet_id === pick.outlet_id));
+    const prod = exact ?? (candidates.length === 1 ? candidates[0] : undefined);
     if (!prod || !prod.is_available) {
       droppedInvalidEntities = true;
       continue;
@@ -329,7 +430,7 @@ export function groundDiscoveryResponse(params: {
     }
     // Verify parent outlet card if present is active
     const parentCard = observed.merchantsByOutletKey.get(`${prod.merchant_id}::${prod.outlet_id}`);
-    if (parentCard && (parentCard.merchant.is_active === false || parentCard.outlet.is_active === false)) {
+    if (!parentCard || parentCard.outlet.town_id !== prod.town_id || !eligibleOutlet(parentCard)) {
       droppedInvalidEntities = true;
       continue;
     }
@@ -337,8 +438,9 @@ export function groundDiscoveryResponse(params: {
       droppedInvalidEntities = true;
       continue;
     }
-    if (seenProducts.has(prod.id)) continue;
-    seenProducts.add(prod.id);
+    const productKey = prod.merchant_id + "::" + prod.outlet_id + "::" + prod.id;
+    if (seenProducts.has(productKey)) continue;
+    seenProducts.add(productKey);
 
     const rawReason = (pick.reason || pickLocalized(prod.description, locale)).trim();
     const cleanedReason = stripUnsupportedClaims(rawReason);
@@ -359,7 +461,8 @@ export function groundDiscoveryResponse(params: {
       is_available: prod.is_available,
       fulfillment_modes: prod.fulfillment_modes,
       href: `/m/${encodeURIComponent(prod.merchant_id)}?outlet=${encodeURIComponent(prod.outlet_id)}`,
-      reason: (cleanedReason.cleaned || pickLocalized(prod.description, locale)).slice(0, 180),
+      reason: intent || contextual ? "" : (cleanedReason.cleaned || pickLocalized(prod.description, locale)).slice(0, 180),
+      ...outletEvidence(parentCard, locale, observed.outletRequirements, intent?.nearby === true),
     });
 
     if (groundedProducts.length >= 6) break;
@@ -368,10 +471,9 @@ export function groundDiscoveryResponse(params: {
   // Family/group meal truthfulness check & deterministic budget estimate
   let budgetSummary: AiBudgetSummary | null = null;
   const effectiveBudgetRm =
-    raw.budget_summary?.budget_rm ??
     (typeof budgetMaxRm === "number" && Number.isFinite(budgetMaxRm) && budgetMaxRm > 0
       ? budgetMaxRm
-      : null);
+      : raw.budget_summary?.budget_rm ?? null);
   const partySize = raw.budget_summary?.party_size ?? null;
   const estimatedTotalSen = groundedProducts.reduce((sum, p) => sum + p.price_sen, 0);
   const insufficientGroupMeal =
@@ -394,7 +496,7 @@ export function groundDiscoveryResponse(params: {
     } else {
       const cleanedNote = stripUnsupportedClaims(raw.budget_summary?.note?.trim() || "");
       if (cleanedNote.strippedUnsupported) strippedAnyClaim = true;
-      note = cleanedNote.cleaned ? `${cleanedNote.cleaned} ${disclaimer}` : disclaimer;
+      note = !intent && !contextual && cleanedNote.cleaned ? `${cleanedNote.cleaned} ${disclaimer}` : disclaimer;
     }
 
     budgetSummary = {
@@ -423,7 +525,7 @@ export function groundDiscoveryResponse(params: {
     groundedMerchants.length === 0 &&
     groundedProducts.length === 0;
 
-  const finalReply =
+  let finalReply =
     modelPickedItemsButAllDropped || cleanedReply.cleaned.length < 10
       ? buildDeterministicSummaryReply({
           locale,
@@ -433,16 +535,49 @@ export function groundDiscoveryResponse(params: {
         })
       : cleanedReply.cleaned;
 
+  const events = eventRecommendations(raw, observed, locale);
+  if (events.length) {
+    finalReply = ({
+      en: "Here are the approved community events I found.",
+      bm: "Berikut ialah acara komuniti yang diluluskan dan sepadan.",
+      zh: "以下是符合条件的已批准社区活动。",
+    })[locale];
+  } else if (intent?.events || observed.eventsStatus) {
+    const status = observed.eventsStatus ?? "unavailable";
+    finalReply = eventCopy[locale][status === "available" ? "no_matches" : status];
+  } else if (intent || contextual) {
+    finalReply = buildDeterministicSummaryReply({
+      locale, merchants: groundedMerchants, products: groundedProducts, townStatus: resolvedTownStatus,
+    });
+    if (!groundedMerchants.length && !groundedProducts.length) {
+      if (observed.catalogErrors.length) {
+        finalReply = getCatalogUnavailableNote(locale);
+      } else if (requiresOutletEvidence && resolvedTownStatus === "active") {
+        finalReply = ({
+          en: "I could not confirm a listed outlet that meets your accessibility or facility requirements.",
+          bm: "Saya tidak dapat mengesahkan premis yang memenuhi keperluan kebolehcapaian atau kemudahan anda.",
+          zh: "未能核实符合您无障碍或设施要求的商家。",
+        })[locale];
+      } else if (resolvedTownStatus !== "active") {
+        const name = pickLocalized(observed.townsById.get(resolvedTownId)?.name, locale);
+        if (name) finalReply = name + " · " + finalReply;
+      }
+    } else {
+      const names = [...new Set([...groundedMerchants, ...groundedProducts].map((pick) => pick.merchant_name))];
+      finalReply += " " + names.slice(0, 3).join(locale === "zh" ? "、" : ", ") + ".";
+    }
+  }
+
   const dataNotes: string[] = [];
-  for (const rawNote of raw.data_notes) {
+  for (const rawNote of intent || contextual ? [] : raw.data_notes) {
     const cleaned = stripUnsupportedClaims(rawNote);
     if (cleaned.strippedUnsupported) strippedAnyClaim = true;
     if (cleaned.cleaned) dataNotes.push(cleaned.cleaned);
   }
-  if (strippedAnyClaim) {
+  if (strippedAnyClaim && !intent && !contextual) {
     dataNotes.push(getVerificationNote(locale));
   }
-  if (observed.catalogErrors.length > 0) {
+  if (observed.catalogErrors.length && finalReply !== getCatalogUnavailableNote(locale)) {
     dataNotes.push(getCatalogUnavailableNote(locale));
   }
   if (droppedInvalidEntities && modelPickedItemsButAllDropped) {
@@ -460,12 +595,16 @@ export function groundDiscoveryResponse(params: {
     provider,
     model,
     reply: finalReply,
-    town_id: resolvedTownId,
+    town_id: observed.eventsTownId || resolvedTownId,
     town_status: resolvedTownStatus,
     merchants: groundedMerchants,
     products: groundedProducts,
+    ...(events.length ? { events } : {}),
+    ...(intent?.nearby ? { nearby: true } : {}),
     budget_summary: budgetSummary,
-    follow_up_suggestions: raw.follow_up_suggestions.slice(0, 3),
+    follow_up_suggestions: contextual ? [] : raw.follow_up_suggestions
+      .filter((question) => !intent || /^[^.!?]+[?？]$/u.test(question))
+      .slice(0, 3),
     data_notes: Array.from(new Set(dataNotes)).slice(0, 4),
     grounded: true,
     tools_used: Array.from(new Set(observed.toolsUsed)),

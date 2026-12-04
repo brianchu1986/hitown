@@ -785,6 +785,8 @@ export interface OutletFacilityAccessibilityFilter {
   requiredFacilityTypes?: readonly OutletNearbyFacilityType[];
   /** Each group requires at least one matching disclosed facility type (e.g. onsite_surau OR nearby_surau). */
   anyFacilityGroups?: ReadonlyArray<readonly OutletNearbyFacilityType[]>;
+  /** Accept a positive outlet assertion or a separately disclosed accessible parking facility. */
+  requireAccessibleParking?: boolean;
   /** Optional strict town boundary isolation. */
   townId?: string;
   /** Defaults to `true`: excludes inactive/unpublished outlets and merchants. */
@@ -880,6 +882,24 @@ export function filterMerchantCardsByAccessibilityAndFacilities(
 
     const facilities = normalizeOutletNearbyFacilities(card.outlet.nearby_facilities);
     const facilityByType = new Map(facilities.map((f) => [f.type, f]));
+
+    if (filter.requireAccessibleParking) {
+      const assertion = card.outlet.accessibility?.oku_parking;
+      const facility = facilityByType.get("accessible_parking");
+      if (assertion?.status === "yes") {
+        matchedEvidence.push({
+          kind: "accessibility", key: "oku_parking",
+          source: assertion.source, lastVerifiedAt: assertion.last_verified_at,
+        });
+      } else if (facility) {
+        matchedEvidence.push({
+          kind: "facility", key: facility.type, facilityName: facility.name,
+          source: facility.source, lastVerifiedAt: facility.last_verified_at,
+        });
+      } else {
+        continue;
+      }
+    }
 
     // 2. Exact required facility types
     for (const facType of requiredFacs) {

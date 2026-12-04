@@ -38,7 +38,10 @@ import {
   createBrowserSpeechRecognitionAdapter,
   createBrowserSpeechSynthesisAdapter,
 } from "@/lib/ai/voice";
-import { formatMYR } from "@/lib/i18n";
+import { AI_CONTEXTUAL_DISCOVERY_COPY, formatMYR } from "@/lib/i18n";
+import { rankNearbyRecommendations, redactCoordinateText } from "@/lib/ai/intent";
+import { formatEventDateTimeMYT, formatEventFeeDisplay, isEventsEnabledInCategories } from "@/lib/events-shared";
+import { evaluateSessionGpsQuality, formatApproximateDistance } from "@/lib/location";
 import type { Locale } from "@/types/hitown";
 
 interface AskHiTownAiProps {
@@ -71,7 +74,11 @@ export function AskHiTownAi({
   speechAdapter: injectedSpeechAdapter,
 }: AskHiTownAiProps) {
   const pathname = usePathname();
-  const { locale, t, personalization, authMode, authUser } = useApp();
+  const { locale, t, personalization, authMode, authUser, categories, sessionLocation, requestSessionLocation } = useApp();
+  const copy = AI_CONTEXTUAL_DISCOVERY_COPY[locale];
+  const eventsAvailable = isEventsEnabledInCategories(categories);
+  const sessionCoordinates = sessionLocation.status === "granted" && !evaluateSessionGpsQuality(sessionLocation).isStale
+    ? sessionLocation.coordinates : null;
   const ai = t.aiDiscovery;
   const voiceCopy = ai.voice;
   const isRegisteredUser = authMode === "authenticated" && Boolean(authUser && !authUser.isAnonymous);
@@ -244,7 +251,7 @@ export function AskHiTownAi({
 
   const submitPrompt = useCallback(
     async (rawPrompt: string, overrideBudget?: number | null) => {
-      const prompt = rawPrompt.trim();
+      const prompt = redactCoordinateText(rawPrompt).trim();
       if (!prompt || loading || aiEnabled === false || !isRegisteredUser) return;
 
       stopAllVoiceActivity();
@@ -1009,7 +1016,7 @@ export function AskHiTownAi({
             <div className="space-y-1.5">
               <p className="text-[11px] font-extrabold text-[#667085]">{ai.suggestedTitle}</p>
               <div className="flex flex-wrap gap-1.5">
-                {ai.suggestedPrompts.map((suggestion) => (
+                {[...copy.prompts, ...(eventsAvailable ? [copy.eventsPrompt] : [])].map((suggestion) => (
                   <button
                     key={suggestion}
                     type="button"
@@ -1211,6 +1218,21 @@ export function AskHiTownAi({
                         </div>
                       )}
 
+                      {item.response.nearby && (
+                        <div className="flex flex-wrap items-center gap-2 text-xs text-[#667085]">
+                          <span>{sessionCoordinates && [...item.response.merchants, ...item.response.products]
+                            .some((pick) => pick.town_id === activeTownId && pick.outlet_coordinates)
+                            ? copy.nearbyRanked : copy.nearbyTown}</span>
+                          {!sessionCoordinates && (
+                            <button type="button" onClick={requestSessionLocation}
+                              disabled={sessionLocation.status === "locating"}
+                              className="font-bold text-[#003D2B] underline">
+                              {t.location.useMyLocation}
+                            </button>
+                          )}
+                        </div>
+                      )}
+
                       {/* Grounded Merchant Cards */}
                       {item.response.merchants.length > 0 && (
                         <div className="space-y-2">
@@ -1218,7 +1240,8 @@ export function AskHiTownAi({
                             {ai.merchantsHeading}
                           </p>
                           <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                            {item.response.merchants.map((m) => (
+                            {rankNearbyRecommendations(item.response.merchants, activeTownId,
+                              item.response.nearby ? sessionCoordinates : null).map(({ item: m, distance }) => (
                               <Link
                                 key={`${m.merchant_id}::${m.outlet_id}`}
                                 href={m.href}
@@ -1261,6 +1284,12 @@ export function AskHiTownAi({
                                       <span className="truncate">{m.operating_hours_text}</span>
                                     </p>
                                   )}
+                                  {distance !== null && (
+                                    <p className="text-[11px] text-[#667085]">{formatApproximateDistance(distance, locale)}</p>
+                                  )}
+                                  {m.evidence?.map((fact) => (
+                                    <p key={fact} className="mt-1 text-[11px] text-[#003D2B]">{fact}</p>
+                                  ))}
                                   {m.reason && (
                                     <p className="mt-1 line-clamp-2 text-[11px] text-[#202520]">
                                       {m.reason}
@@ -1284,9 +1313,10 @@ export function AskHiTownAi({
                             {ai.productsHeading}
                           </p>
                           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                            {item.response.products.map((p) => (
+                            {rankNearbyRecommendations(item.response.products, activeTownId,
+                              item.response.nearby ? sessionCoordinates : null).map(({ item: p, distance }) => (
                               <Link
-                                key={p.product_id}
+                                key={p.outlet_id + ":" + p.product_id}
                                 href={p.href}
                                 className="flex items-start gap-2.5 rounded-2xl bg-white p-2.5 border border-[#003D2B]/10 hover:border-[#FF6500] transition-colors"
                               >
@@ -1310,6 +1340,12 @@ export function AskHiTownAi({
                                     <Store className="h-3 w-3 text-[#FF6500] shrink-0" />
                                     <span className="truncate">{p.merchant_name}</span>
                                   </p>
+                                  {p.evidence?.map((fact) => (
+                                    <p key={fact} className="mt-1 text-[11px] text-[#003D2B]">{fact}</p>
+                                  ))}
+                                  {distance !== null && (
+                                    <p className="text-[11px] text-[#667085]">{formatApproximateDistance(distance, locale)}</p>
+                                  )}
                                   <div className="mt-1 flex items-center justify-between gap-2">
                                     <span className="text-xs font-extrabold text-[#003D2B]">
                                       {formatMYR(p.price_sen)}
@@ -1319,6 +1355,32 @@ export function AskHiTownAi({
                                       <ArrowRight className="h-3 w-3" />
                                     </span>
                                   </div>
+                                </div>
+                              </Link>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      {eventsAvailable && !!item.response.events?.length && (
+                        <div className="space-y-2">
+                          <p className="text-[11px] font-extrabold uppercase tracking-wider text-[#003D2B]">
+                            {copy.eventsHeading}
+                          </p>
+                          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+                            {item.response.events.map((event) => (
+                              <Link key={event.event_id} href={event.href}
+                                className="flex items-start gap-2.5 rounded-2xl border border-[#003D2B]/10 bg-white p-2.5 hover:border-[#FF6500]">
+                                <div className="h-14 w-14 shrink-0 overflow-hidden rounded-xl bg-[#E8F3EC]">
+                                  <MerchantCoverImage coverImageUrl={event.cover_image_url ?? ""}
+                                    alt={event.title} width={56} height={56} loading="lazy" compactPlaceholder />
+                                </div>
+                                <div className="min-w-0 space-y-0.5 text-[11px] text-[#667085]">
+                                  <p className="text-xs font-extrabold text-[#003D2B]">{event.title}</p>
+                                  <p>{formatEventDateTimeMYT(event.starts_at, event.ends_at, locale).compactLabel}</p>
+                                  <p>{event.venue} · {event.organizer_name}</p>
+                                  <p>{formatEventFeeDisplay(event.participation_fee_sen, {
+                                    free: t.events.feeFree, unspecified: t.events.feeNotSpecified,
+                                  }).label}</p>
                                 </div>
                               </Link>
                             ))}
