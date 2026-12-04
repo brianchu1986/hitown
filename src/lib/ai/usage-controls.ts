@@ -8,10 +8,12 @@ import type { AiProviderEnvLike } from "@/lib/ai/provider";
 import type { AiProviderName } from "@/lib/ai/types";
 
 export const DEFAULT_USER_DAILY_LIMIT = 10;
-export const DEFAULT_GLOBAL_DAILY_LIMIT = 200;
+export const DEFAULT_GLOBAL_DAILY_LIMIT = 25;
+export const DEFAULT_DIRECT_USER_DAILY_LIMIT = 60;
+export const DEFAULT_DIRECT_GLOBAL_DAILY_LIMIT = 500;
 export const DEFAULT_USER_CONCURRENCY_LIMIT = 1;
 export const DEFAULT_GLOBAL_DAILY_TOKEN_LIMIT = 500_000;
-export const DEFAULT_GLOBAL_DAILY_SPEND_CAP_USD = 2.0;
+export const DEFAULT_GLOBAL_DAILY_SPEND_CAP_USD = 0.50;
 
 export const HARD_MAX_AGENT_TURNS = 4;
 export const HARD_MAX_TOOL_CALLS = 6;
@@ -23,6 +25,8 @@ export const DEFAULT_MAX_INPUT_CONTEXT_CHARS = 3_600;
 export interface AiUsageLimitsConfig {
   userDailyLimit: number;
   globalDailyLimit: number;
+  directUserDailyLimit: number;
+  directGlobalDailyLimit: number;
   userConcurrencyLimit: number;
   globalDailyTokenLimit: number;
   globalDailySpendCapUsd: number;
@@ -41,6 +45,8 @@ export interface AiUsageEnvLike extends AiProviderEnvLike {
   AI_TEST_ACCOUNT_USER_IDS?: string;
   AI_USER_DAILY_LIMIT?: string;
   AI_GLOBAL_DAILY_LIMIT?: string;
+  AI_DIRECT_USER_DAILY_LIMIT?: string;
+  AI_DIRECT_GLOBAL_DAILY_LIMIT?: string;
   AI_USER_CONCURRENCY_LIMIT?: string;
   AI_GLOBAL_DAILY_TOKEN_LIMIT?: string;
   AI_GLOBAL_DAILY_SPEND_CAP_USD?: string;
@@ -108,57 +114,24 @@ export function isUserAllowedForControlledAiTest(
 }
 
 export interface PreFlightAiBudgetEstimate {
-  reservedInputTokens: number;
-  reservedOutputTokens: number;
   reservedTokens: number;
   reservedCostUsd: number;
 }
 
 /**
- * Computes a bounded, conservative pre-flight token & USD cost reservation before
- * invoking DeepSeek/OpenAI so concurrent cross-isolate requests can NEVER exceed
- * daily global token or daily spend caps.
+ * Hold the whole bounded request budget before dispatch. Pricing the highest
+ * possible cost per token covers any mix of input and output across turns.
  */
 export function estimatePreFlightAiBudget(params: {
   provider: AiProviderName;
   model: string;
   limits: AiUsageLimitsConfig;
-  promptChars: number;
-  historyChars?: number;
 }): PreFlightAiBudgetEstimate {
-  const safePromptChars = Math.max(0, Math.min(2_000, Math.floor(params.promptChars || 0)));
-  const safeHistoryChars = Math.max(
-    0,
-    Math.min(params.limits.maxInputContextChars, Math.floor(params.historyChars || 0))
-  );
-  // Conservative char-to-token conversion (~3 chars/token for mixed EN/BM/ZH) plus
-  // system instructions, tool schemas, and tool-result overhead across up to 2 turns.
-  const userContextTokens = Math.ceil((safePromptChars + safeHistoryChars) / 3);
-  const reservedOutputTokens = Math.max(
-    128,
-    Math.min(params.limits.maxOutputTokens, params.limits.maxRequestTotalTokens)
-  );
-  // Two fixture turns consume roughly 5,000 input tokens with the expanded schemas and
-  // observed evidence. The per-turn meter checks the full context before each provider call.
-  const rawInputTokens = 5_400 + userContextTokens * 2;
-  const maxAllowedInput = Math.max(0, params.limits.maxRequestTotalTokens - reservedOutputTokens);
-  const reservedInputTokens = Math.max(256, Math.min(maxAllowedInput, rawInputTokens));
-  const reservedTokens = Math.min(
-    params.limits.maxRequestTotalTokens,
-    reservedInputTokens + reservedOutputTokens
-  );
-  const reservedCostUsd = estimateAiCostUsd({
-    provider: params.provider,
-    model: params.model,
-    inputTokens: reservedInputTokens,
-    outputTokens: reservedOutputTokens,
-  });
-
+  const reservedTokens = params.limits.maxRequestTotalTokens;
+  const pricing = resolveAiModelPricing(params.provider, params.model);
   return {
-    reservedInputTokens,
-    reservedOutputTokens,
     reservedTokens,
-    reservedCostUsd,
+    reservedCostUsd: Math.ceil(reservedTokens * Math.max(pricing.input, pricing.output)) / 1_000_000,
   };
 }
 
@@ -186,6 +159,8 @@ export function resolveAiUsageLimits(env: AiUsageEnvLike = process.env): AiUsage
   return {
     userDailyLimit: clampInt(env.AI_USER_DAILY_LIMIT, DEFAULT_USER_DAILY_LIMIT, 1, 500),
     globalDailyLimit: clampInt(env.AI_GLOBAL_DAILY_LIMIT, DEFAULT_GLOBAL_DAILY_LIMIT, 1, 50_000),
+    directUserDailyLimit: clampInt(env.AI_DIRECT_USER_DAILY_LIMIT, DEFAULT_DIRECT_USER_DAILY_LIMIT, 1, 1_000),
+    directGlobalDailyLimit: clampInt(env.AI_DIRECT_GLOBAL_DAILY_LIMIT, DEFAULT_DIRECT_GLOBAL_DAILY_LIMIT, 1, 50_000),
     userConcurrencyLimit: clampInt(
       env.AI_USER_CONCURRENCY_LIMIT,
       DEFAULT_USER_CONCURRENCY_LIMIT,
@@ -292,6 +267,8 @@ export type AiQuotaDenialReason =
   | "USER_CONCURRENCY_LIMIT"
   | "USER_DAILY_LIMIT"
   | "GLOBAL_DAILY_LIMIT"
+  | "DIRECT_USER_DAILY_LIMIT"
+  | "DIRECT_GLOBAL_DAILY_LIMIT"
   | "GLOBAL_TOKEN_LIMIT"
   | "GLOBAL_SPEND_CAP"
   | "REQUEST_REPLAY_BLOCKED";
@@ -305,8 +282,6 @@ export type AiReservationOutcome =
       requestId: string;
       reservedTokens?: number;
       reservedCostUsd?: number;
-      remainingDailyTokens?: number;
-      remainingDailySpendUsd?: number;
     }
   | {
       allowed: false;
@@ -319,8 +294,9 @@ export interface AiUsageStore {
   reserve: (params: {
     requestId: string;
     userId: string;
-    provider: AiProviderName;
-    model: string;
+    mode: "direct" | "model" | "promote";
+    provider?: AiProviderName;
+    model?: string;
     limits: AiUsageLimitsConfig;
     reservedTokens?: number;
     reservedCostUsd?: number;
@@ -328,6 +304,7 @@ export interface AiUsageStore {
   reconcile: (params: {
     requestId: string;
     userId: string;
+    execution: "direct" | "model";
     status: AiTerminalUsageStatus;
     inputTokens: number;
     outputTokens: number;
@@ -348,13 +325,16 @@ export class AiQuotaStoreUnavailableError extends Error {
 export function createSupabaseAiUsageStore(serviceClient: SupabaseClient): AiUsageStore {
   return {
     async reserve(params): Promise<AiReservationOutcome> {
-      const { data, error } = await serviceClient.rpc("hitown_reserve_ai_discovery_usage", {
+      const { data, error } = await serviceClient.rpc("hitown_admit_ai_discovery_v2", {
         p_request_id: params.requestId,
         p_user_id: params.userId,
+        p_mode: params.mode,
         p_provider: params.provider,
         p_model: params.model,
         p_user_daily_limit: params.limits.userDailyLimit,
         p_global_daily_limit: params.limits.globalDailyLimit,
+        p_direct_user_daily_limit: params.limits.directUserDailyLimit,
+        p_direct_global_daily_limit: params.limits.directGlobalDailyLimit,
         p_user_concurrency_limit: params.limits.userConcurrencyLimit,
         p_global_daily_token_limit: params.limits.globalDailyTokenLimit,
         p_global_daily_spend_cap_usd: params.limits.globalDailySpendCapUsd,
@@ -371,41 +351,18 @@ export function createSupabaseAiUsageStore(serviceClient: SupabaseClient): AiUsa
 
       const row = data as Record<string, unknown>;
       if (row.allowed === true) {
-        const reservedTokens =
-          typeof row.reserved_tokens === "number" ? row.reserved_tokens : params.reservedTokens;
-        const reservedCostUsd =
-          typeof row.reserved_cost_usd === "number"
-            ? row.reserved_cost_usd
-            : params.reservedCostUsd;
-        const globalTokensAfter =
-          typeof row.global_daily_tokens === "number" ? row.global_daily_tokens : Number(row.global_daily_tokens);
-        const globalSpendAfter =
-          typeof row.global_daily_spend_usd === "number"
-            ? row.global_daily_spend_usd
-            : Number(row.global_daily_spend_usd);
-        // Allowance available for THIS request = remaining global headroom + this request's own reservation
-        const remainingDailyTokens = Number.isFinite(globalTokensAfter)
-          ? Math.max(
-              reservedTokens ?? 0,
-              params.limits.globalDailyTokenLimit - globalTokensAfter + (reservedTokens ?? 0)
-            )
-          : undefined;
-        const remainingDailySpendUsd = Number.isFinite(globalSpendAfter)
-          ? Number(
-              Math.max(
-                reservedCostUsd ?? 0,
-                params.limits.globalDailySpendCapUsd - globalSpendAfter + (reservedCostUsd ?? 0)
-              ).toFixed(6)
-            )
-          : undefined;
+        const reservedTokens = Number(row.reserved_tokens);
+        const reservedCostUsd = Number(row.reserved_cost_usd);
+        if (row.duplicate !== true && (row.request_id !== params.requestId ||
+            (params.mode !== "direct" && (!Number.isInteger(reservedTokens) || reservedTokens <= 0 ||
+              !Number.isFinite(reservedCostUsd) || reservedCostUsd <= 0)))) {
+          throw new AiQuotaStoreUnavailableError("Invalid durable admission budget.");
+        }
         return {
           allowed: true,
           duplicate: row.duplicate === true,
           requestId: typeof row.request_id === "string" ? row.request_id : params.requestId,
-          reservedTokens,
-          reservedCostUsd,
-          remainingDailyTokens,
-          remainingDailySpendUsd,
+          ...(params.mode === "direct" ? {} : { reservedTokens, reservedCostUsd }),
         };
       }
 
@@ -414,6 +371,8 @@ export function createSupabaseAiUsageStore(serviceClient: SupabaseClient): AiUsa
         "USER_CONCURRENCY_LIMIT",
         "USER_DAILY_LIMIT",
         "GLOBAL_DAILY_LIMIT",
+        "DIRECT_USER_DAILY_LIMIT",
+        "DIRECT_GLOBAL_DAILY_LIMIT",
         "GLOBAL_TOKEN_LIMIT",
         "GLOBAL_SPEND_CAP",
         "REQUEST_REPLAY_BLOCKED",
@@ -435,17 +394,22 @@ export function createSupabaseAiUsageStore(serviceClient: SupabaseClient): AiUsa
     },
 
     async reconcile(params): Promise<void> {
-      const { error } = await serviceClient.rpc("hitown_reconcile_ai_discovery_usage", {
+      const common = {
         p_request_id: params.requestId,
         p_user_id: params.userId,
         p_status: params.status,
-        p_input_tokens: Math.max(0, Math.floor(params.inputTokens)),
-        p_output_tokens: Math.max(0, Math.floor(params.outputTokens)),
-        p_estimated_cost_usd: Math.max(0, Number(params.estimatedCostUsd.toFixed(6))),
         p_tool_calls_count: Math.max(0, Math.floor(params.toolCallsCount)),
         p_latency_ms: Math.max(0, Math.floor(params.latencyMs)),
-        p_charge_unknown: params.chargeUnknown === true,
-      });
+      };
+      const { error } = params.execution === "direct"
+        ? await serviceClient.rpc("hitown_reconcile_direct_discovery_v2", common)
+        : await serviceClient.rpc("hitown_reconcile_model_discovery_v2", {
+            ...common,
+            p_input_tokens: Math.max(0, Math.floor(params.inputTokens)),
+            p_output_tokens: Math.max(0, Math.floor(params.outputTokens)),
+            p_estimated_cost_usd: Math.max(0, Number(params.estimatedCostUsd.toFixed(6))),
+            p_charge_unknown: params.chargeUnknown === true,
+          });
 
       if (error) {
         // Log redacted diagnostic only; never rethrow over the user response path

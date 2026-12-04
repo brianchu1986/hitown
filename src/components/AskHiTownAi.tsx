@@ -42,7 +42,7 @@ import {
   createBrowserSpeechSynthesisAdapter,
 } from "@/lib/ai/voice";
 import { createBrowserMicrophoneLevelAdapter, startMicrophoneTest } from "@/lib/ai/microphone";
-import { AI_CONTEXTUAL_DISCOVERY_COPY, AI_MICROPHONE_COPY, formatMYR } from "@/lib/i18n";
+import { AI_CONTEXTUAL_DISCOVERY_COPY, AI_DISCOVERY_QUOTA_COPY, AI_MICROPHONE_COPY, formatMYR } from "@/lib/i18n";
 import { rankNearbyRecommendations, redactCoordinateText } from "@/lib/ai/intent";
 import { clearsConversationBudget } from "@/lib/ai/conversation";
 import { formatEventDateTimeMYT, formatEventFeeDisplay, isEventsEnabledInCategories } from "@/lib/events-shared";
@@ -384,6 +384,7 @@ export function AskHiTownAi({
           headers: {
             "Content-Type": "application/json",
             Authorization: `Bearer ${accessToken}`,
+            "Idempotency-Key": globalThis.crypto?.randomUUID?.() ?? exchangeId,
           },
           signal: controller.signal,
           body: JSON.stringify({
@@ -761,7 +762,7 @@ export function AskHiTownAi({
     void submitPrompt(input);
   };
 
-  const latestExchange = exchanges[exchanges.length - 1];
+  const followUpResponse = exchanges.slice().reverse().find((item) => item.response)?.response;
 
   return (
     <section
@@ -1191,7 +1192,9 @@ export function AskHiTownAi({
                         <div className="min-w-0">
                           <p className="text-xs font-extrabold text-[#003D2B]">
                             {item.error.code === "QUOTA_EXCEEDED"
-                              ? ai.quotaReachedTitle
+                              ? AI_DISCOVERY_QUOTA_COPY[locale].modelTitle
+                              : item.error.code === "DIRECT_QUOTA_EXCEEDED"
+                              ? AI_DISCOVERY_QUOTA_COPY[locale].directTitle
                               : item.error.code === "CONCURRENCY_LIMIT"
                               ? ai.concurrencyBusyTitle
                               : item.error.code === "AUTH_REQUIRED" ||
@@ -1515,15 +1518,15 @@ export function AskHiTownAi({
               ))}
 
               {/* Follow-up actions from the latest grounded response */}
-              {latestExchange?.response?.follow_up_actions &&
-                latestExchange.response.follow_up_actions.length > 0 &&
+              {followUpResponse?.follow_up_actions &&
+                followUpResponse.follow_up_actions.length > 0 &&
                 !loading && (
                   <div className="space-y-1.5 pt-1">
                     <p className="text-[11px] font-extrabold text-[#667085]">
                       {ai.followUpTitle}
                     </p>
                     <div className="flex flex-wrap gap-1.5">
-                      {latestExchange.response.follow_up_actions.map(({ label, action }) => (
+                      {followUpResponse.follow_up_actions.map(({ label, action }) => (
                         <button
                           key={JSON.stringify(action)}
                           type="button"

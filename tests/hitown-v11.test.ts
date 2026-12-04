@@ -3951,6 +3951,41 @@ describe("HT-AI01 — Hi!Town AI Local Discovery (OpenAI Agents SDK & DeepSeek)"
     assert.deepEqual(stale.products, []);
   });
 
+  it("serves a catalog action without model credentials or paid reservation", async () => {
+    const { card, options } = await buildConversationFixture();
+    const reserved: Array<Parameters<AiUsageStore["reserve"]>[0]> = [];
+    const reconciled: Array<Parameters<AiUsageStore["reconcile"]>[0]> = [];
+    const result = await handleAiDiscoverRequest(new Request("https://hitown.my/api/ai/discover", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Idempotency-Key": "catalog_only",
+        "CF-Connecting-IP": "198.51.100.107" },
+      body: JSON.stringify({ prompt: "Show menu & prices", townId: "batu_pahat", locale: "en", followUpAction: {
+        type: "view_merchant_catalog", town_id: "batu_pahat",
+        outlet: { merchant_id: card.merchant.id, outlet_id: card.outlet.id },
+      } }),
+    }), {
+      env: { HITOWN_AI_ENABLED: "true", AI_PROVIDER: "deepseek" },
+      authenticate: async () => ({
+        user: { id: "11111111-1111-4111-8111-111111111111", email: "direct@example.test", is_anonymous: false } as never,
+        accessToken: "catalog-test", userClient: {} as never,
+      }),
+      usageStore: {
+        async reserve(p) {
+          reserved.push(p);
+          return { allowed: true, duplicate: false, requestId: p.requestId };
+        },
+        async reconcile(p) { reconciled.push(p); },
+      },
+      agentOptions: { repository: options.repository },
+    });
+    assert.equal(result.status, 200);
+    assert.equal((await result.json()).products.length, 6);
+    assert.deepEqual(reserved.map((p) => [p.mode, p.provider, p.reservedTokens, p.reservedCostUsd]),
+      [["direct", undefined, undefined, undefined]]);
+    assert.deepEqual(reconciled.map((p) => [p.execution, p.inputTokens, p.outputTokens, p.estimatedCostUsd]),
+      [["direct", 0, 0, 0]]);
+  });
+
   it("keeps focused products and search terms through informational, empty and temporarily unavailable turns", async () => {
     const { state, card, ask } = await buildConversationFixture();
     const menu = (await ask("Show Muu Tea Cafe's menu.")).response;
@@ -4622,7 +4657,8 @@ describe("HT-AI01B — Secure AI Activation, Atomic Usage Controls & Grounding H
     // 3. Reconciles tokens & spend even when provider fails on turn 2
     const reconciledRecords: Array<Parameters<AiUsageStore["reconcile"]>[0]> = [];
     const trackingStore: AiUsageStore = {
-      reserve: async (p) => ({ allowed: true, duplicate: false, requestId: p.requestId }),
+      reserve: async (p) => ({ allowed: true, duplicate: false, requestId: p.requestId,
+        reservedTokens: p.reservedTokens, reservedCostUsd: p.reservedCostUsd }),
       reconcile: async (rec) => {
         reconciledRecords.push(rec);
       },
@@ -4671,6 +4707,7 @@ describe("HT-AI01B — Secure AI Activation, Atomic Usage Controls & Grounding H
     assert.equal(reconciledRecords[0].outputTokens, 50);
     assert.equal(reconciledRecords[0].toolCallsCount, 1);
     assert.ok(reconciledRecords[0].estimatedCostUsd > 0);
+    assert.equal(reconciledRecords[0].chargeUnknown, true);
 
     // 4. Caller AbortController triggers 499 + reconciled `aborted` status
     const abortCtrl = new AbortController();
@@ -5290,17 +5327,15 @@ describe("HT-AI01C — Atomic AI Budget Reservations, In-Flight Accounting & Con
     getOutletCatalog: async () => null,
   });
 
-  it("reserves bounded pre-flight tokens/cost, blocks duplicate/replayed requests, and reconciles timeout/abort input tokens", async () => {
+  it("reserves bounded pre-flight tokens/cost, blocks replay, and marks unreported provider usage", async () => {
     const limits = resolveAiUsageLimits({});
     const pre = estimatePreFlightAiBudget({
       provider: "deepseek",
       model: "deepseek-chat",
       limits,
-      promptChars: 120,
-      historyChars: 300,
     });
-    assert.ok(pre.reservedTokens > 0 && pre.reservedTokens <= limits.maxRequestTotalTokens);
-    assert.ok(pre.reservedCostUsd > 0);
+    assert.equal(pre.reservedTokens, limits.maxRequestTotalTokens);
+    assert.equal(pre.reservedCostUsd, 0.0144);
 
     // 1. Handler passes pre-flight reservedTokens & reservedCostUsd + honors Idempotency-Key
     let capturedReserve: Parameters<AiUsageStore["reserve"]>[0] | null = null;
@@ -5447,7 +5482,7 @@ describe("HT-AI01C — Atomic AI Budget Reservations, In-Flight Accounting & Con
     );
     assert.equal(dupInFlightRes.status, 409);
 
-    // 4. Timeout during turn 1 records conservative estimated input tokens & cost (never $0)
+    // A provider timeout retains the durable hold without inventing reported usage.
     const timeoutModel: Model = {
       async getResponse(): Promise<ModelResponse> {
         const err = new Error("Request timed out");
@@ -5476,8 +5511,10 @@ describe("HT-AI01C — Atomic AI Budget Reservations, In-Flight Accounting & Con
     );
     assert.equal(timeoutRes.status, 504);
     assert.equal(reconciled[1].status, "timeout");
-    assert.ok(reconciled[1].inputTokens > 0);
-    assert.ok(reconciled[1].estimatedCostUsd > 0);
+    assert.equal(reconciled[1].inputTokens, 0);
+    assert.equal(reconciled[1].estimatedCostUsd, 0);
+    assert.equal(reconciled[1].chargeUnknown, true);
+    assert.equal(reconciled[1].execution, "model");
   });
 
   it("enforces controlled DeepSeek test-account allowlist while keeping HITOWN_AI_ENABLED=false publicly", async () => {
@@ -5581,6 +5618,10 @@ describe("HT-AI01C — Atomic AI Budget Reservations, In-Flight Accounting & Con
           ...controlledEnv,
           DEEPSEEK_API_KEY: "",
           OPENAI_API_KEY: "sk-openai-must-not-be-used",
+        },
+        usageStore: {
+          reserve: async () => { throw new Error("Invalid pricing or configuration cannot reserve model quota"); },
+          reconcile: async () => {},
         },
         authenticate: async () => ({
           user: { id: "11111111-1111-4111-8111-111111111111", email: "qa-tester@hitown.my", is_anonymous: false } as never,
@@ -5720,8 +5761,8 @@ describe("HT-AI01D — Final AI Budget Corrections, Verified DeepSeek Pricing & 
         requestId: p.requestId,
         reservedTokens: 3300,
         reservedCostUsd: 0.002,
-        // Tight remaining daily token allowance: enough for Turn 1 with the expanded schemas but NOT Turn 2 after tool output!
-        remainingDailyTokens: 3300,
+        // Even large global headroom cannot increase this request's durable hold.
+        remainingDailyTokens: 500000,
         remainingDailySpendUsd: 0.5,
       }),
       reconcile: async (rec) => {

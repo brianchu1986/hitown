@@ -144,6 +144,9 @@ const TEST_USERS = {
 
 const reconciledRecords = [];
 const deepSeekCalls = [];
+const admissions = [];
+let denyPaid = false;
+let denyDirect = false;
 
 const MOCK_MARKETPLACE_CONFIG = {
   schema_version: 2,
@@ -556,19 +559,35 @@ const mf = new Miniflare({
               u.pathname.startsWith("/rest/v1/rpc/")
             ) {
               const body = await request.json().catch(() => ({}));
-              if (u.pathname.endsWith("/hitown_reserve_ai_discovery_usage")) {
+              if (u.pathname.endsWith("/hitown_admit_ai_discovery_v2")) {
+                admissions.push(body);
+                if (body.p_mode === "direct") {
+                  assert.equal(body.p_reserved_tokens, 0);
+                  assert.equal(body.p_reserved_cost_usd, 0);
+                  assert.equal(body.p_provider, undefined);
+                } else {
+                  assert.ok(body.p_reserved_tokens > 0 && body.p_reserved_cost_usd > 0);
+                }
+                if (denyDirect && body.p_mode === "direct" || denyPaid && body.p_mode !== "direct") {
+                  return Response.json({ allowed: false, retry_after_seconds: 61,
+                    reason: body.p_mode === "direct" ? "DIRECT_USER_DAILY_LIMIT" : "USER_DAILY_LIMIT" });
+                }
                 return Response.json({
                   allowed: true,
                   duplicate: false,
                   request_id: body.p_request_id,
                   reserved_tokens: body.p_reserved_tokens,
                   reserved_cost_usd: body.p_reserved_cost_usd,
-                  remaining_daily_tokens: 490000,
-                  remaining_daily_spend_usd: 0.49,
                 });
               }
-              if (u.pathname.endsWith("/hitown_reconcile_ai_discovery_usage")) {
-                reconciledRecords.push(body);
+              if (u.pathname.endsWith("/hitown_reconcile_model_discovery_v2")) {
+                reconciledRecords.push({ ...body, execution: "model" });
+                return Response.json({ ok: true });
+              }
+              if (u.pathname.endsWith("/hitown_reconcile_direct_discovery_v2")) {
+                assert.equal(body.p_input_tokens, undefined);
+                assert.equal(body.p_estimated_cost_usd, undefined);
+                reconciledRecords.push({ ...body, execution: "direct", p_input_tokens: 0, p_output_tokens: 0, p_estimated_cost_usd: 0 });
                 return Response.json({ ok: true });
               }
               return Response.json({ ok: true });
@@ -708,16 +727,20 @@ try {
   }
 
   const firstBatch = reconciledRecords.slice();
-  const ask = async (language, prompt, context, action, token = TEST_USERS_BY_LOCALE[language]) => {
+  const ask = async (language, prompt, context, action, {
+    ip = "198.51.100.30", expectedStatus = 200, extra = {}, key, token = TEST_USERS_BY_LOCALE[language],
+  } = {}) => {
     const res = await mf.dispatchFetch("https://hitown-pwa.brianchu1986.workers.dev/api/ai/discover", {
       method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: "Bearer " + token, "CF-Connecting-IP": "198.51.100.30" },
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + token, "CF-Connecting-IP": ip,
+        ...(key ? { "Idempotency-Key": key } : {}) },
       body: JSON.stringify({
-        prompt, locale: language, townId: "batu_pahat", conversationContext: context, followUpAction: action,
+        prompt, locale: language, townId: "batu_pahat", conversationContext: context, followUpAction: action, ...extra,
       }),
     });
     const data = await res.json();
-    assert.equal(res.status, 200, JSON.stringify(data));
+    assert.equal(res.status, expectedStatus, JSON.stringify(data));
+    if (expectedStatus === 429) assert.equal(res.headers.get("Retry-After"), "61");
     return data;
   };
   const TEST_USERS_BY_LOCALE = {
@@ -727,13 +750,16 @@ try {
   };
   const zhCoffee = await ask("zh", "哪里有咖啡店？");
   assert.equal(zhCoffee.merchants[0].merchant_id, "m_muu_01");
-  const ownerCoffee = await ask("en", "Find a coffee shop.");
+  const conversationRecords = reconciledRecords.length;
+  const conversationModelCalls = deepSeekCalls.length;
+  const ownerAsk = (prompt, context, action) => ask("en", prompt, context, action, { ip: "198.51.100.31" });
+  const ownerCoffee = await ownerAsk("Find a coffee shop.");
   assert.equal(ownerCoffee.merchants[0].outlet_id, "out_muu_bp");
   assert.deepEqual(ownerCoffee.products, []);
   const menuAction = jsonEn.follow_up_actions.find(({ action }) => action.type === "view_merchant_catalog");
   assert.equal(menuAction.label, "Show menu & prices");
   const modelCallsBeforeFollowUps = deepSeekCalls.length;
-  const reconciledBeforeFollowUps = reconciledRecords.length;
+  const unrelatedStart = reconciledRecords.length;
   for (const [lang, prompt, original, action] of [
     ["en", "Show me its menu and prices.", jsonEn],
     ["en", "Would you like to see Muu Tea Cafe's menu and prices?", jsonEn],
@@ -761,45 +787,86 @@ try {
   });
   assert.match(forged.reply, /no longer available/i);
   assert.deepEqual(forged.products, []);
+  const unrelatedEnd = reconciledRecords.length;
+  const unrelated = reconciledRecords.slice(unrelatedStart, unrelatedEnd);
+  assert.equal(unrelated.length, 9);
+  assert.ok(unrelated.every((r) => r.execution === "direct"));
 
   const ownerMenu = ownerCoffee.follow_up_actions.find(({ action }) => action.type === "view_merchant_catalog");
-  const menu = await ask("en", ownerMenu.label, ownerCoffee.conversation_context, ownerMenu.action);
+  const menu = await ownerAsk(ownerMenu.label, ownerCoffee.conversation_context, ownerMenu.action);
   assert.equal(menu.products.length, 6);
   assert.equal(menu.conversation_context.outlets.length, menu.products.length);
   assert.equal(Math.min(...menu.products.map((p) => p.price_sen)), 390);
   const parkingAction = menu.follow_up_actions.find(({ action }) => action.type === "check_outlet_facilities");
-  const parking = await ask("en", parkingAction.label, menu.conversation_context, parkingAction.action);
+  const parking = await ownerAsk(parkingAction.label, menu.conversation_context, parkingAction.action);
   assert.match(parking.reply, /couldn't confirm the facility/i);
   assert.deepEqual(parking.products, []);
   assert.deepEqual(parking.conversation_context.outlets, menu.conversation_context.outlets);
   assert.equal(parking.conversation_context.facility_groups.length, 0, "Parking information must not become a required filter");
-  const lower = await ask("en", "Anything cheaper?", parking.conversation_context);
+  const lower = await ownerAsk("Anything cheaper?", parking.conversation_context);
   assert.deepEqual(lower.products.map((p) => [p.product_id, p.price_sen]), [["itm_water_08", 200], ["itm_tea_07", 300]]);
   assert.equal(lower.conversation_context.budget_max_rm, undefined, "Cheaper must not create a lasting budget");
-  const rice = await ask("en", "What about chicken rice?", lower.conversation_context);
+  const rice = await ownerAsk("What about chicken rice?", lower.conversation_context);
   assert.deepEqual(rice.products.map((p) => [p.product_id, p.price_sen]), [["itm_rice_04", 790]]);
   assert.ok(rice.tools_used.includes("get_merchant_catalog"));
   assert.equal(rice.conversation_context.product_query, "chicken rice");
-  const opening = await ask("en", "Is it open now?", rice.conversation_context);
+  const opening = await ownerAsk("Is it open now?", rice.conversation_context);
   assert.match(opening.reply, /listed as open right now/i);
   assert.deepEqual(opening.conversation_context.outlets, rice.conversation_context.outlets);
   assert.equal(opening.conversation_context.product_query, "chicken rice");
-  const menuAgain = await ask("en", "Show me the menu again.", opening.conversation_context);
+  const menuAgain = await ownerAsk("Show me the menu again.", opening.conversation_context);
   assert.deepEqual(menuAgain.products, menu.products);
   assert.equal(menuAgain.full_menu.href, menu.full_menu.href);
-  const alreadyLowest = await ask("en", "Something less expensive?", lower.conversation_context);
+  assert.equal(deepSeekCalls.length, modelCallsBeforeFollowUps, "First six follow-ups make zero model calls");
+  let continued = menuAgain;
+  for (const prompt of ["What about coffee?", "Find breakfast below RM15.", "Anything cheaper?",
+    "Find a coffee shop.", "Show its menu.", "Check parking.", "Is it open now?", "What about chicken rice?"]) {
+    continued = await ownerAsk(prompt, continued.conversation_context);
+  }
+  assert.equal(continued.products[0].product_id, "itm_rice_04");
+  const conversation = reconciledRecords.slice(conversationRecords).filter((_, i) => i === 0 || i > unrelatedEnd - unrelatedStart);
+  assert.equal(conversation.length, 15);
+  assert.deepEqual(conversation.map((r) => r.execution),
+    ["model", "direct", "direct", "direct", "direct", "direct", "direct", "direct", "model",
+      "direct", "model", "direct", "direct", "direct", "direct"]);
+  assert.equal(deepSeekCalls.length - conversationModelCalls, 6);
+  assert.equal(conversation.reduce((n, r) => n + r.p_input_tokens, 0), 3300);
+  assert.equal(conversation.reduce((n, r) => n + r.p_output_tokens, 0), 540);
+  assert.equal(conversation.reduce((n, r) => n + Math.round(r.p_estimated_cost_usd * 1_000_000), 0), 1638);
+
+  const alreadyLowest = await ownerAsk("Something less expensive?", lower.conversation_context);
   assert.match(alreadyLowest.reply, /couldn't find any available items below RM\s*2\.00 at Muu Tea Cafe/i);
   assert.deepEqual(alreadyLowest.products, []);
   assert.deepEqual(alreadyLowest.conversation_context.outlets, lower.conversation_context.outlets);
 
-  assert.equal(deepSeekCalls.length, modelCallsBeforeFollowUps, "Direct reads must make zero model calls");
-  const directRecords = reconciledRecords.slice(reconciledBeforeFollowUps);
-  assert.equal(directRecords.length, 16);
+  const paidBeforeDenials = deepSeekCalls.length;
+  denyPaid = true;
+  assert.equal((await ownerAsk(ownerMenu.label, ownerCoffee.conversation_context, ownerMenu.action)).products.length, 6);
+  const beforePromotion = admissions.length;
+  const blocked = await ask("en", "Show Unknown Cafe's menu.", undefined, undefined,
+    { ip: "198.51.100.32", expectedStatus: 429, key: "fallback-test-id" });
+  assert.equal(blocked.error.code, "QUOTA_EXCEEDED");
+  assert.deepEqual(admissions.slice(beforePromotion).map((r) => [r.p_mode, r.p_request_id]),
+    [["direct", "ai_fallback-test-id"], ["promote", "ai_fallback-test-id"]]);
+  const flagged = await ask("en", "Find another bakery in Batu Pahat.", undefined, undefined,
+    { ip: "198.51.100.32", expectedStatus: 429, extra: { direct: true, execution: "direct" } });
+  assert.equal(flagged.error.code, "QUOTA_EXCEEDED");
+  assert.equal(admissions.at(-1).p_mode, "model");
+  denyPaid = false;
+  denyDirect = true;
+  const directCap = await ask("zh", ownerMenu.label, ownerCoffee.conversation_context, ownerMenu.action,
+    { ip: "198.51.100.32", expectedStatus: 429 });
+  assert.equal(directCap.error.code, "DIRECT_QUOTA_EXCEEDED");
+  assert.match(directCap.error.message, /目录后续操作/);
+  denyDirect = false;
+  assert.equal(deepSeekCalls.length, paidBeforeDenials);
+  const directRecords = reconciledRecords.filter((r) => r.execution === "direct" && r.p_status === "completed");
+  assert.equal(directRecords.length, 23);
   assert.ok(directRecords.every((rec) => rec.p_status === "completed" &&
     rec.p_input_tokens === 0 && rec.p_output_tokens === 0 && rec.p_estimated_cost_usd === 0));
 
   console.log(
-    "[3/3] PASS — The full seven-turn owner conversation and 16 grounded, zero-model follow-ups in workerd."
+    "[3/3] PASS — 15 consecutive turns in workerd (3 model-assisted, 12 direct); six provider calls."
   );
   console.log(
     JSON.stringify(

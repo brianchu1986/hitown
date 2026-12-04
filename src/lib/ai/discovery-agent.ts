@@ -28,6 +28,7 @@ import {
 } from "@/lib/ai/tools";
 import {
   estimateAiCostUsd,
+  resolveAiModelPricing,
   resolveAiUsageLimits,
   type AiTerminalUsageStatus,
   type AiUsageEnvLike,
@@ -177,11 +178,12 @@ function createMeteredModel(params: {
   modelName: string;
   maxRequestTotalTokens: number;
   maxOutputTokens: number;
-  remainingDailyTokens?: number;
-  remainingDailySpendUsd?: number;
+  reservedTokens?: number;
+  reservedCostUsd?: number;
+  signal: AbortSignal;
 }): {
   model: Model;
-  getTokens: (options?: { includeUnmeteredInFlight?: boolean }) => {
+  getTokens: () => {
     inputTokens: number;
     outputTokens: number;
     totalTokens: number;
@@ -190,15 +192,24 @@ function createMeteredModel(params: {
 } {
   let inputTokens = 0;
   let outputTokens = 0;
-  let inFlightEstimatedInputTokens = 0;
-
-  const effectiveTokenBudget =
-    typeof params.remainingDailyTokens === "number" && Number.isFinite(params.remainingDailyTokens)
-      ? Math.min(params.maxRequestTotalTokens, Math.max(0, Math.floor(params.remainingDailyTokens)))
-      : params.maxRequestTotalTokens;
+  let hasUnmeteredInFlight = false;
+  const effectiveTokenBudget = Math.min(params.maxRequestTotalTokens, params.reservedTokens ?? Infinity);
+  const pricing = resolveAiModelPricing(params.provider, params.modelName);
+  const recordUsage = (usage?: { inputTokens?: number; outputTokens?: number }) => {
+    const turnIn = usage?.inputTokens ?? 0;
+    const turnOut = usage?.outputTokens ?? 0;
+    if (!Number.isInteger(turnIn) || !Number.isInteger(turnOut) || turnIn < 0 || turnOut < 0 || turnIn + turnOut === 0) {
+      return false;
+    }
+    inputTokens += turnIn;
+    outputTokens += turnOut;
+    hasUnmeteredInFlight = false;
+    return true;
+  };
 
   const metered: Model = {
     async getResponse(req: ModelRequest): Promise<ModelResponse> {
+      params.signal.throwIfAborted();
       const estimatedTurnInput = estimateModelRequestInputTokens(req);
       const requestedMaxOut =
         typeof req.modelSettings?.maxTokens === "number" && Number.isFinite(req.modelSettings.maxTokens)
@@ -212,65 +223,25 @@ function createMeteredModel(params: {
       const minOutputBuffer = Math.min(128, requestedMaxOut);
       if (remainingTokensForRun < estimatedTurnInput + minOutputBuffer) {
         throw new Error(
-          typeof params.remainingDailyTokens === "number" &&
-            params.remainingDailyTokens < params.maxRequestTotalTokens
+          typeof params.reservedTokens === "number" &&
+            params.reservedTokens < params.maxRequestTotalTokens
             ? "DAILY_TOKEN_BUDGET_EXCEEDED"
             : "REQUEST_TOKEN_BUDGET_EXCEEDED"
         );
       }
 
       // Clamp call maxTokens if remaining budget is tighter than configured maxOutputTokens
-      const boundedOutputAllowance = Math.min(
-        requestedMaxOut,
-        Math.max(minOutputBuffer, remainingTokensForRun - estimatedTurnInput)
-      );
+      const remainingMicros = (params.reservedCostUsd ?? Infinity) * 1_000_000 -
+        (inputTokens + estimatedTurnInput) * pricing.input - outputTokens * pricing.output;
+      const boundedOutputAllowance = Math.min(requestedMaxOut, remainingTokensForRun - estimatedTurnInput,
+        Math.floor(remainingMicros / pricing.output));
+      if (boundedOutputAllowance < minOutputBuffer) throw new Error("DAILY_SPEND_BUDGET_EXCEEDED");
 
-      // Check conservative estimated spend allowance BEFORE calling provider
-      if (
-        typeof params.remainingDailySpendUsd === "number" &&
-        Number.isFinite(params.remainingDailySpendUsd)
-      ) {
-        const spentCostUsd = estimateAiCostUsd({
-          provider: params.provider,
-          model: params.modelName,
-          inputTokens,
-          outputTokens,
-        });
-        const projectedTurnCostUsd = estimateAiCostUsd({
-          provider: params.provider,
-          model: params.modelName,
-          inputTokens: estimatedTurnInput,
-          outputTokens: boundedOutputAllowance,
-        });
-        if (spentCostUsd + projectedTurnCostUsd > params.remainingDailySpendUsd + 0.000001) {
-          throw new Error("DAILY_SPEND_BUDGET_EXCEEDED");
-        }
-      }
-
-      const boundedReq: ModelRequest =
-        boundedOutputAllowance < requestedMaxOut
-          ? {
-              ...req,
-              modelSettings: {
-                ...req.modelSettings,
-                maxTokens: boundedOutputAllowance,
-              },
-            }
-          : req;
-
-      inFlightEstimatedInputTokens = estimatedTurnInput;
+      const boundedReq = { ...req, modelSettings: { ...req.modelSettings, maxTokens: boundedOutputAllowance } };
+      hasUnmeteredInFlight = true;
       try {
         const res = await params.inner.getResponse(boundedReq);
-        const usage = res.usage as
-          | { inputTokens?: number; outputTokens?: number; totalTokens?: number }
-          | undefined;
-        if (usage) {
-          const turnIn = Math.max(0, Math.floor(usage.inputTokens ?? 0));
-          const turnOut = Math.max(0, Math.floor(usage.outputTokens ?? 0));
-          inputTokens += turnIn;
-          outputTokens += turnOut;
-        }
-        inFlightEstimatedInputTokens = 0;
+        if (!recordUsage(res.usage)) throw new Error("PROVIDER_USAGE_UNREPORTED");
         return res;
       } catch (err) {
         // Capture provider usage if attached directly to an SDK error
@@ -278,38 +249,18 @@ function createMeteredModel(params: {
           err && typeof err === "object" && "usage" in err
             ? ((err as { usage?: { inputTokens?: number; outputTokens?: number } }).usage ?? null)
             : null;
-        if (errUsage) {
-          inputTokens += Math.max(0, Math.floor(errUsage.inputTokens ?? 0));
-          outputTokens += Math.max(0, Math.floor(errUsage.outputTokens ?? 0));
-          inFlightEstimatedInputTokens = 0;
-        }
+        if (errUsage) recordUsage(errUsage);
         throw err;
       }
     },
-    getStreamedResponse(req: ModelRequest) {
-      return params.inner.getStreamedResponse(req);
+    async *getStreamedResponse() {
+      throw new Error("Unmetered model streaming is disabled.");
     },
   };
 
   return {
     model: metered,
-    getTokens: (options) => {
-      const hasUnmeteredInFlight = inFlightEstimatedInputTokens > 0;
-      const extraIn =
-        options?.includeUnmeteredInFlight && hasUnmeteredInFlight
-          ? Math.min(
-              Math.max(0, params.maxRequestTotalTokens - (inputTokens + outputTokens)),
-              inFlightEstimatedInputTokens
-            )
-          : 0;
-      const totalIn = inputTokens + extraIn;
-      return {
-        inputTokens: totalIn,
-        outputTokens,
-        totalTokens: totalIn + outputTokens,
-        hasUnmeteredInFlight,
-      };
-    },
+    getTokens: () => ({ inputTokens, outputTokens, totalTokens: inputTokens + outputTokens, hasUnmeteredInFlight }),
   };
 }
 
@@ -318,9 +269,14 @@ export interface RunDiscoveryAgentOptions {
   limits?: AiUsageLimitsConfig;
   repository?: AiCatalogRepository;
   signal?: AbortSignal;
-  /** Remaining global daily token allowance (including this request's reservation) enforced before each call. */
+  admission?: {
+    direct: (signal: AbortSignal) => Promise<void>;
+    model: (provider: AiProviderName, modelName: string, signal: AbortSignal) =>
+      Promise<{ reservedTokens: number; reservedCostUsd: number }>;
+  };
+  /** Optional narrower token allowance for isolated runs. Production requires a durable admission. */
   remainingDailyTokens?: number;
-  /** Remaining global daily spend allowance in USD (including this request's reservation) enforced before each call. */
+  /** Optional narrower spend allowance for isolated runs. Production uses the request's own hold. */
   remainingDailySpendUsd?: number;
   /** Optional injectable model override for deterministic unit/integration tests. */
   modelOverride?: {
@@ -347,28 +303,10 @@ export async function runHiTownDiscoveryAgentWithUsage(
   const activeTownId = normalizeTownId(request.townId || "batu_pahat");
   const limits = options?.limits ?? resolveAiUsageLimits(options?.env);
 
-  const resolvedModel = options?.modelOverride
-    ? {
-        provider: options.modelOverride.provider,
-        modelName: options.modelOverride.modelName,
-        model: options.modelOverride.model,
-        maxTurns: Math.min(options.modelOverride.maxTurns ?? limits.maxTurns, limits.maxTurns),
-        maxOutputTokens: Math.min(
-          options.modelOverride.maxOutputTokens ?? limits.maxOutputTokens,
-          limits.maxOutputTokens
-        ),
-      }
-    : createAiModel(resolveAiProviderConfig(options?.env));
-
-  const metered = createMeteredModel({
-    inner: resolvedModel.model,
-    provider: resolvedModel.provider,
-    modelName: resolvedModel.modelName,
-    maxRequestTotalTokens: limits.maxRequestTotalTokens,
-    maxOutputTokens: resolvedModel.maxOutputTokens,
-    remainingDailyTokens: options?.remainingDailyTokens,
-    remainingDailySpendUsd: options?.remainingDailySpendUsd,
-  });
+  let provider: AiProviderName = options?.modelOverride?.provider ??
+    ((options?.env ?? process.env).AI_PROVIDER?.trim().toLowerCase() === "openai" ? "openai" : "deepseek");
+  let modelName = "direct";
+  let metered: ReturnType<typeof createMeteredModel> | undefined;
   const observed = createObservedCatalogContext();
   const deadlineController = new AbortController();
   const tools = createDiscoveryTools({
@@ -382,35 +320,6 @@ export async function runHiTownDiscoveryAgentWithUsage(
     prompt: plan.action ? "" : request.prompt,
     signal: deadlineController.signal,
     conversationTownId: plan.action?.town_id ?? plan.recent?.town_id,
-  });
-
-  const instructions = buildDiscoveryAgentInstructions({
-    activeTownId,
-    malaysiaDate: toMalaysiaCalendarDate(startedAtMs).dateKey,
-    locale: request.locale,
-    budgetMaxRm: intent.budgetMaxRm,
-    favouriteMerchantIds: request.personalizationContext?.favouriteMerchantIds?.slice(0, 20),
-    favouriteProductIds: request.personalizationContext?.favouriteProductIds?.slice(0, 25),
-  });
-
-  const agent = new Agent({
-    name: "HiTownDiscoveryAgent",
-    instructions,
-    model: metered.model,
-    modelSettings: {
-      maxTokens: resolvedModel.maxOutputTokens,
-      // Explicitly disable thinking mode on DeepSeek V4.1 Flash (which defaults to thinking=enabled)
-      // so local discovery stays fast, economical, and within bounded output tokens.
-      ...(resolvedModel.provider === "deepseek"
-        ? { providerData: { thinking: { type: "disabled" } } }
-        : {}),
-    },
-    tools: [...tools],
-  });
-
-  const runner = new Runner({
-    tracingDisabled: true,
-    traceIncludeSensitiveData: false,
   });
 
   // Enforce strict overall request deadline (<= 30s) combined with caller AbortSignal
@@ -431,23 +340,23 @@ export async function runHiTownDiscoveryAgentWithUsage(
     }
   }
 
-  const snapshotUsage = (includeUnmeteredInFlight = false): AiExecutionUsageMetrics => {
-    const tokens = metered.getTokens({ includeUnmeteredInFlight });
+  const snapshotUsage = (): AiExecutionUsageMetrics => {
+    const tokens = metered?.getTokens();
     return {
-      provider: resolvedModel.provider,
-      model: resolvedModel.modelName,
-      inputTokens: tokens.inputTokens,
-      outputTokens: tokens.outputTokens,
-      totalTokens: tokens.totalTokens,
-      estimatedCostUsd: estimateAiCostUsd({
-        provider: resolvedModel.provider,
-        model: resolvedModel.modelName,
+      provider,
+      model: modelName,
+      inputTokens: tokens?.inputTokens ?? 0,
+      outputTokens: tokens?.outputTokens ?? 0,
+      totalTokens: tokens?.totalTokens ?? 0,
+      estimatedCostUsd: tokens ? estimateAiCostUsd({
+        provider,
+        model: modelName,
         inputTokens: tokens.inputTokens,
         outputTokens: tokens.outputTokens,
-      }),
+      }) : 0,
       toolCallsCount: observed.toolCallCount,
       latencyMs: Math.max(0, Date.now() - startedAtMs),
-      chargeUnknown: tokens.hasUnmeteredInFlight,
+      chargeUnknown: tokens?.hasUnmeteredInFlight ?? false,
     };
   };
 
@@ -467,6 +376,10 @@ export async function runHiTownDiscoveryAgentWithUsage(
         if (onAbort) signal.removeEventListener("abort", onAbort);
       }
     };
+    if ((plan.kind || intent.events) && options?.admission) {
+      await withinDeadline(options.admission.direct(signal));
+      signal.throwIfAborted();
+    }
     if (intent.events) {
       const repository = options?.repository ?? defaultAiCatalogRepository;
       const config = await withinDeadline(repository.getMarketplaceConfig());
@@ -477,11 +390,41 @@ export async function runHiTownDiscoveryAgentWithUsage(
     const direct = await withinDeadline(executeConversationPlan({ plan, prompt: request.prompt, tools, observed, signal }));
     let rawOutputText = "";
     if (!direct && (!intent.events || observed.eventsStatus === null)) {
-      const modelRequest = request.conversationContext && !plan.recent ? { ...request, history: [] } : request;
-      const runResult = await runner.run(agent, buildConversationPrompt(modelRequest, limits.maxInputContextChars, plan.recent), {
-        maxTurns: resolvedModel.maxTurns,
-        signal,
+      const resolved = options?.modelOverride ?? createAiModel(resolveAiProviderConfig(options?.env));
+      ({ provider, modelName } = resolved);
+      resolveAiModelPricing(provider, modelName);
+      const hold = options?.admission
+        ? await withinDeadline(options.admission.model(provider, modelName, signal))
+        : { reservedTokens: options?.remainingDailyTokens, reservedCostUsd: options?.remainingDailySpendUsd };
+      signal.throwIfAborted();
+      const maxOutputTokens = Math.min(resolved.maxOutputTokens ?? limits.maxOutputTokens, limits.maxOutputTokens);
+      metered = createMeteredModel({
+        inner: resolved.model, provider, modelName, maxOutputTokens, signal,
+        maxRequestTotalTokens: limits.maxRequestTotalTokens, ...hold,
       });
+      const agent = new Agent({
+        name: "HiTownDiscoveryAgent",
+        instructions: buildDiscoveryAgentInstructions({
+          activeTownId,
+          malaysiaDate: toMalaysiaCalendarDate(startedAtMs).dateKey,
+          locale: request.locale,
+          budgetMaxRm: intent.budgetMaxRm,
+          favouriteMerchantIds: request.personalizationContext?.favouriteMerchantIds?.slice(0, 20),
+          favouriteProductIds: request.personalizationContext?.favouriteProductIds?.slice(0, 25),
+        }),
+        model: metered.model,
+        modelSettings: {
+          maxTokens: maxOutputTokens,
+          ...(provider === "deepseek" ? { providerData: { thinking: { type: "disabled" } } } : {}),
+        },
+        tools: [...tools],
+      });
+      const runner = new Runner({ tracingDisabled: true, traceIncludeSensitiveData: false });
+      const modelRequest = request.conversationContext && !plan.recent ? { ...request, history: [] } : request;
+      const runResult = await withinDeadline(runner.run(agent, buildConversationPrompt(modelRequest, limits.maxInputContextChars, plan.recent), {
+        maxTurns: Math.min(resolved.maxTurns ?? limits.maxTurns, limits.maxTurns),
+        signal,
+      }));
       rawOutputText = typeof runResult.finalOutput === "string"
         ? runResult.finalOutput : JSON.stringify(runResult.finalOutput ?? "");
     }
@@ -489,8 +432,8 @@ export async function runHiTownDiscoveryAgentWithUsage(
     const response = groundDiscoveryResponse({
       raw: parsed,
       observed,
-      provider: resolvedModel.provider,
-      model: resolvedModel.modelName,
+      provider,
+      model: modelName,
       requestedTownId: activeTownId,
       locale: request.locale,
       budgetMaxRm: intent.budgetMaxRm,
@@ -515,9 +458,7 @@ export async function runHiTownDiscoveryAgentWithUsage(
       ? "aborted"
       : "failed";
 
-    // On timeout or abort while a provider turn was already in flight, account for
-    // conservative estimated input tokens so interrupted upstream calls are never $0.
-    const usage = snapshotUsage(terminalStatus === "timeout" || terminalStatus === "aborted");
+    const usage = snapshotUsage();
 
     throw new AiAgentExecutionError(
       err instanceof Error ? err.message : "AI discovery run failed",

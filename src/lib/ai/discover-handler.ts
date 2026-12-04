@@ -7,11 +7,12 @@ import { z } from "zod";
 import {
   AiAgentExecutionError,
   runHiTownDiscoveryAgentWithUsage,
+  type AiExecutionUsageMetrics,
   type RunDiscoveryAgentOptions,
 } from "@/lib/ai/discovery-agent";
-import { AiProviderConfigError, resolveAiProviderConfig } from "@/lib/ai/provider";
+import { AiProviderConfigError } from "@/lib/ai/provider";
+import { AI_DISCOVERY_QUOTA_COPY } from "@/lib/i18n";
 import {
-  AiQuotaStoreUnavailableError,
   AiUnknownModelPricingError,
   createSupabaseAiUsageStore,
   estimatePreFlightAiBudget,
@@ -19,11 +20,11 @@ import {
   isAiFeatureEnabled,
   isUserAllowedForControlledAiTest,
   redactAiLogString,
-  resolveAiModelPricing,
   resolveAiUsageLimits,
   type AiQuotaDenialReason,
   type AiUsageEnvLike,
   type AiUsageStore,
+  type AiTerminalUsageStatus,
 } from "@/lib/ai/usage-controls";
 import type { AiDiscoveryErrorResponse } from "@/lib/ai/types";
 import { checkSlidingWindowRateLimit, extractClientIp } from "@/lib/rate-limit";
@@ -102,9 +103,9 @@ function errorJson(
   );
 }
 
-function mapQuotaDenialMessage(reason: AiQuotaDenialReason): {
+function mapQuotaDenialMessage(reason: AiQuotaDenialReason, locale: z.infer<typeof DiscoverRequestSchema>["locale"]): {
   status: number;
-  code: "CONCURRENCY_LIMIT" | "QUOTA_EXCEEDED" | "REQUEST_REPLAY_BLOCKED";
+  code: "CONCURRENCY_LIMIT" | "QUOTA_EXCEEDED" | "DIRECT_QUOTA_EXCEEDED" | "REQUEST_REPLAY_BLOCKED";
   message: string;
 } {
   if (reason === "REQUEST_REPLAY_BLOCKED") {
@@ -121,20 +122,28 @@ function mapQuotaDenialMessage(reason: AiQuotaDenialReason): {
       message: "You already have an active Hi!Town AI search in progress. Please wait a moment.",
     };
   }
-  if (reason === "USER_DAILY_LIMIT") {
+  if (reason === "DIRECT_USER_DAILY_LIMIT" || reason === "DIRECT_GLOBAL_DAILY_LIMIT") {
     return {
       status: 429,
-      code: "QUOTA_EXCEEDED",
-      message:
-        "You have reached today's Hi!Town AI discovery limit. You can continue browsing all shops in Explore.",
+      code: "DIRECT_QUOTA_EXCEEDED",
+      message: AI_DISCOVERY_QUOTA_COPY[locale].directMessage,
     };
   }
   return {
     status: 429,
     code: "QUOTA_EXCEEDED",
-    message:
-      "Hi!Town AI has reached today's usage limit. Please check back tomorrow or browse all shops in Explore.",
+    message: AI_DISCOVERY_QUOTA_COPY[locale].modelMessage,
   };
+}
+
+class DiscoveryAdmissionError extends Error {
+  readonly response: Response;
+
+  constructor(response: Response) {
+    super("Discovery admission did not succeed.");
+    this.name = "DiscoveryAdmissionError";
+    this.response = response;
+  }
 }
 
 const VALID_CLIENT_REQUEST_ID_RE = /^[A-Za-z0-9_-]{8,80}$/;
@@ -195,7 +204,7 @@ export interface HandleAiDiscoverDeps {
   env?: AiUsageEnvLike;
   authenticate?: typeof authenticateConsumerRequest;
   usageStore?: AiUsageStore | null;
-  agentOptions?: Omit<RunDiscoveryAgentOptions, "signal" | "env" | "limits">;
+  agentOptions?: Omit<RunDiscoveryAgentOptions, "admission" | "signal" | "env" | "limits">;
 }
 
 /**
@@ -205,9 +214,8 @@ export interface HandleAiDiscoverDeps {
  *   2. Verified registered Supabase Auth user (`401` unauth, `403` anonymous)
  *   3. Secondary per-IP sliding-window rate limit (`429`)
  *   4. Request payload validation (`400`)
- *   5. Configured AI provider check (`503`, zero silent failover)
- *   6. Durable cross-isolate Supabase atomic reservation (`429` or fail-closed `503`)
- *   7. Bounded `HiTownDiscoveryAgent` execution + guaranteed reconciliation on all outcomes
+ *   5. Server-side plan and durable admission before direct tools or provider dispatch
+ *   6. Shared deadline and terminal reconciliation
  */
 export async function handleAiDiscoverRequest(
   request: Request,
@@ -302,266 +310,136 @@ export async function handleAiDiscoverRequest(
     });
   }
 
-  // 5. Resolve provider & usage limits (fail closed if misconfigured, zero silent failover)
   const limits = resolveAiUsageLimits(env);
-  let providerName: "deepseek" | "openai";
-  let modelName: string;
-  if (deps?.agentOptions?.modelOverride) {
-    providerName = deps.agentOptions.modelOverride.provider;
-    modelName = deps.agentOptions.modelOverride.modelName;
-  } else {
-    try {
-      const cfg = resolveAiProviderConfig(env);
-      providerName = cfg.provider;
-      modelName = cfg.modelName;
-    } catch (err) {
-      if (err instanceof AiProviderConfigError) {
-        return errorJson(503, {
-          code: "AI_NOT_CONFIGURED",
-          message:
-            "Hi!Town AI discovery is currently unavailable. You can still browse all local shops in Explore.",
-          retryable: false,
-          provider: err.provider,
-        });
-      }
-      throw err;
-    }
-  }
-
-  // Fail closed if the selected provider/model lacks an explicit verified pricing entry
-  try {
-    resolveAiModelPricing(providerName, modelName);
-  } catch (err) {
-    if (err instanceof AiUnknownModelPricingError) {
-      return errorJson(503, {
-        code: "AI_NOT_CONFIGURED",
-        message:
-          "Hi!Town AI discovery is unavailable because the selected model lacks verified pricing configuration.",
-        retryable: false,
-        provider: providerName,
-      });
-    }
-    throw err;
-  }
-
-  // 6. Durable cross-isolate atomic reservation (fail closed if quota store unavailable)
-  let usageStore: AiUsageStore | null;
-  if (deps && "usageStore" in deps) {
-    usageStore = deps.usageStore ?? null;
-  } else {
-    const serviceClient = createSupabaseServiceClient();
-    usageStore = serviceClient ? createSupabaseAiUsageStore(serviceClient) : null;
-  }
-
-  if (!usageStore) {
-    return errorJson(503, {
-      code: "AI_QUOTA_UNAVAILABLE",
-      message:
-        "Hi!Town AI usage controls are temporarily unavailable. Please browse all local shops in Explore.",
-      retryable: true,
-    });
-  }
+  const usageStore = deps && "usageStore" in deps
+    ? deps.usageStore
+    : (() => {
+        const serviceClient = createSupabaseServiceClient();
+        return serviceClient && createSupabaseAiUsageStore(serviceClient);
+      })();
+  const unavailable = () => errorJson(503, {
+    code: "AI_QUOTA_UNAVAILABLE",
+    message: "Hi!Town AI usage controls are temporarily unavailable. Please browse Explore.",
+    retryable: true,
+  });
+  if (!usageStore) return unavailable();
 
   const requestId = resolveDiscoveryRequestId(request);
-  const historyChars = (parsed.data.history ?? []).reduce(
-    (sum, turn) => sum + turn.content.length,
-    0
-  );
-  const preFlightBudget = estimatePreFlightAiBudget({
-    provider: providerName,
-    model: modelName,
-    limits,
-    promptChars: parsed.data.prompt.length,
-    historyChars: historyChars + (parsed.data.conversationContext ? JSON.stringify(parsed.data.conversationContext).length : 0)
-      + (parsed.data.followUpAction ? JSON.stringify(parsed.data.followUpAction).length : 0),
-  });
-
-  let reserved = false;
-  let remainingDailyTokens: number | undefined;
-  let remainingDailySpendUsd: number | undefined;
-  try {
-    const reservation = await usageStore.reserve({
-      requestId,
-      userId,
-      provider: providerName,
-      model: modelName,
-      limits,
-      reservedTokens: preFlightBudget.reservedTokens,
-      reservedCostUsd: preFlightBudget.reservedCostUsd,
-    });
-
-    if (!reservation.allowed) {
-      const mapped = mapQuotaDenialMessage(reservation.reason);
-      return errorJson(
-        mapped.status,
-        {
-          code: mapped.code,
-          message: mapped.message,
-          retryable: reservation.reason === "USER_CONCURRENCY_LIMIT",
-          retryAfterSeconds:
-            mapped.status === 429 ? reservation.retryAfterSeconds : undefined,
-          limitReason: reservation.reason,
-        },
-        mapped.status === 429
-          ? { "Retry-After": String(reservation.retryAfterSeconds) }
-          : undefined
-      );
-    }
-    if (reservation.duplicate) {
-      return errorJson(
-        409,
-        {
-          code: "CONCURRENCY_LIMIT",
-          message: "This AI discovery request is already in progress. Please wait a moment.",
-          retryable: true,
-          limitReason: "DUPLICATE_IN_FLIGHT_REQUEST",
-        },
-        { "Retry-After": "3" }
-      );
-    }
-    reserved = true;
-    remainingDailyTokens = reservation.remainingDailyTokens;
-    remainingDailySpendUsd = reservation.remainingDailySpendUsd;
-  } catch (err) {
-    console.error(
-      JSON.stringify({
-        event: "hitown_ai_quota_reserve_failed",
-        errorName: err instanceof Error ? err.name : "UnknownError",
-      })
-    );
-    return errorJson(503, {
-      code: "AI_QUOTA_UNAVAILABLE",
-      message:
-        err instanceof AiQuotaStoreUnavailableError
-          ? "Hi!Town AI usage controls are temporarily unavailable. Please browse Explore."
-          : "Hi!Town AI is temporarily unavailable. Please browse Explore.",
-      retryable: true,
-    });
-  }
-
-  // 7. Execute bounded agent run & ALWAYS reconcile durable usage metadata
   const startedAtMs = Date.now();
+  let execution: "direct" | "model" | null = null;
+
+  const reconcile = async (status: AiTerminalUsageStatus, usage?: AiExecutionUsageMetrics) => {
+    const admitted = execution;
+    if (!admitted) return;
+    execution = null;
+    try {
+      await usageStore.reconcile({
+        requestId, userId, status, execution: admitted,
+        inputTokens: usage?.inputTokens ?? 0,
+        outputTokens: usage?.outputTokens ?? 0,
+        estimatedCostUsd: usage?.estimatedCostUsd ?? 0,
+        toolCallsCount: usage?.toolCallsCount ?? 0,
+        latencyMs: usage?.latencyMs ?? Math.max(0, Date.now() - startedAtMs),
+        chargeUnknown: admitted === "model" && (!usage || usage.chargeUnknown === true),
+      });
+    } catch (err) {
+      console.error(JSON.stringify({ event: "hitown_ai_reconcile_failed", requestId, status,
+        errorName: err instanceof Error ? err.name : "UnknownError" }));
+    }
+  };
+
+  const admit = async (
+    params: Omit<Parameters<AiUsageStore["reserve"]>[0], "requestId" | "userId" | "limits">,
+    signal: AbortSignal
+  ) => {
+    signal.throwIfAborted();
+    let admission;
+    try {
+      admission = await usageStore.reserve({ requestId, userId, limits, ...params });
+    } catch (err) {
+      console.error(JSON.stringify({ event: "hitown_ai_quota_reserve_failed",
+        errorName: err instanceof Error ? err.name : "UnknownError" }));
+      throw new DiscoveryAdmissionError(unavailable());
+    }
+    if (!admission.allowed) {
+      const mapped = mapQuotaDenialMessage(admission.reason, parsed.data.locale);
+      const retryAfter = mapped.status === 429 ? admission.retryAfterSeconds : undefined;
+      throw new DiscoveryAdmissionError(errorJson(mapped.status, {
+        code: mapped.code, message: mapped.message,
+        retryable: mapped.code === "CONCURRENCY_LIMIT",
+        retryAfterSeconds: retryAfter, limitReason: admission.reason,
+      }, retryAfter === undefined ? undefined : { "Retry-After": String(retryAfter) }));
+    }
+    if (admission.duplicate) {
+      throw new DiscoveryAdmissionError(errorJson(409, {
+        code: "CONCURRENCY_LIMIT",
+        message: "This AI discovery request is already in progress. Please wait a moment.",
+        retryable: true,
+        limitReason: "DUPLICATE_IN_FLIGHT_REQUEST",
+      }, { "Retry-After": "3" }));
+    }
+    execution = params.mode === "direct" ? "direct" : "model";
+    // If admission committed after the shared deadline, close the lease without dispatch.
+    if (signal.aborted) {
+      await reconcile("aborted");
+      signal.throwIfAborted();
+    }
+    return admission;
+  };
+
   try {
     const { response, usage } = await runHiTownDiscoveryAgentWithUsage(parsed.data, {
-      ...deps?.agentOptions,
-      env,
-      limits,
-      remainingDailyTokens,
-      remainingDailySpendUsd,
-      signal: request.signal,
+      ...deps?.agentOptions, env, limits, signal: request.signal,
+      admission: {
+        async direct(signal) { await admit({ mode: "direct" }, signal); },
+        async model(provider, model, signal) {
+          const budget = estimatePreFlightAiBudget({ provider, model, limits });
+          const reservation = await admit({ mode: execution === "direct" ? "promote" : "model", provider, model,
+            ...budget }, signal);
+          const { reservedTokens, reservedCostUsd } = reservation;
+          if (typeof reservedTokens !== "number" || !Number.isInteger(reservedTokens) || reservedTokens <= 0 ||
+              typeof reservedCostUsd !== "number" || !Number.isFinite(reservedCostUsd) || reservedCostUsd <= 0) {
+            throw new DiscoveryAdmissionError(unavailable());
+          }
+          return { reservedTokens, reservedCostUsd };
+        },
+      },
     });
-
-    await usageStore.reconcile({
-      requestId,
-      userId,
-      status: "completed",
-      inputTokens: usage.inputTokens,
-      outputTokens: usage.outputTokens,
-      estimatedCostUsd: usage.estimatedCostUsd,
-      toolCallsCount: usage.toolCallsCount,
-      latencyMs: usage.latencyMs,
-      chargeUnknown: false,
-    });
-
-    return Response.json(response, {
-      status: 200,
-      headers: { "Cache-Control": "no-store" },
-    });
+    await reconcile("completed", usage);
+    return Response.json(response, { status: 200, headers: { "Cache-Control": "no-store" } });
   } catch (err) {
-    if (err instanceof AiAgentExecutionError) {
-      if (reserved) {
-        await usageStore.reconcile({
-          requestId,
-          userId,
-          status: err.terminalStatus,
-          inputTokens: err.usage.inputTokens,
-          outputTokens: err.usage.outputTokens,
-          estimatedCostUsd: err.usage.estimatedCostUsd,
-          toolCallsCount: err.usage.toolCallsCount,
-          latencyMs: err.usage.latencyMs,
-          chargeUnknown:
-            err.usage.chargeUnknown === true &&
-            err.usage.inputTokens === 0 &&
-            err.usage.outputTokens === 0,
-        });
-      }
-
-      if (err.terminalStatus === "aborted") {
-        return errorJson(499, {
-          code: "REQUEST_ABORTED",
-          message: "Discovery request was cancelled.",
-          retryable: true,
-        });
-      }
-
-      if (err.terminalStatus === "timeout") {
-        return errorJson(504, {
-          code: "AI_TIMEOUT",
-          message: "Hi!Town AI took too long to respond. Please try again.",
-          retryable: true,
-        });
-      }
-
-      if (err.causeError instanceof MaxTurnsExceededError) {
-        return errorJson(502, {
-          code: "AI_PROVIDER_ERROR",
-          message:
-            "Hi!Town AI could not complete that search in time. Try a shorter or more specific question.",
-          retryable: true,
-          provider: providerName,
-        });
-      }
-
-      // Redacted operational log only — zero prompts, tokens, or raw API secrets
-      console.error(
-        JSON.stringify({
-          event: "hitown_ai_discover_failed",
-          requestId,
-          provider: providerName,
-          status: err.terminalStatus,
-          latencyMs: err.usage.latencyMs,
-          toolCalls: err.usage.toolCallsCount,
-          errorName: err.causeError instanceof Error ? err.causeError.name : err.name,
-          summary: redactAiLogString(err.message, 120),
-        })
-      );
-
-      return errorJson(502, {
-        code: "AI_PROVIDER_ERROR",
-        message: "Hi!Town AI is temporarily unavailable. Please try again or browse Explore.",
-        retryable: true,
-        provider: providerName,
+    const failure = err instanceof AiAgentExecutionError ? err : undefined;
+    const cause = failure?.causeError ?? err;
+    await reconcile(failure?.terminalStatus ?? "failed", failure?.usage);
+    if (failure?.terminalStatus === "aborted") {
+      return errorJson(499, { code: "REQUEST_ABORTED", message: "Discovery request was cancelled.", retryable: true });
+    }
+    if (failure?.terminalStatus === "timeout") {
+      return errorJson(504, { code: "AI_TIMEOUT", message: "Hi!Town AI took too long to respond. Please try again.", retryable: true });
+    }
+    if (cause instanceof DiscoveryAdmissionError) return cause.response;
+    if (cause instanceof AiProviderConfigError || cause instanceof AiUnknownModelPricingError) {
+      return errorJson(503, {
+        code: "AI_NOT_CONFIGURED",
+        message: "Hi!Town AI-assisted discovery is unavailable. You can still browse all local shops in Explore.",
+        retryable: false,
+        provider: cause.provider,
       });
     }
 
-    if (reserved) {
-      await usageStore.reconcile({
-        requestId,
-        userId,
-        status: "failed",
-        inputTokens: 0,
-        outputTokens: 0,
-        estimatedCostUsd: 0,
-        toolCallsCount: 0,
-        latencyMs: Math.max(0, Date.now() - startedAtMs),
-        chargeUnknown: true,
-      });
-    }
-
-    console.error(
-      JSON.stringify({
-        event: "hitown_ai_discover_unexpected_error",
-        requestId,
-        provider: providerName,
-        errorName: err instanceof Error ? err.name : "UnknownError",
-      })
-    );
-
+    console.error(JSON.stringify({
+      event: "hitown_ai_discover_failed", requestId, provider: failure?.usage.provider,
+      status: failure?.terminalStatus, latencyMs: failure?.usage.latencyMs, toolCalls: failure?.usage.toolCallsCount,
+      errorName: cause instanceof Error ? cause.name : "UnknownError",
+      ...(failure ? { summary: redactAiLogString(failure.message, 120) } : {}),
+    }));
     return errorJson(502, {
       code: "AI_PROVIDER_ERROR",
-      message: "Hi!Town AI is temporarily unavailable. Please try again or browse Explore.",
+      message: cause instanceof MaxTurnsExceededError
+        ? "Hi!Town AI could not complete that search in time. Try a shorter or more specific question."
+        : "Hi!Town AI is temporarily unavailable. Please try again or browse Explore.",
       retryable: true,
-      provider: providerName,
+      provider: failure?.usage.provider,
     });
   }
 }

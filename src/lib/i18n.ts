@@ -4009,3 +4009,24 @@ export const AI_MICROPHONE_COPY = {
     languageUnavailable: "无法使用此语言识别。请尝试英语（美国）等其他选项，或直接输入问题。",
   },
 } as const;
+
+export const AI_DISCOVERY_QUOTA_COPY = {
+  en: {
+    modelTitle: "AI-assisted question limit reached",
+    modelMessage: "New AI-assisted questions are paused until the daily reset. You can still open menus, use eligible follow-ups, or browse Explore.",
+    directTitle: "Catalog follow-up limit reached",
+    directMessage: "Catalog follow-ups are paused until the daily reset. You can open the full menu or browse Explore.",
+  },
+  bm: {
+    modelTitle: "Had soalan berbantu AI telah dicapai",
+    modelMessage: "Soalan berbantu AI baharu dijeda sehingga had harian ditetapkan semula. Anda masih boleh membuka menu, menggunakan tindakan susulan yang tersedia atau melayari Teroka.",
+    directTitle: "Had tindakan susulan katalog telah dicapai",
+    directMessage: "Tindakan susulan katalog dijeda sehingga had harian ditetapkan semula. Anda boleh membuka menu penuh atau melayari Teroka.",
+  },
+  zh: {
+    modelTitle: "AI 辅助提问已达上限",
+    modelMessage: "每日额度重置前，暂无法处理新的 AI 辅助问题。你仍可查看菜单、使用可用的后续操作，或浏览「探索」。",
+    directTitle: "目录后续操作已达上限",
+    directMessage: "每日额度重置前，目录后续操作暂不可用。你仍可查看完整菜单或浏览「探索」。",
+  },
+} as const;
