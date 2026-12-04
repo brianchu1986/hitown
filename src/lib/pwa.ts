@@ -1,5 +1,5 @@
 export const PWA_APP_VERSION = "1.3.0";
-export const PWA_SW_CACHE_NAME = "hitown-pwa-v5";
+export const PWA_SW_CACHE_NAME = "hitown-pwa-v6";
 export const INSTALL_DISMISS_STORAGE_KEY = "hitown_pwa_install_dismissed_v1";
 export const INSTALL_DISMISS_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 export const INSTALL_MIN_ENGAGEMENT_MS = 12_000; // 12 seconds of active browsing

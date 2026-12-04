@@ -1,5 +1,5 @@
 import { RunContext } from "@openai/agents";
-import type { ConversationPlan } from "@/lib/ai/conversation";
+import { conversationProductQuery, type ConversationPlan } from "@/lib/ai/conversation";
 import type { AgentRawOutput } from "@/lib/ai/grounding";
 import type { createDiscoveryTools, ObservedCatalogContext } from "@/lib/ai/tools";
 import { hasOutletRequirements } from "@/lib/ai/intent";
@@ -94,12 +94,12 @@ export async function executeConversationPlan(options: {
   const unknownNamedMenu = kind === "menu" && !exactAction && !named.length &&
     /(?:\b[\p{L}\p{N}]+['’]s\s+(?:menu|prices)|\bmenu (?:for|at|of) (?!it\b|that\b|the\b)\S)/iu.test(prompt);
   if (changedTown || unknownNamedMenu || (named.length && !references.some((ref) => outletKey(ref) === cardKey(named[0])))) {
+    plan.recent = undefined;
     intent.budgetMaxRm = plan.baseIntent.budgetMaxRm;
     intent.filter = kind === "facilities" ? {} : plan.baseIntent.filter;
     observed.outletRequirements = intent.filter;
   }
   if (unknownNamedMenu) {
-    plan.recent = undefined;
     return null;
   }
   const candidates = new Set(references.map(outletKey));
@@ -107,7 +107,8 @@ export async function executeConversationPlan(options: {
     ? scope.cards.filter((card) => cardKey(card) === outletKey(exactAction.outlet))
     : named.length ? named : scope.cards.filter((card) => candidates.has(cardKey(card)));
   const needsOutlet = Boolean(exactAction) || ["menu", "opening", "facilities"].includes(kind) ||
-    plan.targetProducts || (recent?.focused_outlet === true && !changedTown && kind !== "other");
+    plan.targetProducts || (kind === "products" && named.length > 0) ||
+    (plan.recent?.focused_outlet === true && kind !== "other");
 
   if ((needsOutlet || kind === "other") && matching.length > 1) {
     observed.conversationAnswer = { kind: "ambiguous" };
@@ -124,31 +125,31 @@ export async function executeConversationPlan(options: {
     return null;
   }
 
-  const query = plan.query ?? (changedTown ? undefined : recent?.query);
+  const query = plan.query ?? conversationProductQuery(plan.recent);
   if (kind === "cheaper") {
-    const keys = new Set(references.filter((ref) => ref.product_id).map((ref) => outletKey(ref) + "::" + ref.product_id));
-    const prices = scope.products.filter((p) => p.is_available &&
-      keys.has(p.merchant_id + "::" + p.outlet_id + "::" + p.id)).map((p) => p.price_sen);
-    const limitSen = Math.min(...prices, Math.round((recent?.budget_max_rm ?? Infinity) * 100));
-    if (limitSen <= 1 || !Number.isFinite(limitSen)) return result();
-    intent.budgetMaxRm = Math.min(intent.budgetMaxRm ?? Infinity, (limitSen - 1) / 100);
+    observed.conversationAnswer = { kind: "cheaper" };
+    observed.cheaperComparison = {
+      productKeys: new Set((plan.recent?.outlets ?? []).filter((ref) => ref.product_id)
+        .map((ref) => outletKey(ref) + "::" + ref.product_id)),
+      budgetSen: intent.budgetMaxRm == null ? undefined : Math.round(intent.budgetMaxRm * 100),
+    };
   }
   if (needsOutlet) {
     const target = matching[0];
     observed.conversationAnswer = {
-      kind: kind === "opening" || kind === "facilities" || kind === "menu" ? kind : "products",
+      kind: kind === "opening" || kind === "facilities" || kind === "menu" || kind === "cheaper" ? kind : "products",
       futureOpening: plan.futureOpening,
     };
     const catalog = await invoke("get_merchant_catalog", {
       merchant_id: target.merchant.id,
       outlet_id: target.outlet.id,
       limit: kind === "opening" || kind === "facilities" ? 1 : 6,
-      ...(["products", "cheaper", "budget"].includes(kind) && query ? { query } : {}),
+      ...(["products", "cheaper", "constraints"].includes(kind) && query ? { query } : {}),
     });
     if (!catalog.found) {
       if (catalog.tool_call_limit_reached) {
         observed.catalogErrors.push("conversation_tool_limit_reached");
-      } else if (!observed.catalogErrors.length && !hasOutletRequirements(intent.filter)) {
+      } else if (!observed.catalogErrors.length && !catalog.outlet_ineligible) {
         observed.conversationAnswer = { kind: "stale" };
       }
       return result();
@@ -164,7 +165,8 @@ export async function executeConversationPlan(options: {
   }
 
   if (kind === "other") {
-    await invoke("search_merchants", { query, exclude_merchant_ids: [...new Set(references.map((ref) => ref.merchant_id))] });
+    await invoke("search_merchants", { query: plan.recent?.query ?? query,
+      exclude_merchant_ids: [...new Set(references.map((ref) => ref.merchant_id))] });
     return result([...observed.merchantsByOutletKey.values()].slice(0, 4));
   }
   await invoke("search_products", { query, limit: 6 });

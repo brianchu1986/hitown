@@ -24,6 +24,7 @@ import type {
   FulfillmentMode,
   MarketplaceConfigSnapshot,
   MerchantOutletCard,
+  Product,
   ProductWithOutlet,
   Town,
   TownStatus,
@@ -81,8 +82,14 @@ export interface ObservedCatalogContext {
   toolCallCount: number;
   catalogErrors: string[];
   searchQuery?: string;
+  productQuery?: string;
+  cheaperComparison?: {
+    productKeys: ReadonlySet<string>;
+    budgetSen?: number;
+    priceSen?: number;
+  };
   conversationAnswer?: {
-    kind: "menu" | "products" | "opening" | "facilities" | "ambiguous" | "stale";
+    kind: "menu" | "products" | "cheaper" | "opening" | "facilities" | "ambiguous" | "stale";
     facilityConfirmed?: boolean;
     futureOpening?: boolean;
   };
@@ -225,6 +232,16 @@ function scoreTextMatch(haystack: string, terms: string[]): number {
   return score;
 }
 
+function exclusiveComparisonPrice(comparison: ObservedCatalogContext["cheaperComparison"], products: Product[]): number {
+  if (!comparison) return Infinity;
+  const lowest = products.reduce((price, product) => {
+    const key = product.merchant_id + "::" + product.outlet_id + "::" + product.id;
+    return comparison.productKeys.has(key) ? Math.min(price, product.price_sen) : price;
+  }, comparison.budgetSen ?? Infinity);
+  comparison.priceSen = Number.isFinite(lowest) ? lowest : undefined;
+  return comparison.priceSen ?? -Infinity;
+}
+
 function clampToolLimit(raw: number | undefined, fallback: number, max: number): number {
   if (typeof raw !== "number" || !Number.isFinite(raw)) return fallback;
   return Math.max(1, Math.min(max, Math.floor(raw)));
@@ -315,7 +332,6 @@ export function createDiscoveryTools(params: {
     return {
       townId: town.id,
       cards: catalog.merchantCards.filter((card) => isEligibleMerchantCard(card) && card.outlet.town_id === town.id),
-      products: catalog.products,
     };
   }
   const filterSchema = {
@@ -727,21 +743,18 @@ export function createDiscoveryTools(params: {
       const maxSen = Math.round(Math.min(intent?.budgetMaxRm ?? Infinity, input.budget_max_rm ?? Infinity) * 100);
       const excludedIds = new Set(input.exclude_product_ids ?? []);
       const terms = expandMultilingualSearchTerms(input.query);
-      observed.searchQuery = input.query?.trim().slice(0, 120) || undefined;
+      observed.productQuery = observed.searchQuery = input.query?.trim().slice(0, 120) || undefined;
 
       const cards = eligibleCards(catalog.merchantCards, effectiveTownId, resolvedCategoryFilter, input.fulfillment_mode);
       const eligibleOutlets = new Set(cards.map((c) => c.merchant.id + "::" + c.outlet.id));
 
-      const scored = catalog.products
-        .filter((p) => {
-          if (!p.is_available) return false;
-          if (!eligibleOutlets.has(p.merchant_id + "::" + p.outlet_id) || p.town_id !== effectiveTownId) return false;
-          if (excludedIds.has(p.id)) return false;
-          if (input.outlet_id && p.outlet_id !== input.outlet_id) return false;
-          if (input.open_only && !p.is_open) return false;
-          if (p.price_sen > maxSen) return false;
-          return true;
-        })
+      const eligibleProducts = catalog.products.filter((p) => p.is_available &&
+        eligibleOutlets.has(p.merchant_id + "::" + p.outlet_id) && p.town_id === effectiveTownId &&
+        !excludedIds.has(p.id) && (!input.outlet_id || p.outlet_id === input.outlet_id) &&
+        (!input.open_only || p.is_open));
+      const comparisonPrice = exclusiveComparisonPrice(observed.cheaperComparison, eligibleProducts);
+      const scored = eligibleProducts
+        .filter((p) => p.price_sen <= maxSen && p.price_sen < comparisonPrice)
         .map((p) => {
           const hay = [
             p.name.en,
@@ -759,6 +772,9 @@ export function createDiscoveryTools(params: {
         })
         .filter((item) => terms.length === 0 || item.score > 0)
         .sort((a, b) => {
+          if (observed.cheaperComparison && a.product.price_sen !== b.product.price_sen) {
+            return a.product.price_sen - b.product.price_sen;
+          }
           if (b.score !== a.score) return b.score - a.score;
           if (a.product.is_popular !== b.product.is_popular) {
             return a.product.is_popular ? -1 : 1;
@@ -912,15 +928,25 @@ export function createDiscoveryTools(params: {
       };
       if (!eligibleCards([card], detail.outlet.town_id).length || observed.lastResolvedTownStatus === "suspended" ||
           observed.lastResolvedTownStatus === "coming_soon") {
-        return JSON.stringify({ found: false, note: "No eligible outlet matching the requirements." });
+        return JSON.stringify({ found: false, outlet_ineligible: true, note: "No eligible outlet matching the requirements." });
       }
       recordMerchants(observed, [card]);
 
       const terms = expandMultilingualSearchTerms(input.query);
-      observed.searchQuery = input.query?.trim().slice(0, 120) || undefined;
-      const productsWithOutlet: ProductWithOutlet[] = availableProducts.filter((p) => p.price_sen <= maxSen &&
-        (!terms.length || scoreTextMatch(Object.values(p.name).join(" ") + " " + p.catalog_section, terms) > 0))
-        .slice(0, limit).map((p) => ({
+      observed.productQuery = observed.searchQuery = input.query?.trim().slice(0, 120) || undefined;
+      const comparisonPrice = exclusiveComparisonPrice(observed.cheaperComparison, availableProducts);
+      const phrases = terms[0]?.includes(" ") ? terms.filter((term) => term.includes(" ") || /\p{Script=Han}/u.test(term)) : [];
+      const matches = availableProducts.map((product) => {
+        const names = Object.values(product.name).join(" ").toLowerCase();
+        return { product, score: scoreTextMatch(names + " " + product.catalog_section, terms),
+          matchesPhrase: phrases.some((phrase) => names.includes(phrase)) };
+      });
+      const hasPhraseMatch = matches.some(({ matchesPhrase }) => matchesPhrase);
+      const productsWithOutlet: ProductWithOutlet[] = matches
+        .filter(({ product, score, matchesPhrase }) => product.price_sen <= maxSen && product.price_sen < comparisonPrice &&
+          score > 0 && (!hasPhraseMatch || matchesPhrase))
+        .sort((a, b) => (observed.cheaperComparison ? a.product.price_sen - b.product.price_sen : 0) || b.score - a.score)
+        .slice(0, limit).map(({ product: p }) => ({
         ...p,
         merchant_name: detail.merchant.merchant_name,
         outlet_name: detail.outlet.outlet_name,

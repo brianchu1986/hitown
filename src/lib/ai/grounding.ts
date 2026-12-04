@@ -5,7 +5,7 @@
 // ============================================================================
 
 import { z } from "zod";
-import { MAX_CONVERSATION_OUTLETS } from "@/lib/ai/conversation";
+import { conversationProductQuery, MAX_CONVERSATION_OUTLETS } from "@/lib/ai/conversation";
 import { hasOutletRequirements, redactCoordinateText, type DiscoveryIntent } from "@/lib/ai/intent";
 import type { AiEventsStatus } from "@/lib/ai/event-discovery";
 import {
@@ -252,6 +252,9 @@ const conversationCopy = {
     choose: (names: string) => `Which outlet did you mean? I found ${names}.`,
     emptyMenu: (name: string) => `I found ${name}, but its current menu has no available items matching your request.`,
     menuReply: (name: string) => `Here are some items from ${name}'s current menu.`,
+    cheaperFound: (price: string) => `I found these available items below ${price}.`,
+    cheaperEmpty: (price: string, name?: string) => `I couldn't find any available items below ${price}${name ? " at " + name : ""} that match your request.`,
+    cheaperClarify: "What price should I compare against?",
     opening: (name: string, open: boolean) => `${name} is listed as ${open ? "open" : "closed"} right now.`,
     futureOpening: (name: string) => `Please check with ${name} to confirm opening hours for that day.`,
     facility: (name: string, confirmed: boolean) => confirmed
@@ -265,6 +268,9 @@ const conversationCopy = {
     choose: (names: string) => `Premis yang mana satu? Saya jumpa ${names}.`,
     emptyMenu: (name: string) => `Saya jumpa ${name}, tetapi tiada item menu semasa yang sepadan dengan permintaan anda.`,
     menuReply: (name: string) => `Ini beberapa item daripada menu semasa ${name}.`,
+    cheaperFound: (price: string) => `Saya jumpa item yang tersedia ini di bawah ${price}.`,
+    cheaperEmpty: (price: string, name?: string) => `Saya tidak jumpa item tersedia di bawah ${price}${name ? " di " + name : ""} yang sepadan.`,
+    cheaperClarify: "Berapa harga yang patut saya gunakan sebagai perbandingan?",
     opening: (name: string, open: boolean) => `${name} disenaraikan sebagai ${open ? "buka" : "tutup"} sekarang.`,
     futureOpening: (name: string) => `Sila semak dengan ${name} untuk mengesahkan waktu operasi pada hari tersebut.`,
     facility: (name: string, confirmed: boolean) => confirmed
@@ -278,6 +284,9 @@ const conversationCopy = {
     choose: (names: string) => `你指的是哪家门店？我找到了 ${names}。`,
     emptyMenu: (name: string) => `我找到了 ${name}，但当前菜单里没有符合要求的可选商品。`,
     menuReply: (name: string) => `这些是 ${name} 当前菜单上的部分商品。`,
+    cheaperFound: (price: string) => `我找到了这些低于 ${price} 的可选商品。`,
+    cheaperEmpty: (price: string, name?: string) => `${name ? "我在 " + name + " " : "我"}没有找到低于 ${price} 且符合要求的可选商品。`,
+    cheaperClarify: "你想和什么价位比较？",
     opening: (name: string, open: boolean) => `${name} 目前的公示状态为${open ? "营业中" : "休息中"}。`,
     futureOpening: (name: string) => `请向 ${name} 确认当天的营业时间。`,
     facility: (name: string, confirmed: boolean) => confirmed
@@ -383,6 +392,7 @@ export function groundDiscoveryResponse(params: {
   locale: Locale;
   budgetMaxRm?: number | null;
   intent?: DiscoveryIntent;
+  previousContext?: AiConversationContext;
 }): AiDiscoverySuccessResponse {
   const { raw, observed, provider, model, requestedTownId, locale, intent } = params;
   const budgetMaxRm = intent?.budgetMaxRm ?? params.budgetMaxRm;
@@ -648,6 +658,12 @@ export function groundDiscoveryResponse(params: {
     if (outlet && answer.kind === "facilities") {
       finalReply = copy.facility(outlet.merchant_name, answer.facilityConfirmed === true);
     }
+    if (answer.kind === "cheaper" && resolvedTownStatus === "active" &&
+        (outlet || observed.toolsUsed.includes("search_products"))) {
+      const price = observed.cheaperComparison?.priceSen;
+      finalReply = price === undefined ? copy.cheaperClarify : groundedProducts.length
+        ? copy.cheaperFound(formatMYR(price)) : copy.cheaperEmpty(formatMYR(price), outlet?.merchant_name);
+    }
   }
 
   const dataNotes: string[] = [];
@@ -697,21 +713,38 @@ export function groundDiscoveryResponse(params: {
     label: copy.tomorrow, action: { type: "refine_event_date", town_id: observed.eventsTownId, timeframe: "tomorrow" },
   });
   const scope = observed.eventsTownId || resolvedTownId;
-  const outletRefs: AiConversationContext["outlets"] = [
-    ...outletPicks.map(({ merchant_id, outlet_id }) => ({ merchant_id, outlet_id })),
-    ...groundedProducts.map(({ merchant_id, outlet_id, product_id }) => ({ merchant_id, outlet_id, product_id })),
-  ].slice(0, MAX_CONVERSATION_OUTLETS);
   const topic = intent?.events || observed.eventsStatus ? "events" : "catalog";
+  const previous = params.previousContext;
+  const prior = previous?.town_id === scope && previous.topic === topic &&
+    answer?.kind !== "stale" && answer?.kind !== "ambiguous" ? previous : undefined;
+  const outletRefs = outletPicks.map(({ merchant_id, outlet_id }) => ({ merchant_id, outlet_id }));
+  // Informational and empty turns can carry prior IDs as hints. Only this request's observations become cards.
+  const retained = (prior?.outlets ?? []).filter((ref) => !outletRefs.length ||
+    outletRefs.some((outlet) => outlet.merchant_id === ref.merchant_id && outlet.outlet_id === ref.outlet_id));
+  const productRefs = groundedProducts.length
+    ? groundedProducts.map(({ merchant_id, outlet_id, product_id }) => ({ merchant_id, outlet_id, product_id }))
+    : retained.filter((ref) => ref.product_id);
+  const contextOutlets = outletRefs.length ? [...productRefs, ...outletRefs.filter((outlet) =>
+    !productRefs.some((ref) => ref.merchant_id === outlet.merchant_id && ref.outlet_id === outlet.outlet_id))]
+    : retained;
+  const focused = Boolean(groundedMerchants.length === 1 && answer &&
+    ["menu", "products", "opening", "facilities", "cheaper"].includes(answer.kind));
+  const preserveFocus = !outletRefs.length && Boolean(prior?.focused_outlet && retained.length);
+  const lastProductQuery = groundedProducts.length || !prior
+    ? observed.productQuery : conversationProductQuery(prior);
+  const searchQuery = observed.searchQuery ?? prior?.query;
+  const contextEvents = events.length ? events.map((event) => event.event_id)
+    : observed.eventsStatus !== "disabled" && observed.eventsStatus !== "town_inactive" ? prior?.event_ids ?? [] : [];
   const conversationContext: AiConversationContext | undefined =
-    !intent || observed.catalogErrors.length || (topic === "events" && !events.length) ? undefined : {
+    !intent || (observed.catalogErrors.length && !prior) || (topic === "events" && !contextEvents.length) ? undefined : {
       town_id: scope,
       selected_town_id: requestedTownId,
       topic,
-      outlets: outletRefs,
-      event_ids: events.map((event) => event.event_id),
-      query: observed.searchQuery ? redactCoordinateText(observed.searchQuery).slice(0, 120) : undefined,
-      focused_outlet: answer?.kind === "menu" || answer?.kind === "products" || answer?.kind === "opening" ||
-        answer?.kind === "facilities" || undefined,
+      outlets: contextOutlets.slice(0, MAX_CONVERSATION_OUTLETS),
+      event_ids: contextEvents,
+      query: searchQuery ? redactCoordinateText(searchQuery).slice(0, 120) : undefined,
+      ...(topic === "catalog" ? { product_query: lastProductQuery ? redactCoordinateText(lastProductQuery).slice(0, 120) : null } : {}),
+      focused_outlet: focused || preserveFocus || undefined,
       budget_max_rm: budgetMaxRm ?? undefined,
       accessibility: observed.outletRequirements.requiredAccessibilityKeys,
       facilities: observed.outletRequirements.requiredFacilityTypes,

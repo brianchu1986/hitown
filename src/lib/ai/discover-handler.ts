@@ -62,6 +62,7 @@ const DiscoverRequestSchema = z.object({
     outlets: z.array(outletReference).max(MAX_CONVERSATION_OUTLETS),
     event_ids: z.array(referenceId).max(MAX_CONVERSATION_EVENTS),
     query: z.string().trim().max(120).transform(redactCoordinateText).optional(),
+    product_query: z.string().trim().max(120).transform(redactCoordinateText).nullable().optional(),
     focused_outlet: z.boolean().optional(),
     budget_max_rm: z.number().positive().max(1000).optional(),
     accessibility: z.array(z.enum(OUTLET_ACCESSIBILITY_KEYS)).max(7).optional(),

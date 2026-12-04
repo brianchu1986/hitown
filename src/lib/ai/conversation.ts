@@ -1,4 +1,4 @@
-import { interpretDiscoveryIntent, redactCoordinateText, type DiscoveryIntent } from "@/lib/ai/intent";
+import { hasOutletRequirements, interpretDiscoveryIntent, redactCoordinateText, type DiscoveryIntent } from "@/lib/ai/intent";
 import { normalizeTownId } from "@/lib/pricing";
 import type { AiConversationContext, AiDiscoveryRequest } from "@/lib/ai/types";
 
@@ -19,9 +19,11 @@ const cheaper = /\b(?:any(?:thing| options)? cheaper|cheaper|less expensive|lebi
 const opening = /\b(?:open(?:ing)? (?:hours|now|tomorrow)|is .{1,70} open|when .{1,70} open|buka(?: sekarang| esok)?|waktu operasi)\b|营业|开门/i;
 const facilities = /\b(?:does .{1,90} have|is there|check|ada|semak)\b|有没有|有.*吗|检查/i;
 const targetedProduct = /^(?:does (?:it|that shop) (?:have|sell)|do they (?:have|sell)|(?:ada|jual) di situ|它(?:有|卖))\s*(.{1,70}?)[?？。.! ]*$/i;
+const outletProduct = /^(?:ada(?:kah)?\s+(?!(?:kedai|kafe|restoran|gerai|cawangan)\b)|(?:它)?有没有\s*|看看\s*)(.{1,70}?)[?？。.!！ ]*$/i;
 const refinement = /^(?:what about|how about|and|bagaimana dengan|kalau|macam mana dengan|那|那么)\s*(.{1,70}?)[?？。.! ]*$/i;
+const clearRequirements = /^(?:forget|remove|clear|ignore|drop|no need (?:for)?|buang|abaikan|tak perlu|tidak perlu)\b|^(?:不用|不需要|取消)|\b(?:is not|isn't) required\b/i;
 
-type ConversationKind = "menu" | "products" | "cheaper" | "budget" | "other" | "opening" | "facilities" | "events" | "event_details";
+type ConversationKind = "menu" | "products" | "cheaper" | "constraints" | "other" | "opening" | "facilities" | "events" | "event_details";
 
 export function planConversation(request: AiDiscoveryRequest, nowMs: number) {
   const prompt = request.prompt.normalize("NFKC").trim();
@@ -30,6 +32,11 @@ export function planConversation(request: AiDiscoveryRequest, nowMs: number) {
   const action = request.followUpAction;
   const current = (context?.selected_town_id ?? context?.town_id) === town ? context : undefined;
   const baseIntent = interpretDiscoveryIntent(prompt, clearsConversationBudget(prompt) ? null : request.budgetMaxRm, nowMs);
+  const removingRequirements = clearRequirements.test(prompt);
+  const removeAccessibility = removingRequirements && /\baccessibility (?:requirements?|filters?)|keperluan kebolehcapaian|无障碍要求/i.test(prompt);
+  const removeFacilities = removingRequirements && /\bfacilit(?:y|ies) (?:requirements?|filters?)|keperluan kemudahan|设施要求/i.test(prompt);
+  const removed = removingRequirements ? baseIntent.filter : {};
+  const removeOutletFilters = removeAccessibility || removeFacilities || hasOutletRequirements(removed);
   const productReference = targetedProduct.exec(prompt);
   const refinementReference = refinement.exec(prompt);
   let kind: ConversationKind | undefined;
@@ -47,32 +54,46 @@ export function planConversation(request: AiDiscoveryRequest, nowMs: number) {
       (yes.test(prompt) || /\b(?:event details|details about (?:it|that event)|butiran acara)\b|活动详情/i.test(prompt))) {
     kind = "event_details";
   } else if (!baseIntent.events) {
-    if (menu.test(prompt) || (current?.outlets.length && yes.test(prompt))) kind = "menu";
+    if (current?.topic === "catalog" && (clearsConversationBudget(prompt) || removeOutletFilters)) kind = "constraints";
+    else if (menu.test(prompt) || (current?.outlets.length && yes.test(prompt))) kind = "menu";
     else if (opening.test(prompt) || (current?.outlets.length && dates.test(prompt) && refinementReference)) kind = "opening";
     else if (facilities.test(prompt) && (baseIntent.filter.requiredAccessibilityKeys?.length ||
         baseIntent.filter.requiredFacilityTypes?.length || baseIntent.filter.anyFacilityGroups?.length ||
         baseIntent.filter.requireAccessibleParking)) kind = "facilities";
     else if (other.test(prompt)) kind = "other";
-    else if (current && cheaper.test(prompt)) kind = "cheaper";
-    else if (current && clearsConversationBudget(prompt)) kind = "budget";
-    else if (current?.topic === "catalog" && (productReference || refinementReference)) {
-      kind = "products";
-      query = (productReference ?? refinementReference)?.[1]?.trim();
+    else if (cheaper.test(prompt)) kind = "cheaper";
+    else if (current?.topic === "catalog") {
+      const product = productReference ?? refinementReference ?? (current.focused_outlet ? outletProduct.exec(prompt) : null);
+      if (product) {
+        kind = "products";
+        query = product[1].trim();
+      }
     }
   }
 
-  const recent = kind && current?.topic === (kind === "events" || kind === "event_details" ? "events" : "catalog")
+  const actionOutlet = action && "outlet" in action ? action.outlet : undefined;
+  const actionInScope = !action || (current?.town_id === action.town_id &&
+    (!actionOutlet || current.outlets.some((ref) => ref.merchant_id === actionOutlet.merchant_id && ref.outlet_id === actionOutlet.outlet_id)));
+  const recent = kind && actionInScope &&
+    current?.topic === (kind === "events" || kind === "event_details" ? "events" : "catalog")
     ? current : undefined;
   const inheritedBudget = recent?.budget_max_rm;
   const budget = Math.min(baseIntent.budgetMaxRm ?? Infinity, clearsConversationBudget(prompt) ? Infinity : inheritedBudget ?? Infinity);
-  const currentFilter = kind === "facilities" ? {} : baseIntent.filter;
-  const inheritedGroups = [...(recent?.facility_groups ?? []), ...(currentFilter.anyFacilityGroups ?? [])];
+  const currentFilter = kind === "facilities" || removeOutletFilters ? {} : baseIntent.filter;
+  const inheritedAccessibility = (recent?.accessibility ?? []).filter((key) =>
+    !removeAccessibility && !removed.requiredAccessibilityKeys?.includes(key));
+  const inheritedFacilities = (recent?.facilities ?? []).filter((facility) =>
+    !removeFacilities && !removed.requiredFacilityTypes?.includes(facility));
+  const inheritedGroups = [...(recent?.facility_groups ?? []).filter((group) => !removeFacilities &&
+    !removed.anyFacilityGroups?.some((removedGroup) => group.length === removedGroup.length && group.every((key) => removedGroup.includes(key)))),
+    ...(currentFilter.anyFacilityGroups ?? [])];
   const filter = {
     ...currentFilter,
-    requiredAccessibilityKeys: [...new Set([...(recent?.accessibility ?? []), ...(currentFilter.requiredAccessibilityKeys ?? [])])],
-    requiredFacilityTypes: [...new Set([...(recent?.facilities ?? []), ...(currentFilter.requiredFacilityTypes ?? [])])],
+    requiredAccessibilityKeys: [...new Set([...inheritedAccessibility, ...(currentFilter.requiredAccessibilityKeys ?? [])])],
+    requiredFacilityTypes: [...new Set([...inheritedFacilities, ...(currentFilter.requiredFacilityTypes ?? [])])],
     anyFacilityGroups: [...new Map(inheritedGroups.map((group) => [group.join(","), group])).values()].slice(0, 4),
-    requireAccessibleParking: Boolean(recent?.accessible_parking || currentFilter.requireAccessibleParking),
+    requireAccessibleParking: Boolean((recent?.accessible_parking && !removeAccessibility && !removeFacilities &&
+      !removed.requireAccessibleParking) || currentFilter.requireAccessibleParking),
   };
   const eventIntent = kind === "events" || kind === "event_details"
     ? interpretDiscoveryIntent("events " + (action?.type === "refine_event_date" ? action.timeframe : prompt), null, nowMs)
@@ -93,8 +114,15 @@ export function planConversation(request: AiDiscoveryRequest, nowMs: number) {
 
 export type ConversationPlan = ReturnType<typeof planConversation>;
 
+export function conversationProductQuery(context: AiConversationContext | undefined): string | undefined {
+  if (!context || context.topic !== "catalog") return undefined;
+  if (context.product_query !== undefined) return context.product_query ?? undefined;
+  return context.outlets.some((ref) => ref.product_id) ? context.query : undefined;
+}
+
 export function conversationHintsForModel(context: AiConversationContext | undefined): string {
   if (!context) return "";
-  const { town_id, topic, outlets, event_ids, query, budget_max_rm } = context;
-  return JSON.stringify({ town_id, topic, outlets, event_ids, query: query && redactCoordinateText(query), budget_max_rm });
+  const { town_id, topic, outlets, event_ids, query, product_query, budget_max_rm } = context;
+  return JSON.stringify({ town_id, topic, outlets, event_ids, query: query && redactCoordinateText(query),
+    product_query: product_query && redactCoordinateText(product_query), budget_max_rm });
 }

@@ -31,6 +31,7 @@ export interface AiConversationContext {
   outlets: AiOutletReference[];
   event_ids: string[];
   query?: string;
+  product_query?: string | null;
   focused_outlet?: boolean;
   budget_max_rm?: number;
   accessibility?: readonly OutletAccessibilityKey[];

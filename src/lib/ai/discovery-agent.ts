@@ -495,6 +495,7 @@ export async function runHiTownDiscoveryAgentWithUsage(
       locale: request.locale,
       budgetMaxRm: intent.budgetMaxRm,
       intent,
+      previousContext: direct ? plan.recent : undefined,
     });
 
     return {

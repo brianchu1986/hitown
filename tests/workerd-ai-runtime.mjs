@@ -281,6 +281,15 @@ const MOCK_CATALOG_PAGE = {
       image_url: null,
       option_groups: [],
     },
+    ...[
+      ["itm_rice_04", "Hainanese Chicken Rice", 790],
+      ["itm_sandwich_05", "Egg Sandwich", 590],
+      ["itm_cake_06", "Chocolate Cake", 690],
+      ["itm_tea_07", "Hot Teh O", 300],
+      ["itm_water_08", "Bottled Water", 200],
+    ].map(([item_id, name, price_sen]) => ({
+      item_id, name, price_sen, description: name, category_id: "c_drinks", is_available: true, image_url: null, option_groups: [],
+    })),
   ],
   next_cursor: null,
   updated_at: "2026-12-03T00:00:00Z",
@@ -292,6 +301,7 @@ function buildMockDeepSeekResponse(body) {
   const userMsg = messages.find((m) => m.role === "user")?.content || "";
   const isYongPeng = userMsg.includes("永平") || userMsg.includes("yong_peng");
   const isBm = userMsg.includes("kedai kopi");
+  const findCoffeeShop = userMsg.includes("Find a coffee shop.");
   const expectedEvent = userMsg.includes("灯笼") ? lanternMarket
     : userMsg.includes("craft event") ? craftMarket : null;
 
@@ -319,6 +329,12 @@ function buildMockDeepSeekResponse(body) {
             name: "get_town_information",
             arguments: JSON.stringify({ town_query: "Yong Peng" }),
           },
+        }
+      : findCoffeeShop
+      ? {
+          id: "call_wd_coffee_shop",
+          type: "function",
+          function: { name: "search_merchants", arguments: JSON.stringify({ query: "Muu Tea Cafe" }) },
         }
       : {
           id: isBm ? "call_wd_prod_bm" : "call_wd_prod_en",
@@ -375,6 +391,11 @@ function buildMockDeepSeekResponse(body) {
         budget_summary: null,
         follow_up_suggestions: ["查看峇株巴辖目前营业的店家"],
         data_notes: ["Yong Peng is currently coming_soon on Hi!Town."],
+      }
+    : findCoffeeShop
+    ? {
+        reply: "I found Muu Tea Cafe in Batu Pahat.",
+        merchants: [{ merchant_id: "m_muu_01", outlet_id: "out_muu_bp" }],
       }
     : isBm
     ? {
@@ -690,7 +711,7 @@ try {
   const ask = async (language, prompt, context, action, token = TEST_USERS_BY_LOCALE[language]) => {
     const res = await mf.dispatchFetch("https://hitown-pwa.brianchu1986.workers.dev/api/ai/discover", {
       method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + token, "CF-Connecting-IP": "198.51.100.30" },
       body: JSON.stringify({
         prompt, locale: language, townId: "batu_pahat", conversationContext: context, followUpAction: action,
       }),
@@ -706,6 +727,9 @@ try {
   };
   const zhCoffee = await ask("zh", "哪里有咖啡店？");
   assert.equal(zhCoffee.merchants[0].merchant_id, "m_muu_01");
+  const ownerCoffee = await ask("en", "Find a coffee shop.");
+  assert.equal(ownerCoffee.merchants[0].outlet_id, "out_muu_bp");
+  assert.deepEqual(ownerCoffee.products, []);
   const menuAction = jsonEn.follow_up_actions.find(({ action }) => action.type === "view_merchant_catalog");
   assert.equal(menuAction.label, "Show menu & prices");
   const modelCallsBeforeFollowUps = deepSeekCalls.length;
@@ -737,14 +761,45 @@ try {
   });
   assert.match(forged.reply, /no longer available/i);
   assert.deepEqual(forged.products, []);
+
+  const ownerMenu = ownerCoffee.follow_up_actions.find(({ action }) => action.type === "view_merchant_catalog");
+  const menu = await ask("en", ownerMenu.label, ownerCoffee.conversation_context, ownerMenu.action);
+  assert.equal(menu.products.length, 6);
+  assert.equal(menu.conversation_context.outlets.length, menu.products.length);
+  assert.equal(Math.min(...menu.products.map((p) => p.price_sen)), 390);
+  const parkingAction = menu.follow_up_actions.find(({ action }) => action.type === "check_outlet_facilities");
+  const parking = await ask("en", parkingAction.label, menu.conversation_context, parkingAction.action);
+  assert.match(parking.reply, /couldn't confirm the facility/i);
+  assert.deepEqual(parking.products, []);
+  assert.deepEqual(parking.conversation_context.outlets, menu.conversation_context.outlets);
+  assert.equal(parking.conversation_context.facility_groups.length, 0, "Parking information must not become a required filter");
+  const lower = await ask("en", "Anything cheaper?", parking.conversation_context);
+  assert.deepEqual(lower.products.map((p) => [p.product_id, p.price_sen]), [["itm_water_08", 200], ["itm_tea_07", 300]]);
+  assert.equal(lower.conversation_context.budget_max_rm, undefined, "Cheaper must not create a lasting budget");
+  const rice = await ask("en", "What about chicken rice?", lower.conversation_context);
+  assert.deepEqual(rice.products.map((p) => [p.product_id, p.price_sen]), [["itm_rice_04", 790]]);
+  assert.ok(rice.tools_used.includes("get_merchant_catalog"));
+  assert.equal(rice.conversation_context.product_query, "chicken rice");
+  const opening = await ask("en", "Is it open now?", rice.conversation_context);
+  assert.match(opening.reply, /listed as open right now/i);
+  assert.deepEqual(opening.conversation_context.outlets, rice.conversation_context.outlets);
+  assert.equal(opening.conversation_context.product_query, "chicken rice");
+  const menuAgain = await ask("en", "Show me the menu again.", opening.conversation_context);
+  assert.deepEqual(menuAgain.products, menu.products);
+  assert.equal(menuAgain.full_menu.href, menu.full_menu.href);
+  const alreadyLowest = await ask("en", "Something less expensive?", lower.conversation_context);
+  assert.match(alreadyLowest.reply, /couldn't find any available items below RM\s*2\.00 at Muu Tea Cafe/i);
+  assert.deepEqual(alreadyLowest.products, []);
+  assert.deepEqual(alreadyLowest.conversation_context.outlets, lower.conversation_context.outlets);
+
   assert.equal(deepSeekCalls.length, modelCallsBeforeFollowUps, "Direct reads must make zero model calls");
   const directRecords = reconciledRecords.slice(reconciledBeforeFollowUps);
-  assert.equal(directRecords.length, 9);
+  assert.equal(directRecords.length, 16);
   assert.ok(directRecords.every((rec) => rec.p_status === "completed" &&
     rec.p_input_tokens === 0 && rec.p_output_tokens === 0 && rec.p_estimated_cost_usd === 0));
 
   console.log(
-    "[3/3] PASS — Concurrent EN/BM/ZH and event requests plus nine grounded, zero-model follow-ups in workerd."
+    "[3/3] PASS — The full seven-turn owner conversation and 16 grounded, zero-model follow-ups in workerd."
   );
   console.log(
     JSON.stringify(
