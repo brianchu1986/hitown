@@ -271,6 +271,16 @@ const MOCK_CATALOG_PAGE = {
       image_url: null,
       option_groups: [],
     },
+    {
+      item_id: "itm_toast_03",
+      name: "Plain Toast",
+      description: "A smaller toast option",
+      category_id: "c_drinks",
+      price_sen: 390,
+      is_available: true,
+      image_url: null,
+      option_groups: [],
+    },
   ],
   next_cursor: null,
   updated_at: "2026-12-03T00:00:00Z",
@@ -676,8 +686,65 @@ try {
     assert.ok(rec.p_tool_calls_count >= 1, "Expected >=1 real @openai/agents function tool call");
   }
 
+  const firstBatch = reconciledRecords.slice();
+  const ask = async (language, prompt, context, action, token = TEST_USERS_BY_LOCALE[language]) => {
+    const res = await mf.dispatchFetch("https://hitown-pwa.brianchu1986.workers.dev/api/ai/discover", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+      body: JSON.stringify({
+        prompt, locale: language, townId: "batu_pahat", conversationContext: context, followUpAction: action,
+      }),
+    });
+    const data = await res.json();
+    assert.equal(res.status, 200, JSON.stringify(data));
+    return data;
+  };
+  const TEST_USERS_BY_LOCALE = {
+    en: "workerd-test-token-user-en-0001",
+    bm: "workerd-test-token-user-bm-0002",
+    zh: "workerd-test-token-user-zh-0003",
+  };
+  const zhCoffee = await ask("zh", "哪里有咖啡店？");
+  assert.equal(zhCoffee.merchants[0].merchant_id, "m_muu_01");
+  const menuAction = jsonEn.follow_up_actions.find(({ action }) => action.type === "view_merchant_catalog");
+  assert.equal(menuAction.label, "Show menu & prices");
+  const modelCallsBeforeFollowUps = deepSeekCalls.length;
+  const reconciledBeforeFollowUps = reconciledRecords.length;
+  for (const [lang, prompt, original, action] of [
+    ["en", "Show me its menu and prices.", jsonEn],
+    ["en", "Would you like to see Muu Tea Cafe's menu and prices?", jsonEn],
+    ["en", menuAction.label, jsonEn, menuAction.action],
+    ["bm", "Tunjukkan menu dan harga.", jsonBm],
+    ["zh", "看看它的菜单和价钱。", zhCoffee],
+    ["en", "Show me the Muu Tea Cafe menu.", null],
+  ]) {
+    const menu = await ask(lang, prompt, original?.conversation_context, action);
+    assert.ok(menu.tools_used.includes("get_merchant_catalog"));
+    assert.ok(!menu.tools_used.includes("search_products"));
+    assert.ok(menu.products.some((product) => product.product_id === "itm_kopi_01" && product.price_sen === 690));
+    assert.ok(menu.products.every((product) => product.merchant_id === "m_muu_01" && product.outlet_id === "out_muu_bp"));
+    assert.equal(menu.full_menu.href, "/m/m_muu_01?outlet=out_muu_bp");
+    if (original === jsonEn) assert.match(menu.products[0].evidence.join(" "), /Merchant declared/);
+  }
+  const cheaper = await ask("en", "Anything cheaper?", jsonEn.conversation_context);
+  assert.deepEqual(cheaper.products.map((product) => [product.product_id, product.price_sen]), [["itm_toast_03", 390]]);
+  const coffee = await ask("en", "What about coffee?", jsonEn.conversation_context);
+  assert.ok(coffee.products.some((product) => product.product_id === "itm_kopi_01"));
+  assert.equal(coffee.conversation_context.budget_max_rm, 14.99);
+  const forged = await ask("en", menuAction.label, jsonEn.conversation_context, {
+    ...menuAction.action,
+    outlet: { ...menuAction.action.outlet, outlet_id: "out_forged" },
+  });
+  assert.match(forged.reply, /no longer available/i);
+  assert.deepEqual(forged.products, []);
+  assert.equal(deepSeekCalls.length, modelCallsBeforeFollowUps, "Direct reads must make zero model calls");
+  const directRecords = reconciledRecords.slice(reconciledBeforeFollowUps);
+  assert.equal(directRecords.length, 9);
+  assert.ok(directRecords.every((rec) => rec.p_status === "completed" &&
+    rec.p_input_tokens === 0 && rec.p_output_tokens === 0 && rec.p_estimated_cost_usd === 0));
+
   console.log(
-    "[3/3] PASS — Five concurrent EN/BM/ZH runs exercised catalog, accessibility, and isolated community event tools in workerd."
+    "[3/3] PASS — Concurrent EN/BM/ZH and event requests plus nine grounded, zero-model follow-ups in workerd."
   );
   console.log(
     JSON.stringify(
@@ -687,8 +754,9 @@ try {
         zhReply: jsonZh.reply,
         modelCalls: deepSeekCalls.length,
         reconciledCount: reconciledRecords.length,
+        directFollowUps: directRecords.length,
         estimatedInputTokensPerTurn: deepSeekCalls.map((call) => call.estimatedInputTokens),
-        reconciledStatuses: reconciledRecords.map((r) => ({
+        reconciledStatuses: firstBatch.map((r) => ({
           user: r.p_user_id,
           status: r.p_status,
           inTok: r.p_input_tokens,

@@ -5,7 +5,8 @@
 // ============================================================================
 
 import { z } from "zod";
-import { hasOutletRequirements, type DiscoveryIntent } from "@/lib/ai/intent";
+import { MAX_CONVERSATION_OUTLETS } from "@/lib/ai/conversation";
+import { hasOutletRequirements, redactCoordinateText, type DiscoveryIntent } from "@/lib/ai/intent";
 import type { AiEventsStatus } from "@/lib/ai/event-discovery";
 import {
   describeFacilityFactually, filterMerchantCardsByAccessibilityAndFacilities, getOutletCoordinates,
@@ -15,9 +16,11 @@ import { DICTIONARIES, formatMYR, pickLocalized } from "@/lib/i18n";
 import type { ObservedCatalogContext } from "@/lib/ai/tools";
 import type {
   AiBudgetSummary,
+  AiConversationContext,
   AiEventRecommendation,
   AiOutletEvidence,
   AiDiscoverySuccessResponse,
+  AiFollowUpSuggestion,
   AiMerchantRecommendation,
   AiProductRecommendation,
   AiProviderName,
@@ -223,14 +226,65 @@ function buildDeterministicSummaryReply(params: {
     return "No matching published shops or menu items were found in the active Hi!Town catalog right now. Try adjusting your keywords or budget.";
   }
 
-  if (locale === "bm") {
-    return `Berikut ialah ${merchants.length} kedai dan ${products.length} item katalog Hi!Town yang disahkan untuk permintaan anda.`;
+  const names = [...new Set([...merchants, ...products].map((pick) => pick.merchant_name))];
+  const name = names[0];
+  if (names.length === 1) {
+    return products.length ? ({
+      en: `Here are some items from ${name}'s current catalog.`,
+      bm: `Ini beberapa pilihan daripada katalog semasa ${name}.`,
+      zh: `这些是 ${name} 当前目录中的部分商品。`,
+    })[locale] : ({
+      en: `I found ${name}.`, bm: `Saya jumpa ${name}.`, zh: `我找到了 ${name}。`,
+    })[locale];
   }
-  if (locale === "zh") {
-    return `以下是根据当前 Hi!Town 真实目录为您核实匹配的 ${merchants.length} 家商家与 ${products.length} 项商品。`;
-  }
-  return `Here are ${merchants.length} verified Hi!Town shop(s) and ${products.length} published catalog item(s) matching your request.`;
+  return ({
+    en: "Here are some options I found in the current Hi!Town catalog.",
+    bm: "Ini beberapa pilihan yang saya jumpa dalam katalog semasa Hi!Town.",
+    zh: "我在 Hi!Town 当前目录中找到了以下选择。",
+  })[locale];
 }
+
+const conversationCopy = {
+  en: {
+    menu: "Show menu & prices", fullMenu: "View full menu", parking: "Check parking",
+    eventDetails: "View event details", tomorrow: "Show tomorrow's events",
+    stale: "That outlet is no longer available in the current Hi!Town catalog.",
+    choose: (names: string) => `Which outlet did you mean? I found ${names}.`,
+    emptyMenu: (name: string) => `I found ${name}, but its current menu has no available items matching your request.`,
+    menuReply: (name: string) => `Here are some items from ${name}'s current menu.`,
+    opening: (name: string, open: boolean) => `${name} is listed as ${open ? "open" : "closed"} right now.`,
+    futureOpening: (name: string) => `Please check with ${name} to confirm opening hours for that day.`,
+    facility: (name: string, confirmed: boolean) => confirmed
+      ? `The published listing for ${name} confirms the facility you asked about.`
+      : `I couldn't confirm the facility you asked about from ${name}'s published listing.`,
+  },
+  bm: {
+    menu: "Lihat menu & harga", fullMenu: "Lihat menu penuh", parking: "Semak tempat letak kereta",
+    eventDetails: "Lihat butiran acara", tomorrow: "Lihat acara esok",
+    stale: "Premis itu tidak lagi tersedia dalam katalog semasa Hi!Town.",
+    choose: (names: string) => `Premis yang mana satu? Saya jumpa ${names}.`,
+    emptyMenu: (name: string) => `Saya jumpa ${name}, tetapi tiada item menu semasa yang sepadan dengan permintaan anda.`,
+    menuReply: (name: string) => `Ini beberapa item daripada menu semasa ${name}.`,
+    opening: (name: string, open: boolean) => `${name} disenaraikan sebagai ${open ? "buka" : "tutup"} sekarang.`,
+    futureOpening: (name: string) => `Sila semak dengan ${name} untuk mengesahkan waktu operasi pada hari tersebut.`,
+    facility: (name: string, confirmed: boolean) => confirmed
+      ? `Maklumat terbitan ${name} mengesahkan kemudahan yang anda tanya.`
+      : `Saya tidak dapat mengesahkan kemudahan tersebut daripada maklumat terbitan ${name}.`,
+  },
+  zh: {
+    menu: "查看菜单和价格", fullMenu: "查看完整菜单", parking: "查看停车信息",
+    eventDetails: "查看活动详情", tomorrow: "查看明天的活动",
+    stale: "Hi!Town 当前目录中已找不到这家门店。",
+    choose: (names: string) => `你指的是哪家门店？我找到了 ${names}。`,
+    emptyMenu: (name: string) => `我找到了 ${name}，但当前菜单里没有符合要求的可选商品。`,
+    menuReply: (name: string) => `这些是 ${name} 当前菜单上的部分商品。`,
+    opening: (name: string, open: boolean) => `${name} 目前的公示状态为${open ? "营业中" : "休息中"}。`,
+    futureOpening: (name: string) => `请向 ${name} 确认当天的营业时间。`,
+    facility: (name: string, confirmed: boolean) => confirmed
+      ? `${name} 的公示信息确认了你询问的设施。`
+      : `我无法从 ${name} 的公示信息核实你询问的设施。`,
+  },
+};
 
 function outletEvidence(
   card: MerchantOutletCard,
@@ -333,6 +387,8 @@ export function groundDiscoveryResponse(params: {
   const { raw, observed, provider, model, requestedTownId, locale, intent } = params;
   const budgetMaxRm = intent?.budgetMaxRm ?? params.budgetMaxRm;
   const requiresOutletEvidence = hasOutletRequirements(observed.outletRequirements);
+  const answer = observed.conversationAnswer;
+  const copy = conversationCopy[locale];
   const contextual = Boolean(intent?.nearby || intent?.events || requiresOutletEvidence || observed.eventsStatus);
   const townScope = observed.catalogTownId;
   const eligibleOutlet = (card: MerchantOutletCard) =>
@@ -368,7 +424,7 @@ export function groundDiscoveryResponse(params: {
     }
 
     if (!eligibleOutlet(card) ||
-        (intent && maxBudgetSen !== null && (card.product_count === 0 || card.highlight_price_sen > maxBudgetSen))) {
+        (!answer && intent && maxBudgetSen !== null && (card.product_count === 0 || card.highlight_price_sen > maxBudgetSen))) {
       droppedInvalidEntities = true;
       continue;
     }
@@ -562,9 +618,35 @@ export function groundDiscoveryResponse(params: {
         const name = pickLocalized(observed.townsById.get(resolvedTownId)?.name, locale);
         if (name) finalReply = name + " · " + finalReply;
       }
-    } else {
-      const names = [...new Set([...groundedMerchants, ...groundedProducts].map((pick) => pick.merchant_name))];
-      finalReply += " " + names.slice(0, 3).join(locale === "zh" ? "、" : ", ") + ".";
+    } else if (groundedMerchants.length === 1 && !groundedProducts.length && !answer) {
+      const town = pickLocalized(observed.townsById.get(resolvedTownId)?.name, locale);
+      const name = groundedMerchants[0].merchant_name;
+      if (town) finalReply = ({
+        en: `I found ${name} in ${town}.`,
+        bm: `Saya jumpa ${name} di ${town}.`,
+        zh: `我在 ${town} 找到了 ${name}。`,
+      })[locale];
+    }
+  }
+  if (!events.length && !observed.eventsStatus && !observed.catalogErrors.length && answer) {
+    const outlet = groundedMerchants[0];
+    if (answer.kind === "stale") finalReply = copy.stale;
+    if (answer.kind === "ambiguous" && outlet) {
+      const names = groundedMerchants.map((merchant) =>
+        merchant.merchant_name === merchant.outlet_name
+          ? merchant.merchant_name : merchant.merchant_name + " · " + merchant.outlet_name);
+      finalReply = copy.choose(names.join(locale === "zh" ? "、" : ", "));
+    }
+    if (outlet && (answer.kind === "menu" || answer.kind === "products")) {
+      finalReply = !groundedProducts.length ? copy.emptyMenu(outlet.merchant_name)
+        : answer.kind === "menu" ? copy.menuReply(outlet.merchant_name) : finalReply;
+    }
+    if (outlet && answer.kind === "opening") {
+      finalReply = answer.futureOpening ? copy.futureOpening(outlet.merchant_name)
+        : copy.opening(outlet.merchant_name, outlet.is_open);
+    }
+    if (outlet && answer.kind === "facilities") {
+      finalReply = copy.facility(outlet.merchant_name, answer.facilityConfirmed === true);
     }
   }
 
@@ -590,21 +672,74 @@ export function groundDiscoveryResponse(params: {
     );
   }
 
+  const outletPicks = [...new Map([...groundedMerchants, ...groundedProducts].map((pick) =>
+    [pick.merchant_id + "::" + pick.outlet_id, pick])).values()];
+  const actions: AiFollowUpSuggestion[] = [];
+  for (const pick of outletPicks.slice(0, 3)) {
+    const outlet = { merchant_id: pick.merchant_id, outlet_id: pick.outlet_id };
+    const card = observed.merchantsByOutletKey.get(outlet.merchant_id + "::" + outlet.outlet_id);
+    const name = outletPicks.length > 1 ? " · " + pick.merchant_name +
+      (outletPicks.some((other) => other !== pick && other.merchant_id === pick.merchant_id) ? " · " + pick.outlet_name : "") : "";
+    if (answer?.kind !== "menu" && (card?.product_count ?? 0) > 0) {
+      actions.push({ label: copy.menu + name, action: { type: "view_merchant_catalog", town_id: pick.town_id, outlet } });
+    }
+    if (answer?.kind !== "facilities" && outletPicks.length === 1) {
+      actions.push({ label: copy.parking, action: { type: "check_outlet_facilities", town_id: pick.town_id, outlet } });
+    }
+  }
+  for (const event of events.slice(0, 3)) {
+    if (observed.eventsTownId) actions.push({
+      label: copy.eventDetails + (events.length > 1 ? " · " + event.title : ""),
+      action: { type: "view_event_details", town_id: observed.eventsTownId, event_id: event.event_id },
+    });
+  }
+  if (events.length && observed.eventsTownId) actions.push({
+    label: copy.tomorrow, action: { type: "refine_event_date", town_id: observed.eventsTownId, timeframe: "tomorrow" },
+  });
+  const scope = observed.eventsTownId || resolvedTownId;
+  const outletRefs: AiConversationContext["outlets"] = [
+    ...outletPicks.map(({ merchant_id, outlet_id }) => ({ merchant_id, outlet_id })),
+    ...groundedProducts.map(({ merchant_id, outlet_id, product_id }) => ({ merchant_id, outlet_id, product_id })),
+  ].slice(0, MAX_CONVERSATION_OUTLETS);
+  const topic = intent?.events || observed.eventsStatus ? "events" : "catalog";
+  const conversationContext: AiConversationContext | undefined =
+    !intent || observed.catalogErrors.length || (topic === "events" && !events.length) ? undefined : {
+      town_id: scope,
+      selected_town_id: requestedTownId,
+      topic,
+      outlets: outletRefs,
+      event_ids: events.map((event) => event.event_id),
+      query: observed.searchQuery ? redactCoordinateText(observed.searchQuery).slice(0, 120) : undefined,
+      focused_outlet: answer?.kind === "menu" || answer?.kind === "products" || answer?.kind === "opening" ||
+        answer?.kind === "facilities" || undefined,
+      budget_max_rm: budgetMaxRm ?? undefined,
+      accessibility: observed.outletRequirements.requiredAccessibilityKeys,
+      facilities: observed.outletRequirements.requiredFacilityTypes,
+      facility_groups: observed.outletRequirements.anyFacilityGroups,
+      accessible_parking: observed.outletRequirements.requireAccessibleParking,
+    };
+  const fullMenu = answer?.kind === "menu" && groundedProducts.length && groundedMerchants[0]
+    ? { href: groundedMerchants[0].href, label: copy.fullMenu } : undefined;
+  const legacySuggestions = contextual ? [] : raw.follow_up_suggestions.filter((question) =>
+    !/^(?:would you like|do you want|shall I|can I|adakah anda mahu|mahu saya)|你想(?:要|看)|要我/u.test(question.toLowerCase()) &&
+    (!intent || /^[^.!?]+[?？]$/u.test(question))).slice(0, 3);
+
   return {
     ok: true,
     provider,
     model,
     reply: finalReply,
-    town_id: observed.eventsTownId || resolvedTownId,
+    town_id: scope,
     town_status: resolvedTownStatus,
     merchants: groundedMerchants,
     products: groundedProducts,
     ...(events.length ? { events } : {}),
     ...(intent?.nearby ? { nearby: true } : {}),
     budget_summary: budgetSummary,
-    follow_up_suggestions: contextual ? [] : raw.follow_up_suggestions
-      .filter((question) => !intent || /^[^.!?]+[?？]$/u.test(question))
-      .slice(0, 3),
+    follow_up_suggestions: legacySuggestions.length ? legacySuggestions : actions.map((suggestion) => suggestion.label).slice(0, 3),
+    follow_up_actions: actions.slice(0, 4),
+    ...(conversationContext ? { conversation_context: conversationContext } : {}),
+    ...(fullMenu ? { full_menu: fullMenu } : {}),
     data_notes: Array.from(new Set(dataNotes)).slice(0, 4),
     grounded: true,
     tools_used: Array.from(new Set(observed.toolsUsed)),

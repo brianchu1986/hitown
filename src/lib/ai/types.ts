@@ -3,7 +3,7 @@
 // Safe for both client and server imports (contains zero secrets or SDK imports).
 // ============================================================================
 
-import type { FulfillmentMode, Locale, OutletCoordinates, TownStatus } from "@/types/hitown";
+import type { FulfillmentMode, Locale, OutletAccessibilityKey, OutletCoordinates, OutletNearbyFacilityType, TownStatus } from "@/types/hitown";
 
 export type AiProviderName = "deepseek" | "openai";
 
@@ -18,12 +18,45 @@ export interface AiPersonalizationHints {
   recentOutletIds?: string[];
 }
 
+export interface AiOutletReference {
+  merchant_id: string;
+  outlet_id: string;
+  product_id?: string;
+}
+
+export interface AiConversationContext {
+  town_id: string;
+  selected_town_id?: string;
+  topic: "catalog" | "events";
+  outlets: AiOutletReference[];
+  event_ids: string[];
+  query?: string;
+  focused_outlet?: boolean;
+  budget_max_rm?: number;
+  accessibility?: readonly OutletAccessibilityKey[];
+  facilities?: readonly OutletNearbyFacilityType[];
+  facility_groups?: readonly (readonly OutletNearbyFacilityType[])[];
+  accessible_parking?: boolean;
+}
+
+export type AiFollowUpAction =
+  | { type: "view_merchant_catalog" | "check_outlet_facilities"; town_id: string; outlet: AiOutletReference }
+  | { type: "view_event_details"; town_id: string; event_id: string }
+  | { type: "refine_event_date"; town_id: string; timeframe: "tomorrow" };
+
+export interface AiFollowUpSuggestion {
+  label: string;
+  action: AiFollowUpAction;
+}
+
 export interface AiDiscoveryRequest {
   prompt: string;
   townId: string;
   locale: Locale;
   budgetMaxRm?: number | null;
   history?: AiConversationTurn[];
+  conversationContext?: AiConversationContext;
+  followUpAction?: AiFollowUpAction;
   personalizationContext?: AiPersonalizationHints;
 }
 
@@ -104,6 +137,9 @@ export interface AiDiscoverySuccessResponse {
   nearby?: boolean;
   budget_summary: AiBudgetSummary | null;
   follow_up_suggestions: string[];
+  follow_up_actions?: AiFollowUpSuggestion[];
+  conversation_context?: AiConversationContext;
+  full_menu?: { href: string; label: string };
   data_notes: string[];
   grounded: true;
   tools_used: string[];

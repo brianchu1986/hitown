@@ -30,6 +30,7 @@ import type {
   AiConversationTurn,
   AiDiscoveryResponse,
   AiDiscoverySuccessResponse,
+  AiFollowUpAction,
   AiSpeechSynthesisAdapter,
   AiMicrophoneInput,
   AiVoiceErrorCode,
@@ -43,6 +44,7 @@ import {
 import { createBrowserMicrophoneLevelAdapter, startMicrophoneTest } from "@/lib/ai/microphone";
 import { AI_CONTEXTUAL_DISCOVERY_COPY, AI_MICROPHONE_COPY, formatMYR } from "@/lib/i18n";
 import { rankNearbyRecommendations, redactCoordinateText } from "@/lib/ai/intent";
+import { clearsConversationBudget } from "@/lib/ai/conversation";
 import { formatEventDateTimeMYT, formatEventFeeDisplay, isEventsEnabledInCategories } from "@/lib/events-shared";
 import { evaluateSessionGpsQuality, formatApproximateDistance } from "@/lib/location";
 import type { Locale } from "@/types/hitown";
@@ -131,7 +133,9 @@ export function AskHiTownAi({
   >({});
 
   const abortRef = useRef<AbortController | null>(null);
-  const lastSubmittedRef = useRef<{ prompt: string; budget: number | null } | null>(null);
+  const lastSubmittedRef = useRef<{ prompt: string; budget: number | null; action?: AiFollowUpAction } | null>(null);
+  const conversationScope = `${isRegisteredUser ? authUser?.id : ""}:${activeTownId}`;
+  const conversationScopeRef = useRef(conversationScope);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const voiceAdapterRef = useRef<AiVoiceSearchAdapter | null>(injectedVoiceAdapter ?? null);
   const speechAdapterRef = useRef<AiSpeechSynthesisAdapter | null>(injectedSpeechAdapter ?? null);
@@ -278,49 +282,54 @@ export function AskHiTownAi({
     }
   }, [expanded, stopAllVoiceActivity]);
 
-  // Reset conversation & stop voice when user signs out or switches accounts
-  useEffect(() => {
-    if (!isRegisteredUser) {
-      abortRef.current?.abort();
-      stopAllVoiceActivity();
-      setLoading(false);
-      setExchanges([]);
-      setShowVoiceDisclosure(false);
-      setVoiceNotice(null);
-      setPlaybackNoticeByExchangeId({});
-    }
-  }, [isRegisteredUser, authUser?.id, stopAllVoiceActivity]);
-
-  // Reset conversation notice when town changes
-  useEffect(() => {
+  const resetConversation = useCallback(() => {
+    const controller = abortRef.current;
+    abortRef.current = null;
+    controller?.abort();
+    lastSubmittedRef.current = null;
+    stopAllVoiceActivity();
+    setLoading(false);
+    setExchanges([]);
+    setBudgetMaxRm(null);
     setStatusNotice(null);
-  }, [activeTownId, locale]);
+    setVoiceNotice(null);
+    setShowVoiceDisclosure(false);
+    setPlaybackNoticeByExchangeId({});
+    setSpokenExchangeIds({});
+    setInput("");
+  }, [stopAllVoiceActivity]);
+
+  // Results and in-flight requests belong to the selected town and signed-in account.
+  useEffect(() => {
+    if (conversationScopeRef.current === conversationScope) return;
+    conversationScopeRef.current = conversationScope;
+    resetConversation();
+  }, [conversationScope, resetConversation]);
 
   const buildHistory = useCallback((items: ChatExchange[]): AiConversationTurn[] => {
     const turns: AiConversationTurn[] = [];
-    for (const item of items.slice(-4)) {
-      turns.push({ role: "user", content: item.userPrompt });
-      if (item.response?.reply) {
-        turns.push({ role: "assistant", content: item.response.reply });
-      }
+    for (const item of items.filter((exchange) => exchange.response).slice(-4)) {
+      turns.push({ role: "user", content: item.userPrompt.slice(0, 500) });
+      if (item.response?.reply) turns.push({ role: "assistant", content: item.response.reply.slice(0, 600) });
     }
     return turns;
   }, []);
 
   const submitPrompt = useCallback(
-    async (rawPrompt: string, overrideBudget?: number | null) => {
+    async (rawPrompt: string, overrideBudget?: number | null, followUpAction?: AiFollowUpAction) => {
       const prompt = redactCoordinateText(rawPrompt).trim();
-      if (!prompt || loading || aiEnabled === false || !isRegisteredUser || microphoneOperationRef.current) return;
+      if (!prompt || loading || abortRef.current || aiEnabled === false || !isRegisteredUser ||
+          conversationScopeRef.current !== conversationScope || microphoneOperationRef.current) return;
 
       stopAllVoiceActivity();
       setVoiceNotice(null);
       setShowVoiceDisclosure(false);
 
-      const effectiveBudget =
-        overrideBudget !== undefined ? overrideBudget : budgetMaxRm;
+      const removeBudget = clearsConversationBudget(prompt);
+      const effectiveBudget = removeBudget ? null : overrideBudget !== undefined ? overrideBudget : budgetMaxRm;
+      if (removeBudget) setBudgetMaxRm(null);
       const requestLocale: Locale = spokenLocale;
 
-      abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
 
@@ -328,10 +337,11 @@ export function AskHiTownAi({
       setStatusNotice(null);
       setLoading(true);
       setInput("");
-      lastSubmittedRef.current = { prompt, budget: effectiveBudget };
+      lastSubmittedRef.current = { prompt, budget: effectiveBudget, action: followUpAction };
 
       const exchangeId = `ai-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       const historySnapshot = buildHistory(exchanges);
+      const conversationContext = exchanges.slice().reverse().find((item) => item.response)?.response?.conversation_context;
 
       setExchanges((prev) => [
         ...prev.slice(-5),
@@ -347,6 +357,8 @@ export function AskHiTownAi({
         const supabaseMod = await import("@/lib/supabase/client");
         const supabase = supabaseMod.getSupabaseBrowserClient();
         const sessionRes = supabase ? await supabase.auth.getSession() : null;
+        if (abortRef.current !== controller) return;
+        controller.signal.throwIfAborted();
         const accessToken = sessionRes?.data?.session?.access_token;
 
         if (!accessToken) {
@@ -380,6 +392,8 @@ export function AskHiTownAi({
             locale: requestLocale,
             budgetMaxRm: effectiveBudget,
             history: historySnapshot,
+            conversationContext,
+            followUpAction,
             personalizationContext: {
               favouriteMerchantIds: personalization.favourite_merchants
                 .map((m) => m.merchant_id)
@@ -395,6 +409,8 @@ export function AskHiTownAi({
         });
 
         const data = (await res.json().catch(() => null)) as AiDiscoveryResponse | null;
+        if (abortRef.current !== controller) return;
+        controller.signal.throwIfAborted();
 
         if (!res.ok || !data || !data.ok) {
           const errCode = data && !data.ok ? data.error?.code : undefined;
@@ -424,6 +440,7 @@ export function AskHiTownAi({
           )
         );
       } catch (err) {
+        if (abortRef.current !== controller) return;
         if (controller.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
           setExchanges((prev) => prev.filter((item) => item.id !== exchangeId));
           setStatusNotice(ai.cancelledNotice);
@@ -443,8 +460,8 @@ export function AskHiTownAi({
       } finally {
         if (abortRef.current === controller) {
           abortRef.current = null;
+          setLoading(false);
         }
-        setLoading(false);
       }
     },
     [
@@ -455,6 +472,7 @@ export function AskHiTownAi({
       aiEnabled,
       budgetMaxRm,
       buildHistory,
+      conversationScope,
       exchanges,
       isRegisteredUser,
       loading,
@@ -728,22 +746,14 @@ export function AskHiTownAi({
   };
 
   const handleResetChat = () => {
-    abortRef.current?.abort();
-    stopAllVoiceActivity();
-    setLoading(false);
-    setExchanges([]);
-    setStatusNotice(null);
-    setVoiceNotice(null);
-    setPlaybackNoticeByExchangeId({});
-    setSpokenExchangeIds({});
-    setInput("");
+    resetConversation();
   };
 
   const handleRetryLast = () => {
     const last = lastSubmittedRef.current;
     if (!last) return;
     setExchanges((prev) => prev.slice(0, -1));
-    void submitPrompt(last.prompt, last.budget);
+    void submitPrompt(last.prompt, last.budget, last.action);
   };
 
   const handleFormSubmit = (e: React.FormEvent) => {
@@ -1410,6 +1420,14 @@ export function AskHiTownAi({
                         </div>
                       )}
 
+                      {item.response.full_menu && (
+                        <Link href={item.response.full_menu.href}
+                          className="inline-flex items-center gap-1 rounded-full bg-[#E8F3EC] px-3 py-1.5 text-xs font-bold text-[#003D2B] hover:underline">
+                          {item.response.full_menu.label}
+                          <ArrowRight className="h-3 w-3" />
+                        </Link>
+                      )}
+
                       {/* Grounded Product Cards */}
                       {item.response.products.length > 0 && (
                         <div className="space-y-2">
@@ -1496,23 +1514,23 @@ export function AskHiTownAi({
                 </div>
               ))}
 
-              {/* Follow-up Prompt Chips from Latest Grounded Response */}
-              {latestExchange?.response &&
-                latestExchange.response.follow_up_suggestions.length > 0 &&
+              {/* Follow-up actions from the latest grounded response */}
+              {latestExchange?.response?.follow_up_actions &&
+                latestExchange.response.follow_up_actions.length > 0 &&
                 !loading && (
                   <div className="space-y-1.5 pt-1">
                     <p className="text-[11px] font-extrabold text-[#667085]">
                       {ai.followUpTitle}
                     </p>
                     <div className="flex flex-wrap gap-1.5">
-                      {latestExchange.response.follow_up_suggestions.map((followUp) => (
+                      {latestExchange.response.follow_up_actions.map(({ label, action }) => (
                         <button
-                          key={followUp}
+                          key={JSON.stringify(action)}
                           type="button"
-                          onClick={() => void submitPrompt(followUp)}
+                          onClick={() => void submitPrompt(label, undefined, action)}
                           className="rounded-full bg-[#E8F3EC] border border-[#003D2B]/12 px-3 py-1.5 text-xs font-bold text-[#003D2B] hover:border-[#FF6500] transition-colors"
                         >
-                          {followUp}
+                          {label}
                         </button>
                       ))}
                     </div>

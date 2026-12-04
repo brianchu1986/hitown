@@ -799,7 +799,8 @@ async function syncLiveOutletCatalog(
   merchant: Merchant,
   outlet: Outlet,
   nowMs: number = Date.now(),
-  config?: MarketplaceConfigSnapshot
+  config?: MarketplaceConfigSnapshot,
+  requireCurrent = false
 ): Promise<CachedCatalogSnapshot | null> {
   const existing = catalogCache.getValidSnapshot(merchant.id, outlet.id, nowMs);
   // If we already have a fresh snapshot for the exact same catalog_version within 5m, reuse
@@ -900,6 +901,7 @@ async function syncLiveOutletCatalog(
     return syncResult.snapshot;
   }
 
+  if (requireCurrent) throw new Error("OUTLET_CATALOG_UNAVAILABLE");
   return catalogCache.getValidSnapshot(merchant.id, outlet.id, nowMs);
 }
 
@@ -1403,7 +1405,7 @@ export async function getCatalogData(filters?: {
   };
 }
 
-export async function getOutletCatalog(merchantId: string, outletId?: string) {
+export async function getOutletCatalog(merchantId: string, outletId?: string, options?: { requireCurrent?: boolean }) {
   if (isLiveMode()) {
     const config = await getMarketplaceConfig();
     if (config.is_expired) {
@@ -1433,7 +1435,7 @@ export async function getOutletCatalog(merchantId: string, outletId?: string) {
       return null;
     }
 
-    const catSnapshot = await syncLiveOutletCatalog(found.merchant, found.outlet, Date.now(), config);
+    const catSnapshot = await syncLiveOutletCatalog(found.merchant, found.outlet, Date.now(), config, options?.requireCurrent);
     if (!catSnapshot) {
       return null;
     }

@@ -80,6 +80,12 @@ export interface ObservedCatalogContext {
   toolsUsed: string[];
   toolCallCount: number;
   catalogErrors: string[];
+  searchQuery?: string;
+  conversationAnswer?: {
+    kind: "menu" | "products" | "opening" | "facilities" | "ambiguous" | "stale";
+    facilityConfirmed?: boolean;
+    futureOpening?: boolean;
+  };
   lastResolvedTownId: string | null;
   lastResolvedTownStatus: TownStatus | null;
 }
@@ -233,6 +239,8 @@ export function createDiscoveryTools(params: {
   locale?: Locale;
   nowMs?: number;
   prompt?: string;
+  signal?: AbortSignal;
+  conversationTownId?: string;
 }) {
   const repo = params.repository ?? defaultAiCatalogRepository;
   const defaultTownId = normalizeTownId(params.defaultTownId || "batu_pahat");
@@ -266,7 +274,7 @@ export function createDiscoveryTools(params: {
       const inferredTown = namedTown?.id ?? (prompt.includes("峇株") && config.towns.some((t) => t.id === "batu_pahat")
         ? "batu_pahat" : null);
       explicitlyNamedTown = Boolean(inferredTown);
-      observed.catalogTownId = inferredTown ?? defaultTownId;
+      observed.catalogTownId = inferredTown ?? params.conversationTownId ?? defaultTownId;
     }
     return config;
   });
@@ -285,6 +293,31 @@ export function createDiscoveryTools(params: {
     townCatalogs.set(townId, result);
     return result;
   };
+  async function readConversationTown() {
+    if (consumeToolBudget("resolve_catalog_outlet")) return null;
+    const config = await getConfig();
+    params.signal?.throwIfAborted();
+    const town = resolveTownQuery(townInput(), config.towns, defaultTownId);
+    recordConfigMeta(observed, config.towns, config.categories);
+    observed.lastResolvedTownId = town?.id ?? defaultTownId;
+    observed.lastResolvedTownStatus = town?.status ?? "coming_soon";
+    if (!config.authoritative || config.is_expired) {
+      observed.catalogErrors.push("marketplace_config_unavailable");
+      return null;
+    }
+    if (!town || town.status !== "active") return null;
+    const catalog = await getTownCatalog(town.id);
+    params.signal?.throwIfAborted();
+    if (catalog.liveSyncError) {
+      observed.catalogErrors.push(catalog.liveSyncError);
+      return null;
+    }
+    return {
+      townId: town.id,
+      cards: catalog.merchantCards.filter((card) => isEligibleMerchantCard(card) && card.outlet.town_id === town.id),
+      products: catalog.products,
+    };
+  }
   const filterSchema = {
     accessibility: z.array(z.enum(OUTLET_ACCESSIBILITY_KEYS)).max(7).optional(),
     facilities: z.array(z.enum(OUTLET_NEARBY_FACILITY_TYPES)).max(5).optional(),
@@ -468,6 +501,7 @@ export function createDiscoveryTools(params: {
 
       const excludedSet = new Set(input.exclude_merchant_ids ?? []);
       const terms = expandMultilingualSearchTerms(input.query);
+      observed.searchQuery = input.query?.trim().slice(0, 120) || undefined;
 
       // Build searchable product-text map per outlet so merchant keyword search matches menu specialties too
       const outletMenuText = new Map<string, string>();
@@ -693,6 +727,7 @@ export function createDiscoveryTools(params: {
       const maxSen = Math.round(Math.min(intent?.budgetMaxRm ?? Infinity, input.budget_max_rm ?? Infinity) * 100);
       const excludedIds = new Set(input.exclude_product_ids ?? []);
       const terms = expandMultilingualSearchTerms(input.query);
+      observed.searchQuery = input.query?.trim().slice(0, 120) || undefined;
 
       const cards = eligibleCards(catalog.merchantCards, effectiveTownId, resolvedCategoryFilter, input.fulfillment_mode);
       const eligibleOutlets = new Set(cards.map((c) => c.merchant.id + "::" + c.outlet.id));
@@ -769,6 +804,7 @@ export function createDiscoveryTools(params: {
     merchant_id: z.string().min(1).max(100),
     outlet_id: z.string().max(100).optional(),
     budget_max_rm: z.number().positive().max(1000).optional(),
+    query: z.string().max(120).optional(),
     limit: z.number().int().min(1).max(MAX_OUTLET_CATALOG_RESULTS).optional(),
   });
 
@@ -792,6 +828,7 @@ export function createDiscoveryTools(params: {
           type: "number",
           description: "Optional maximum item price in RM.",
         },
+        query: { type: "string", description: "Optional product name or category terms within this outlet." },
         limit: {
           type: "integer",
           description: `Maximum items to return (1-${MAX_OUTLET_CATALOG_RESULTS}).`,
@@ -809,18 +846,42 @@ export function createDiscoveryTools(params: {
       }
       const input = parsed.data;
       const config = await getConfig();
-      if (config.is_expired) {
+      const exactConversation = Boolean(observed.conversationAnswer);
+      if (config.is_expired || (exactConversation && !config.authoritative)) {
         observed.catalogErrors.push("marketplace_config_expired");
         return JSON.stringify({ found: false, catalog_unavailable: true });
       }
+      let outletId = input.outlet_id;
+      if (!outletId) {
+        const scoped = await readConversationTown();
+        const candidates = scoped?.cards.filter((card) => card.merchant.id === input.merchant_id) ?? [];
+        if (candidates.length !== 1) {
+          if (candidates.length > 1) {
+            observed.conversationAnswer = { kind: "ambiguous" };
+            recordMerchants(observed, candidates.slice(0, 4));
+          }
+          return JSON.stringify({ found: false, outlets: candidates.slice(0, 4).map(({ outlet }) => ({
+            outlet_id: outlet.id, outlet_name: outlet.outlet_name,
+          })) });
+        }
+        outletId = candidates[0].outlet.id;
+      }
       const limit = clampToolLimit(input.limit, 15, MAX_OUTLET_CATALOG_RESULTS);
-      const detail = await repo.getOutletCatalog(input.merchant_id, input.outlet_id);
+      params.signal?.throwIfAborted();
+      const detail = await repo.getOutletCatalog(input.merchant_id, outletId, { requireCurrent: exactConversation }).catch(() => {
+        observed.catalogErrors.push("outlet_catalog_unavailable");
+        return null;
+      });
+      params.signal?.throwIfAborted();
       if (
         !detail ||
+        detail.merchant.id !== input.merchant_id ||
+        detail.outlet.merchant_id !== input.merchant_id ||
         !detail.merchant.is_active ||
         !detail.outlet.is_active ||
         (observed.catalogTownId && detail.outlet.town_id !== observed.catalogTownId) ||
-        (input.outlet_id && detail.outlet.id !== input.outlet_id)
+        detail.outlet.id !== outletId ||
+        !config.towns.some((town) => town.id === detail.outlet.town_id && town.status === "active")
       ) {
         return JSON.stringify({
           found: false,
@@ -836,11 +897,10 @@ export function createDiscoveryTools(params: {
 
       const maxSen = Math.round(Math.min(intent?.budgetMaxRm ?? Infinity, input.budget_max_rm ?? Infinity) * 100);
 
-      const availableProducts = detail.products.filter(
-        (p) => p.is_available && p.price_sen <= maxSen
-      );
+      const availableProducts = detail.products.filter((p) => p.is_available &&
+        p.merchant_id === detail.merchant.id && p.outlet_id === detail.outlet.id && p.town_id === detail.outlet.town_id);
       const highlightPriceSen = availableProducts.length
-        ? Math.min(...availableProducts.map((p) => p.price_sen))
+        ? availableProducts.reduce((lowest, p) => Math.min(lowest, p.price_sen), Infinity)
         : 0;
 
       const card: MerchantOutletCard = {
@@ -856,7 +916,11 @@ export function createDiscoveryTools(params: {
       }
       recordMerchants(observed, [card]);
 
-      const productsWithOutlet: ProductWithOutlet[] = availableProducts.filter((p) => p.merchant_id === detail.merchant.id && p.outlet_id === detail.outlet.id && p.town_id === detail.outlet.town_id).slice(0, limit).map((p) => ({
+      const terms = expandMultilingualSearchTerms(input.query);
+      observed.searchQuery = input.query?.trim().slice(0, 120) || undefined;
+      const productsWithOutlet: ProductWithOutlet[] = availableProducts.filter((p) => p.price_sen <= maxSen &&
+        (!terms.length || scoreTextMatch(Object.values(p.name).join(" ") + " " + p.catalog_section, terms) > 0))
+        .slice(0, limit).map((p) => ({
         ...p,
         merchant_name: detail.merchant.merchant_name,
         outlet_name: detail.outlet.outlet_name,
@@ -883,6 +947,9 @@ export function createDiscoveryTools(params: {
         total_available_items: availableProducts.length,
         items: productsWithOutlet.map((p) => ({
           product_id: p.id,
+          merchant_id: p.merchant_id,
+          outlet_id: p.outlet_id,
+          town_id: p.town_id,
           name: p.name[locale]?.slice(0, 100),
           catalog_section: p.catalog_section,
           price_rm: Number((p.price_sen / 100).toFixed(2)),
@@ -1039,6 +1106,7 @@ export function createDiscoveryTools(params: {
       const window = intent?.eventWindow === undefined ? resolveEventDateWindow(input, nowMs) : intent.eventWindow;
       if (!window) return eventResult("invalid_dates");
 
+      observed.searchQuery = input.keyword;
       const query = {
         townId: town.id,
         ...window,
@@ -1106,12 +1174,17 @@ export function createDiscoveryTools(params: {
     },
   });
 
-  return [
+  return Object.assign([
     searchMerchantsTool,
     searchProductsTool,
     getMerchantCatalogTool,
     getTownInformationTool,
     searchEventsTool,
     getEventDetailsTool,
-  ] as const;
+  ] as const, {
+    readConversationTown,
+    observeConversationChoices(cards: MerchantOutletCard[]) {
+      recordMerchants(observed, cards.slice(0, 4));
+    },
+  });
 }

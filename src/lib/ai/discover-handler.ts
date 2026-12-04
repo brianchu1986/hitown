@@ -1,4 +1,6 @@
 import { redactCoordinateText } from "@/lib/ai/intent";
+import { MAX_CONVERSATION_EVENTS, MAX_CONVERSATION_OUTLETS } from "@/lib/ai/conversation";
+import { OUTLET_ACCESSIBILITY_KEYS, OUTLET_NEARBY_FACILITY_TYPES } from "@/lib/location";
 import crypto from "crypto";
 import { MaxTurnsExceededError } from "@openai/agents";
 import { z } from "zod";
@@ -30,6 +32,15 @@ import {
   createSupabaseServiceClient,
 } from "@/lib/supabase/server";
 
+const referenceId = z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/);
+const outletReference = z.object({
+  merchant_id: referenceId,
+  outlet_id: referenceId,
+  product_id: referenceId.optional(),
+});
+const outletAction = { town_id: referenceId, outlet: outletReference };
+const facilityType = z.enum(OUTLET_NEARBY_FACILITY_TYPES);
+
 const DiscoverRequestSchema = z.object({
   prompt: z.string().trim().min(1, "Please enter a question.").max(500).transform(redactCoordinateText),
   townId: z.string().trim().min(1).max(80).default("batu_pahat"),
@@ -44,6 +55,26 @@ const DiscoverRequestSchema = z.object({
     )
     .max(12)
     .optional(),
+  conversationContext: z.object({
+    town_id: referenceId,
+    selected_town_id: referenceId.optional(),
+    topic: z.enum(["catalog", "events"]),
+    outlets: z.array(outletReference).max(MAX_CONVERSATION_OUTLETS),
+    event_ids: z.array(referenceId).max(MAX_CONVERSATION_EVENTS),
+    query: z.string().trim().max(120).transform(redactCoordinateText).optional(),
+    focused_outlet: z.boolean().optional(),
+    budget_max_rm: z.number().positive().max(1000).optional(),
+    accessibility: z.array(z.enum(OUTLET_ACCESSIBILITY_KEYS)).max(7).optional(),
+    facilities: z.array(facilityType).max(5).optional(),
+    facility_groups: z.array(z.array(facilityType).min(1).max(5)).max(4).optional(),
+    accessible_parking: z.boolean().optional(),
+  }).optional(),
+  followUpAction: z.discriminatedUnion("type", [
+    z.object({ type: z.literal("view_merchant_catalog"), ...outletAction }),
+    z.object({ type: z.literal("check_outlet_facilities"), ...outletAction }),
+    z.object({ type: z.literal("view_event_details"), town_id: referenceId, event_id: referenceId }),
+    z.object({ type: z.literal("refine_event_date"), town_id: referenceId, timeframe: z.literal("tomorrow") }),
+  ]).optional(),
   personalizationContext: z
     .object({
       favouriteMerchantIds: z.array(z.string().max(100)).max(20).optional(),
@@ -340,7 +371,8 @@ export async function handleAiDiscoverRequest(
     model: modelName,
     limits,
     promptChars: parsed.data.prompt.length,
-    historyChars,
+    historyChars: historyChars + (parsed.data.conversationContext ? JSON.stringify(parsed.data.conversationContext).length : 0)
+      + (parsed.data.followUpAction ? JSON.stringify(parsed.data.followUpAction).length : 0),
   });
 
   let reserved = false;

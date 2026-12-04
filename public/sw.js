@@ -1,5 +1,5 @@
 const CACHE_PREFIX = "hitown-pwa-";
-const CACHE_NAME = "hitown-pwa-v4";
+const CACHE_NAME = "hitown-pwa-v5";
 const OFFLINE_FALLBACK_URL = "/offline";
 
 const PRECACHE_ASSETS = [
