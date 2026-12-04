@@ -457,6 +457,14 @@ function buildMockDeepSeekResponse(body) {
 
 const bundledWorkerCode = fs.readFileSync(BUNDLED_WORKER, "utf8");
 const textVar = (value) => ({ type: "text", value });
+const adminToken = "workerd-test-token-platform-admin";
+const testAdmin = {
+  id: "7cda972b-d024-4a86-bf27-4c2de5a9adf4",
+  email: "qa-admin@hitown.example",
+  email_confirmed_at: "2026-12-04T00:00:00Z",
+  is_anonymous: false,
+};
+let adminReads = 0;
 
 const mf = new Miniflare({
   handleStructuredLogs: (log) => {
@@ -487,6 +495,7 @@ const mf = new Miniflare({
           HITOWN_WEBHOOKS_ENABLED: textVar("false"),
           HITOWN_REQUIRE_AUTHORITATIVE_CONFIG: textVar("true"),
           HITOWN_AI_ENABLED: textVar("false"),
+          HITOWN_PLATFORM_ADMIN_USER_IDS: textVar(testAdmin.id),
           AI_TEST_ACCOUNT_USER_IDS: textVar(
             Object.values(TEST_USERS)
               .map((u) => u.id)
@@ -548,7 +557,9 @@ const mf = new Miniflare({
               const token = (request.headers.get("Authorization") || "")
                 .replace(/^Bearer\s+/i, "")
                 .trim();
-              const user = TEST_USERS[token];
+              const pilot = TEST_USERS[token];
+              const user = token === adminToken ? testAdmin
+                : pilot && { ...pilot, email_confirmed_at: testAdmin.email_confirmed_at };
               if (!user) return Response.json({ message: "Unauthorized" }, { status: 401 });
               return Response.json(user);
             }
@@ -597,6 +608,11 @@ const mf = new Miniflare({
               u.hostname === "fgbjokhxdhbrcdlxeuhw.supabase.co" &&
               u.pathname.startsWith("/rest/v1/")
             ) {
+              if (/^\/rest\/v1\/ai_discovery_(?:direct_)?(?:daily_totals|usage)$/.test(u.pathname)) {
+                assert.equal(request.method, "GET");
+                assert.equal(request.headers.get("apikey"), "test-service-role-key-workerd");
+                adminReads += 1;
+              }
               if (request.method === "GET") return Response.json([]);
               return Response.json({ ok: true }, { status: 201 });
             }
@@ -630,6 +646,30 @@ try {
   );
   const publicStatusJson = JSON.parse(publicStatusText);
   assert.equal(publicStatusJson.enabled, false, "Public AI must stay disabled");
+
+  const base = "https://hitown-pwa.brianchu1986.workers.dev";
+  const adminRoute = base + "/api/admin/ai/overview";
+  const adminHeaders = { Authorization: `Bearer ${adminToken}` };
+  assert.equal((await mf.dispatchFetch(adminRoute)).status, 401);
+  assert.equal((await mf.dispatchFetch(adminRoute, {
+    headers: { Authorization: "Bearer workerd-test-token-user-en-0001" },
+  })).status, 403);
+  assert.equal((await mf.dispatchFetch(adminRoute + "?range=31d", { headers: adminHeaders })).status, 400);
+  assert.equal(adminReads, 0, "Rejected callers must not query telemetry");
+  assert.equal((await mf.dispatchFetch(adminRoute, { method: "POST", headers: adminHeaders })).status, 405);
+  assert.equal(adminReads, 0);
+  const overview = await mf.dispatchFetch(adminRoute + "?range=30d", { headers: adminHeaders });
+  assert.equal(overview.status, 200);
+  assert.equal(overview.headers.get("Cache-Control"), "private, no-store");
+  const overviewText = await overview.text();
+  assert.doesNotMatch(overviewText, /sk-workerd-mock-key|test-service-role-key-workerd/);
+  assert.equal(JSON.parse(overviewText).configuration.provider, "deepseek");
+  assert.equal(adminReads, 4);
+  const shell = await mf.dispatchFetch(base + "/admin/ai");
+  assert.equal(shell.status, 200);
+  assert.match(shell.headers.get("Cache-Control") ?? "", /no-store/);
+  assert.doesNotMatch(await shell.text(), /Today’s global allowances|sk-workerd-mock-key|test-service-role-key-workerd/);
+  console.log("PASS — workerd admin shell, authenticated GET, denied pilot, read-only bounds and private responses.");
 
   // Fire 3 CONCURRENT authenticated test-account requests (EN, BM, ZH) inside workerd!
   const [resEn, resBm, resZh, resCraft, resLantern] = await Promise.all([

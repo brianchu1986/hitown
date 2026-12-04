@@ -8,7 +8,7 @@
     "start": "next start",
     "lint": "next lint",
     "typecheck": "tsc --noEmit",
-    "test": "node --import ./tests/alias-loader.mjs --test tests/hitown-v11.test.ts tests/postgres-rpc.test.ts",
+    "test": "node --import ./tests/alias-loader.mjs --test tests/hitown-v11.test.ts tests/postgres-rpc.test.ts tests/admin-ai.test.ts",
     "preview": "opennextjs-cloudflare build && opennextjs-cloudflare preview",
     "deploy": "opennextjs-cloudflare build && opennextjs-cloudflare deploy"
   },

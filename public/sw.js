@@ -23,6 +23,8 @@ function isSensitiveOrPrivateRequest(request, url) {
   if (url.origin !== self.location.origin) return true;
   if (
     url.pathname.startsWith("/api/") ||
+    url.pathname === "/admin" ||
+    url.pathname.startsWith("/admin/") ||
     url.pathname === "/requests" ||
     url.pathname.startsWith("/requests/") ||
     url.pathname.startsWith("/request/")
@@ -97,7 +99,7 @@ self.addEventListener("fetch", (event) => {
   if (request.method !== "GET") return;
 
   const url = new URL(request.url);
-  // Strictly never cache API responses, private inquiry routes, tokens, or auth-bearing requests
+  // Strictly never cache API responses, private routes, tokens, or auth-bearing requests
   if (isSensitiveOrPrivateRequest(request, url)) {
     return;
   }
