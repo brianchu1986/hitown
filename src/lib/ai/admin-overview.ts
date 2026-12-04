@@ -3,14 +3,8 @@ import {
   authenticateConsumerRequest,
   createSupabaseServiceClient,
 } from "@/lib/supabase/server";
-import { AiProviderConfigError, resolveAiProviderConfig } from "@/lib/ai/provider";
-import {
-  hasConfiguredAiTestAllowlist,
-  isAiFeatureEnabled,
-  resolveAiModelPricing,
-  resolveAiUsageLimits,
-  type AiUsageEnvLike,
-} from "@/lib/ai/usage-controls";
+import type { AiUsageEnvLike } from "@/lib/ai/usage-controls";
+import { resolveEffectiveAiSettings } from "@/lib/ai/runtime-settings";
 import {
   ADMIN_AI_DETAIL_LIMIT,
   estimateBudget,
@@ -23,7 +17,7 @@ import {
 } from "@/lib/ai/admin-metrics";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const PRIVATE_HEADERS = {
+export const ADMIN_AI_PRIVATE_HEADERS = {
   "Cache-Control": "private, no-store",
   "Vary": "Authorization",
   "X-Robots-Tag": "noindex, nofollow, noarchive",
@@ -39,41 +33,6 @@ export function isPlatformAiAdmin(user: User, rawAllowlist: string | undefined):
   );
 }
 
-function getRuntimeStatus(env: AiUsageEnvLike) {
-  const publicEnabled = isAiFeatureEnabled(env);
-  const controlledTesting = !publicEnabled && hasConfiguredAiTestAllowlist(env);
-  const limits = resolveAiUsageLimits(env);
-  const status = {
-    publicEnabled,
-    controlledTesting,
-    limits: {
-      userDailyLimit: limits.userDailyLimit,
-      globalDailyLimit: limits.globalDailyLimit,
-      directUserDailyLimit: limits.directUserDailyLimit,
-      directGlobalDailyLimit: limits.directGlobalDailyLimit,
-      globalDailyTokenLimit: limits.globalDailyTokenLimit,
-      globalDailySpendCapUsd: limits.globalDailySpendCapUsd,
-    },
-  };
-  try {
-    const { provider, modelName } = resolveAiProviderConfig(env);
-    try {
-      resolveAiModelPricing(provider, modelName);
-      return { ...status, provider, model: modelName, availability: "configured" as const };
-    } catch {
-      return { ...status, provider, model: modelName, availability: "pricing_unavailable" as const };
-    }
-  } catch (error) {
-    const missingCredentials = error instanceof AiProviderConfigError && error.code === "AI_NOT_CONFIGURED";
-    return {
-      ...status,
-      provider: missingCredentials ? error.provider : null,
-      model: null,
-      availability: missingCredentials ? "credentials_missing" as const : "invalid" as const,
-    };
-  }
-}
-
 async function loadAiOverview(
   service: NonNullable<ReturnType<typeof createSupabaseServiceClient>>,
   filters: NonNullable<ReturnType<typeof parseAdminAiFilters>>,
@@ -83,7 +42,7 @@ async function loadAiOverview(
 ) {
   const { from, through, page } = filters;
   // Daily aggregates are deletion-safe. Never reconstruct actuals from surviving detail.
-  const [paid, direct, paidDetail, directDetail] = await Promise.all([
+  const [paid, direct, paidDetail, directDetail, runtime] = await Promise.all([
     service.from("ai_discovery_daily_totals")
       .select("usage_date,requests_count,actual_tokens,actual_cost_usd,reserved_tokens,reserved_cost_usd,retained_tokens,retained_cost_usd,completed_count,failed_count,timeout_count,aborted_count,abandoned_count")
       .gte("usage_date", from).lte("usage_date", through).order("usage_date", { ascending: false })
@@ -101,12 +60,18 @@ async function loadAiOverview(
       .gte("usage_date", from).lte("usage_date", through).order("usage_date", { ascending: false })
       .order("created_at", { ascending: false }).order("request_id", { ascending: false })
       .limit(ADMIN_AI_DETAIL_LIMIT + 1).abortSignal(signal).returns<DirectActivity[]>(),
+    resolveEffectiveAiSettings(env, { service, signal }),
   ]);
   if (paid.error || direct.error || paidDetail.error || directDetail.error) {
     throw new Error("AI overview query failed");
   }
 
-  const configuration = getRuntimeStatus(env);
+  const configuration = {
+    publicEnabled: runtime.publicEnabled, controlledTesting: runtime.controlledTesting,
+    provider: runtime.provider, model: runtime.model, availability: runtime.availability,
+    settingsAvailable: runtime.available, revision: runtime.row?.revision ?? null,
+    pauseReason: runtime.pauseReason, limits: runtime.limits,
+  };
   const { globalDailyTokenLimit, globalDailySpendCapUsd, globalDailyLimit, directGlobalDailyLimit } = configuration.limits;
   const paidToday = paid.data.find((day) => day.usage_date === through);
   const directToday = direct.data.find((day) => day.usage_date === through);
@@ -162,7 +127,7 @@ export async function handleAdminAiOverview(request: Request, options: {
   createService?: typeof createSupabaseServiceClient;
 } = {}): Promise<Response> {
   const errorResponse = (status: number, error: string) =>
-    Response.json({ error }, { status, headers: PRIVATE_HEADERS });
+    Response.json({ error }, { status, headers: ADMIN_AI_PRIVATE_HEADERS });
   const env = options.env ?? process.env;
   try {
     const auth = await (options.authenticate ?? authenticateConsumerRequest)(request);
@@ -178,7 +143,7 @@ export async function handleAdminAiOverview(request: Request, options: {
     if (!service) return errorResponse(503, "TELEMETRY_UNAVAILABLE");
     const signal = AbortSignal.any([request.signal, AbortSignal.timeout(8_000)]);
     const overview = await loadAiOverview(service, filters, now, env, signal);
-    return Response.json(overview, { headers: PRIVATE_HEADERS });
+    return Response.json(overview, { headers: ADMIN_AI_PRIVATE_HEADERS });
   } catch {
     return errorResponse(503, "TELEMETRY_UNAVAILABLE");
   }

@@ -465,6 +465,14 @@ const testAdmin = {
   is_anonymous: false,
 };
 let adminReads = 0;
+let runtimePaused = false;
+let pauseOnNextProviderCall = false;
+let runtimeRevision = 1;
+const runtimeSettings = {
+  publicEnabled: false, controlledTesting: true, provider: "deepseek", model: "deepseek-flash",
+  userDailyLimit: 10, globalDailyLimit: 25, directUserDailyLimit: 60, directGlobalDailyLimit: 500,
+  globalDailyTokenLimit: 500000, globalDailySpendCapUsd: 0.5,
+};
 
 const mf = new Miniflare({
   handleStructuredLogs: (log) => {
@@ -495,6 +503,8 @@ const mf = new Miniflare({
           HITOWN_WEBHOOKS_ENABLED: textVar("false"),
           HITOWN_REQUIRE_AUTHORITATIVE_CONFIG: textVar("true"),
           HITOWN_AI_ENABLED: textVar("false"),
+          HITOWN_AI_RUNTIME_SETTINGS_ENABLED: textVar("true"),
+          HITOWN_AI_ALLOW_PUBLIC_ACTIVATION: textVar("false"),
           HITOWN_PLATFORM_ADMIN_USER_IDS: textVar(testAdmin.id),
           AI_TEST_ACCOUNT_USER_IDS: textVar(
             Object.values(TEST_USERS)
@@ -570,7 +580,8 @@ const mf = new Miniflare({
               u.pathname.startsWith("/rest/v1/rpc/")
             ) {
               const body = await request.json().catch(() => ({}));
-              if (u.pathname.endsWith("/hitown_admit_ai_discovery_v2")) {
+              if (u.pathname.endsWith("/hitown_admit_ai_discovery_v3")) {
+                assert.equal(body.p_expected_revision, runtimeRevision);
                 admissions.push(body);
                 if (body.p_mode === "direct") {
                   assert.equal(body.p_reserved_tokens, 0);
@@ -608,6 +619,10 @@ const mf = new Miniflare({
               u.hostname === "fgbjokhxdhbrcdlxeuhw.supabase.co" &&
               u.pathname.startsWith("/rest/v1/")
             ) {
+              if (u.pathname === "/rest/v1/ai_runtime_settings") {
+                return Response.json([{ revision: runtimeRevision, updated_at: new Date().toISOString(),
+                  settings: { ...runtimeSettings, modelPaused: runtimePaused } }]);
+              }
               if (/^\/rest\/v1\/ai_discovery_(?:direct_)?(?:daily_totals|usage)$/.test(u.pathname)) {
                 assert.equal(request.method, "GET");
                 assert.equal(request.headers.get("apikey"), "test-service-role-key-workerd");
@@ -620,6 +635,11 @@ const mf = new Miniflare({
             // 3. Mock DeepSeek Chat Completions with slight stagger to force true overlap in workerd!
             if (u.hostname === "api.deepseek.com" && u.pathname.endsWith("/chat/completions")) {
               const body = await request.json();
+              if (pauseOnNextProviderCall) {
+                pauseOnNextProviderCall = false;
+                runtimePaused = true;
+                runtimeRevision += 1;
+              }
               await new Promise((r) => setTimeout(r, 35));
               return Response.json(buildMockDeepSeekResponse(body));
             }
@@ -908,6 +928,27 @@ try {
   console.log(
     "[3/3] PASS — 15 consecutive turns in workerd (3 model-assisted, 12 direct); six provider calls."
   );
+  const providersBeforePause = deepSeekCalls.length;
+  pauseOnNextProviderCall = true;
+  const interrupted = await ask("en", "Find a coffee shop.", undefined, undefined, {
+    ip: "198.51.100.60", expectedStatus: 503,
+  });
+  assert.equal(interrupted.error.code, "AI_MODEL_PAUSED");
+  assert.equal(deepSeekCalls.length, providersBeforePause + 1);
+  const interruptedRow = reconciledRecords.at(-1);
+  assert.equal(interruptedRow.execution, "model");
+  assert.equal(interruptedRow.p_charge_unknown, false);
+  assert.ok(interruptedRow.p_input_tokens > 0);
+  const paidWhilePaused = await ask("en", "Find breakfast below RM15.", undefined, undefined, {
+    ip: "198.51.100.60", expectedStatus: 503,
+  });
+  assert.equal(paidWhilePaused.error.code, "AI_MODEL_PAUSED");
+  const directWhilePaused = await ask("en", ownerMenu.label, ownerCoffee.conversation_context, ownerMenu.action, {
+    ip: "198.51.100.60",
+  });
+  assert.ok(directWhilePaused.products.length > 0);
+  assert.equal(deepSeekCalls.length, providersBeforePause + 1);
+  console.log("PASS — pause between provider turns, reconciliation of metered usage, direct catalog while paused.");
   console.log(
     JSON.stringify(
       {

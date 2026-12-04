@@ -1,12 +1,13 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import type { Session } from "@supabase/supabase-js";
 import type { AdminAiOverview } from "@/lib/ai/admin-overview";
 import { getSupabaseBrowserClient } from "@/lib/supabase/client";
 
 type Credential = { userId: string; token: string };
+export type AdminAiRequest = (path: string, init?: RequestInit) => Promise<Response>;
 type Result =
   | { credential: Credential; query: string; state: "ready"; data: AdminAiOverview }
   | { credential: Credential; query: string; state: "denied" | "unavailable" };
@@ -16,6 +17,14 @@ export function useAdminAiOverview(range: string, page: number, refresh: number)
   const generation = useRef(0);
   const [credential, setCredential] = useState<Credential | null | undefined>(undefined);
   const [result, setResult] = useState<Result | null>(null);
+  const request: AdminAiRequest = useCallback(async (path, init) => {
+    if (!credential || current.current !== credential) throw new Error("Session changed");
+    const headers = new Headers(init?.headers);
+    headers.set("Authorization", `Bearer ${credential.token}`);
+    const response = await fetch(`/api/admin/ai/${path}`, { ...init, headers, cache: "no-store", redirect: "error" });
+    if (current.current !== credential) throw new Error("Session changed");
+    return response;
+  }, [credential]);
 
   useEffect(() => {
     const supabase = getSupabaseBrowserClient();
@@ -97,5 +106,5 @@ export function useAdminAiOverview(range: string, page: number, refresh: number)
   if (result.state !== "ready") {
     return { state: result.query === query ? result.state : "checking" } as const;
   }
-  return { state: "ready", data: result.data, busy: result.query !== query } as const;
+  return { state: "ready", data: result.data, busy: result.query !== query, request, accountId: credential.userId } as const;
 }

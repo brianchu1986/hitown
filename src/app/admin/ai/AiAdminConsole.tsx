@@ -5,6 +5,7 @@ import { Activity, ArrowLeft, ArrowRight, LockKeyhole, RefreshCw } from "lucide-
 import { useState, type ReactNode } from "react";
 import type { AdminAiOverview } from "@/lib/ai/admin-overview";
 import { useAdminAiOverview } from "./use-admin-ai-overview";
+import { AiSettingsPanel } from "./AiSettingsPanel";
 
 type Range = "today" | "7d" | "30d";
 const ranges: { value: Range; label: string }[] = [
@@ -77,6 +78,9 @@ function SystemStatus({ data }: { data: AdminAiOverview }) {
     ["Public AI", config.publicEnabled ? "Enabled" : "Disabled"],
     ["Controlled testing", config.controlledTesting ? "Enabled" : "Disabled"],
     ["Provider configuration", labels[config.availability]],
+    ["Model execution", config.pauseReason === "deployment" ? "Deployment stop"
+      : config.pauseReason === "runtime" ? "Runtime pause"
+      : config.pauseReason === "unavailable" ? "Configuration unavailable" : "Available"],
     ["Last refreshed (MYT)", malaysiaTime.format(new Date(data.refreshedAt))],
   ];
   return (
@@ -286,6 +290,7 @@ function Recent({ data, busy, setPage }: {
 }
 
 export function AiAdminConsole() {
+  const [tab, setTab] = useState<"overview" | "settings" | "history">("overview");
   const [range, setRange] = useState<Range>("today");
   const [page, setPage] = useState(1);
   const [refresh, setRefresh] = useState(0);
@@ -311,8 +316,23 @@ export function AiAdminConsole() {
         </Section>
       ) : (
         <div className="space-y-4" aria-busy={result.busy}>
+          <div role="group" aria-label="AI operations views" className="flex flex-wrap gap-2 rounded-xl border border-[#003D2B]/10 bg-[#FFFEFA] p-2">
+            {([["overview", "Overview"], ["settings", "AI Settings"], ["history", "History"]] as const).map(([value, label]) => (
+              <button key={value} type="button" aria-pressed={tab === value} onClick={() => setTab(value)}
+                className={`${button} aria-pressed:border-[#003D2B] aria-pressed:bg-[#003D2B] aria-pressed:text-white`}>
+                {label}
+              </button>
+            ))}
+          </div>
+          {tab !== "overview" ? (
+            <AiSettingsPanel key={`${result.accountId}:${tab}`} request={result.request} tab={tab} accountId={result.accountId} onApplied={reload} />
+          ) : (
+          <>
           <SystemStatus data={result.data} />
-          <Today data={result.data} />
+          {result.data.configuration.settingsAvailable ? <Today data={result.data} /> :
+            <Section id="allowances" title="Effective allowances unavailable">
+              <p className="text-sm">Headroom is unavailable until the authoritative configuration can be read.</p>
+            </Section>}
           <div className="flex flex-wrap items-end justify-between gap-3 rounded-xl border border-[#003D2B]/10 bg-[#FFF1DA] px-4 py-3">
             <div>
               <label htmlFor="ai-quota-range" className="mr-3 text-sm font-bold text-[#003D2B]">Reporting period</label>
@@ -336,6 +356,8 @@ export function AiAdminConsole() {
           </div>
           <History data={result.data} />
           <Recent data={result.data} busy={result.busy} setPage={setPage} />
+          </>
+          )}
         </div>
       )}
     </div>

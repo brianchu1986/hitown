@@ -1,6 +1,9 @@
 import { NextRequest } from "next/server";
 import { handleAiDiscoverRequest, handleAiStatusRequest } from "@/lib/ai/discover-handler";
 
+export const dynamic = "force-dynamic";
+export const fetchCache = "force-no-store";
+
 export async function POST(request: NextRequest) {
   return handleAiDiscoverRequest(request);
 }

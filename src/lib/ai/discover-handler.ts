@@ -16,11 +16,8 @@ import {
   AiUnknownModelPricingError,
   createSupabaseAiUsageStore,
   estimatePreFlightAiBudget,
-  hasConfiguredAiTestAllowlist,
-  isAiFeatureEnabled,
   isUserAllowedForControlledAiTest,
   redactAiLogString,
-  resolveAiUsageLimits,
   type AiQuotaDenialReason,
   type AiUsageEnvLike,
   type AiUsageStore,
@@ -32,6 +29,7 @@ import {
   authenticateConsumerRequest,
   createSupabaseServiceClient,
 } from "@/lib/supabase/server";
+import { resolveEffectiveAiSettings } from "@/lib/ai/runtime-settings";
 
 const referenceId = z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/);
 const outletReference = z.object({
@@ -162,6 +160,7 @@ function resolveDiscoveryRequestId(request: Request): string {
 export interface HandleAiStatusDeps {
   env?: AiUsageEnvLike;
   authenticate?: typeof authenticateConsumerRequest;
+  resolveSettings?: typeof resolveEffectiveAiSettings;
 }
 
 /**
@@ -176,14 +175,15 @@ export async function handleAiStatusRequest(
   deps?: HandleAiStatusDeps
 ): Promise<Response> {
   const env = deps?.env ?? process.env;
-  if (isAiFeatureEnabled(env)) {
+  const settings = await (deps?.resolveSettings ?? resolveEffectiveAiSettings)(env, { signal: request.signal });
+  if (settings.publicEnabled) {
     return Response.json(
       { enabled: true, mode: "public" },
       { status: 200, headers: { "Cache-Control": "no-store" } }
     );
   }
 
-  if (hasConfiguredAiTestAllowlist(env)) {
+  if (settings.controlledTesting) {
     const authFn = deps?.authenticate ?? authenticateConsumerRequest;
     const auth = await authFn(request).catch(() => null);
     if (auth && isUserAllowedForControlledAiTest(auth.user, env)) {
@@ -200,11 +200,9 @@ export async function handleAiStatusRequest(
   );
 }
 
-export interface HandleAiDiscoverDeps {
-  env?: AiUsageEnvLike;
-  authenticate?: typeof authenticateConsumerRequest;
+export interface HandleAiDiscoverDeps extends HandleAiStatusDeps {
   usageStore?: AiUsageStore | null;
-  agentOptions?: Omit<RunDiscoveryAgentOptions, "admission" | "signal" | "env" | "limits">;
+  agentOptions?: Omit<RunDiscoveryAgentOptions, "admission" | "signal" | "env" | "limits" | "beforeProviderCall">;
 }
 
 /**
@@ -222,9 +220,9 @@ export async function handleAiDiscoverRequest(
   deps?: HandleAiDiscoverDeps
 ): Promise<Response> {
   const env = deps?.env ?? process.env;
-
-  const publicEnabled = isAiFeatureEnabled(env);
-  const controlledTestConfigured = !publicEnabled && hasConfiguredAiTestAllowlist(env);
+  const resolveSettings = deps?.resolveSettings ?? resolveEffectiveAiSettings;
+  const settings = await resolveSettings(env, { signal: request.signal });
+  const { publicEnabled, controlledTesting: controlledTestConfigured, limits } = settings;
 
   // 1. Server-side feature flag gate (defaults false even if API key is provisioned)
   if (!publicEnabled && !controlledTestConfigured) {
@@ -310,7 +308,6 @@ export async function handleAiDiscoverRequest(
     });
   }
 
-  const limits = resolveAiUsageLimits(env);
   const usageStore = deps && "usageStore" in deps
     ? deps.usageStore
     : (() => {
@@ -323,6 +320,16 @@ export async function handleAiDiscoverRequest(
     retryable: true,
   });
   if (!usageStore) return unavailable();
+  const paused = () => new DiscoveryAdmissionError(errorJson(503, {
+    code: "AI_MODEL_PAUSED",
+    message: "Model-assisted discovery is paused. You can still use eligible catalog actions and browse Explore.",
+    retryable: false,
+  }));
+  const changed = () => new DiscoveryAdmissionError(errorJson(409, {
+    code: "AI_SETTINGS_CHANGED",
+    message: "Hi!Town AI settings changed. Please send your request again.",
+    retryable: true,
+  }));
 
   const requestId = resolveDiscoveryRequestId(request);
   const startedAtMs = Date.now();
@@ -355,13 +362,15 @@ export async function handleAiDiscoverRequest(
     signal.throwIfAborted();
     let admission;
     try {
-      admission = await usageStore.reserve({ requestId, userId, limits, ...params });
+      admission = await usageStore.reserve({ requestId, userId, limits, settingsRevision: settings.row?.revision, ...params });
     } catch (err) {
       console.error(JSON.stringify({ event: "hitown_ai_quota_reserve_failed",
         errorName: err instanceof Error ? err.name : "UnknownError" }));
       throw new DiscoveryAdmissionError(unavailable());
     }
     if (!admission.allowed) {
+      if (admission.reason === "SETTINGS_CHANGED") throw changed();
+      if (admission.reason === "MODEL_PAUSED") throw paused();
       const mapped = mapQuotaDenialMessage(admission.reason, parsed.data.locale);
       const retryAfter = mapped.status === 429 ? admission.retryAfterSeconds : undefined;
       throw new DiscoveryAdmissionError(errorJson(mapped.status, {
@@ -389,10 +398,18 @@ export async function handleAiDiscoverRequest(
 
   try {
     const { response, usage } = await runHiTownDiscoveryAgentWithUsage(parsed.data, {
-      ...deps?.agentOptions, env, limits, signal: request.signal,
+      ...deps?.agentOptions, env: settings.providerEnv, limits, signal: request.signal,
+      beforeProviderCall: async (signal) => {
+        if (!settings.policy.runtimeEnabled) return;
+        const latest = await resolveSettings(env, { signal });
+        if (latest.pauseReason) throw paused();
+        if (!latest.publicEnabled && (!latest.controlledTesting ||
+          !isUserAllowedForControlledAiTest(auth.user, env))) throw changed();
+      },
       admission: {
         async direct(signal) { await admit({ mode: "direct" }, signal); },
         async model(provider, model, signal) {
+          if (settings.pauseReason) throw paused();
           const budget = estimatePreFlightAiBudget({ provider, model, limits });
           const reservation = await admit({ mode: execution === "direct" ? "promote" : "model", provider, model,
             ...budget }, signal);

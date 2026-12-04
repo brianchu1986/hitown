@@ -271,6 +271,8 @@ export type AiQuotaDenialReason =
   | "DIRECT_GLOBAL_DAILY_LIMIT"
   | "GLOBAL_TOKEN_LIMIT"
   | "GLOBAL_SPEND_CAP"
+  | "SETTINGS_CHANGED"
+  | "MODEL_PAUSED"
   | "REQUEST_REPLAY_BLOCKED";
 
 export type AiTerminalUsageStatus = "completed" | "failed" | "timeout" | "aborted";
@@ -298,6 +300,7 @@ export interface AiUsageStore {
     provider?: AiProviderName;
     model?: string;
     limits: AiUsageLimitsConfig;
+    settingsRevision?: number;
     reservedTokens?: number;
     reservedCostUsd?: number;
   }) => Promise<AiReservationOutcome>;
@@ -325,7 +328,10 @@ export class AiQuotaStoreUnavailableError extends Error {
 export function createSupabaseAiUsageStore(serviceClient: SupabaseClient): AiUsageStore {
   return {
     async reserve(params): Promise<AiReservationOutcome> {
-      const { data, error } = await serviceClient.rpc("hitown_admit_ai_discovery_v2", {
+      const { settingsRevision } = params;
+      const { data, error } = await serviceClient.rpc(
+        settingsRevision === undefined ? "hitown_admit_ai_discovery_v2" : "hitown_admit_ai_discovery_v3", {
+        ...(settingsRevision === undefined ? {} : { p_expected_revision: settingsRevision }),
         p_request_id: params.requestId,
         p_user_id: params.userId,
         p_mode: params.mode,
@@ -375,6 +381,8 @@ export function createSupabaseAiUsageStore(serviceClient: SupabaseClient): AiUsa
         "DIRECT_GLOBAL_DAILY_LIMIT",
         "GLOBAL_TOKEN_LIMIT",
         "GLOBAL_SPEND_CAP",
+        "SETTINGS_CHANGED",
+        "MODEL_PAUSED",
         "REQUEST_REPLAY_BLOCKED",
       ]);
       const reason: AiQuotaDenialReason = validReasons.has(reasonRaw as AiQuotaDenialReason)

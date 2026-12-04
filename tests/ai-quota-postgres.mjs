@@ -206,6 +206,76 @@ try {
   assert.equal(sameUserRace.filter((r) => r.allowed).length, 1);
   assert.equal(sameUserRace.filter((r) => r.reason === "DIRECT_USER_DAILY_LIMIT").length, 1);
   console.log("PASS: PostgreSQL multi-session paid/direct caps, shared concurrency, promotion/replay, UTC retry, lease expiry, retained spend, history, permissions, account deletion and legacy rollback.");
+
+  await sql(fs.readFileSync(path.join(migrationDir, "202612050005_ai_runtime_settings.sql"), "utf8"));
+  const seed = await json("select settings from public.ai_runtime_settings;");
+  assert.equal(seed.publicEnabled, false);
+  assert.equal(seed.controlledTesting, true);
+  assert.equal(seed.globalDailySpendCapUsd, 0.5);
+  assert.deepEqual(await paidTotals(4), dayBefore);
+  assert.equal(await directTotal(18), 1);
+  assert.equal(await sql(`select has_table_privilege('authenticated','public.ai_runtime_settings','select')
+    or has_table_privilege('anon','public.ai_runtime_settings_history','select')
+    or has_table_privilege('service_role','public.ai_runtime_settings_history','insert')
+    or has_table_privilege('service_role','public.ai_runtime_settings_history','update')
+    or has_table_privilege('service_role','public.ai_runtime_settings','update')
+    or has_function_privilege('authenticated','public.hitown_update_ai_runtime_settings(bigint,uuid,text,jsonb,bigint,jsonb,boolean)','execute');`), "f");
+  const payload = (object) => object === null ? "null" : `'${JSON.stringify(object)}'::jsonb`;
+  const write = (expected, next, restore = null, reason = "Isolated runtime verification") =>
+    `select public.hitown_update_ai_runtime_settings(${expected}, '${A}', '${reason}',
+      ${payload(next)}, ${restore ?? "null"}, ${payload(seed)}, false);`;
+  const v3 = (rev, id, person, mode, day, config) => admitSql(id, person, mode, day, config)
+    .replace("hitown_admit_ai_discovery_v2(", `hitown_admit_ai_discovery_v3(${rev}, `);
+  assert.equal((await legacy("compatible_ai06b_seed", A, 21)).allowed, true);
+  await reconcile("compatible_ai06b_seed", A);
+  assert.equal((await json(write(1, { ...seed, publicEnabled: true }))).error, "PUBLIC_ACTIVATION_BLOCKED");
+  assert.equal((await json(write(1, { ...seed, globalDailySpendCapUsd: 0.500001 }))).error, "DEPLOYMENT_CEILING");
+  assert.equal((await json(write(1, { ...seed, model: "unapproved" }))).error, "INVALID_SETTINGS");
+  assert.equal((await json(write(1, { ...seed, userDailyLimit: 26 }))).error, "DEPLOYMENT_CEILING");
+  const raceWrites = await Promise.all([24, 23].map((limit) => json(write(1, { ...seed, globalDailyLimit: limit }))));
+  assert.equal(raceWrites.filter((result) => result.revision === 2).length, 1);
+  assert.equal(raceWrites.filter((result) => result.error === "STALE_REVISION").length, 1);
+  assert.equal(await sql("select count(*) from public.ai_runtime_settings_history;"), "2");
+  assert.equal((await legacy("stale_legacy_ai06b", B, 21)).reason, "SETTINGS_CHANGED");
+  assert.equal((await json(v3(2, "in_flight_before_pause", B, "model", 21))).allowed, true);
+  const beforeChanges = await paidTotals(21);
+  const writer = json("begin; " + write(2, { ...seed, globalDailySpendCapUsd: .01, modelPaused: true }) +
+    " select pg_sleep(1.5) /* ai06b_settings_writer */; commit;");
+  let writing = false;
+  for (let attempt = 0; attempt < 25 && !writing; attempt++) {
+    writing = await sql(`select exists(select 1 from pg_stat_activity where pid <> pg_backend_pid()
+      and query like '%/* ai06b_settings_writer */%' and wait_event = 'PgSleep');`) === "t";
+    if (!writing) await new Promise((resolve) => setTimeout(resolve, 30));
+  }
+  assert(writing, "Observe a writer holding the lock before attempting admission");
+  const [save, stale] = await Promise.all([writer, json(v3(2, "racing_stale", A, "model", 21))]);
+  assert.equal(save.revision, 3);
+  assert.equal(stale.reason, "SETTINGS_CHANGED");
+  assert.deepEqual(await paidTotals(21), beforeChanges);
+  assert.equal((await json(v3(3, "paused_model", A, "model", 21))).reason, "MODEL_PAUSED");
+  assert.equal((await json(v3(3, "paused_direct", A, "direct", 21))).allowed, true);
+  assert.equal((await json(v3(3, "paused_direct", A, "promote", 21))).reason, "MODEL_PAUSED");
+  await reconcileDirect("paused_direct", A);
+  await reconcile("in_flight_before_pause", B, "failed", true, 0, 0, 0);
+  assert.equal((await paidTotals(21)).retained_cost_usd, .0144);
+
+  // Force audit insertion to fail inside its transaction. The canonical revision must stay put.
+  await sql(`create function public.fixture_reject_audit() returns trigger language plpgsql as
+    $$ begin raise exception 'test_audit_write_failed'; end $$;
+    create trigger fixture_reject_audit before insert on public.ai_runtime_settings_history
+    for each row execute function public.fixture_reject_audit();`);
+  await assert.rejects(sql(write(3, { ...seed, globalDailySpendCapUsd: .01 })), /test_audit_write_failed/);
+  assert.equal(await sql("select revision from public.ai_runtime_settings;"), "3");
+  await sql("drop trigger fixture_reject_audit on public.ai_runtime_settings_history;");
+  assert.equal((await json(write(3, { ...seed, globalDailySpendCapUsd: .01 }))).revision, 4);
+  assert.equal((await json(v3(4, "retained_blocks_after_resume", A, "model", 21))).reason, "GLOBAL_SPEND_CAP");
+  const currentAccounting = await paidTotals(21);
+  assert.equal((await json(write(4, null, 1))).revision, 5);
+  assert.deepEqual(await json("select settings from public.ai_runtime_settings;"), seed);
+  assert.equal(await sql("select operation || ':' || restored_revision from public.ai_runtime_settings_history where revision=5;"), "rollback:1");
+  assert.deepEqual(await paidTotals(21), currentAccounting);
+  assert.equal(await directTotal(21), 1);
+  console.log("PASS: HT-AI06B atomic audit, concurrent writes, stale admission, pause and promotion, lower cap, retained spend, audited rollback and table grants.");
 } finally {
   const pidPath = path.join(data, "postmaster.pid");
   if (fs.existsSync(pidPath)) {

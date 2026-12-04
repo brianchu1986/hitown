@@ -29,6 +29,9 @@
     "HITOWN_WEBHOOKS_ENABLED": "false",
     "HITOWN_REQUIRE_AUTHORITATIVE_CONFIG": "true",
     "HITOWN_AI_ENABLED": "false",
+    "HITOWN_AI_RUNTIME_SETTINGS_ENABLED": "true",
+    "HITOWN_AI_MODEL_EMERGENCY_STOP": "false",
+    "HITOWN_AI_ALLOW_PUBLIC_ACTIVATION": "false",
     "AI_PROVIDER": "deepseek",
     "DEEPSEEK_MODEL": "deepseek-flash",
     "AI_GLOBAL_DAILY_LIMIT": "25",
@@ -48,4 +51,5 @@
   // - NEXT_PUBLIC_SUPABASE_ANON_KEY (also needed at build time for client-side Supabase bundle)
   // - DEEPSEEK_API_KEY (controlled AI discovery only; HITOWN_AI_ENABLED remains "false" publicly)
   // - AI_TEST_ACCOUNT_USER_IDS (optional comma-separated immutable Supabase Auth UUIDs for controlled testing)
+  // - HITOWN_PLATFORM_ADMIN_USER_IDS (separate platform-owner Auth UUIDs, managed as a secret)
 }

@@ -181,6 +181,7 @@ function createMeteredModel(params: {
   reservedTokens?: number;
   reservedCostUsd?: number;
   signal: AbortSignal;
+  beforeProviderCall?: (signal: AbortSignal) => Promise<void>;
 }): {
   model: Model;
   getTokens: () => {
@@ -238,6 +239,8 @@ function createMeteredModel(params: {
       if (boundedOutputAllowance < minOutputBuffer) throw new Error("DAILY_SPEND_BUDGET_EXCEEDED");
 
       const boundedReq = { ...req, modelSettings: { ...req.modelSettings, maxTokens: boundedOutputAllowance } };
+      await params.beforeProviderCall?.(params.signal);
+      params.signal.throwIfAborted();
       hasUnmeteredInFlight = true;
       try {
         const res = await params.inner.getResponse(boundedReq);
@@ -269,6 +272,7 @@ export interface RunDiscoveryAgentOptions {
   limits?: AiUsageLimitsConfig;
   repository?: AiCatalogRepository;
   signal?: AbortSignal;
+  beforeProviderCall?: (signal: AbortSignal) => Promise<void>;
   admission?: {
     direct: (signal: AbortSignal) => Promise<void>;
     model: (provider: AiProviderName, modelName: string, signal: AbortSignal) =>
@@ -400,6 +404,7 @@ export async function runHiTownDiscoveryAgentWithUsage(
       const maxOutputTokens = Math.min(resolved.maxOutputTokens ?? limits.maxOutputTokens, limits.maxOutputTokens);
       metered = createMeteredModel({
         inner: resolved.model, provider, modelName, maxOutputTokens, signal,
+        beforeProviderCall: options?.beforeProviderCall,
         maxRequestTotalTokens: limits.maxRequestTotalTokens, ...hold,
       });
       const agent = new Agent({
