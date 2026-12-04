@@ -142,12 +142,19 @@ import {
   createBrowserSpeechSynthesisAdapter,
   getSpeechRecognitionFallbacks,
   getSpeechRecognitionLang,
+  DEFAULT_VOICE_LISTEN_TIMEOUT_MS,
+  supportsChromeRecognitionTrack,
   prepareSpokenReplyText,
   selectMatchingSpeechVoice,
   type SpeechRecognitionInstanceLike,
   type SpeechSynthesisUtteranceLike,
   type SpeechSynthesisVoiceLike,
 } from "@/lib/ai/voice";
+import {
+  classifyMicrophoneError, createBrowserMicrophoneLevelAdapter, measureMicrophoneLevel,
+  MICROPHONE_START_TIMEOUT_MS, MICROPHONE_TEST_DURATION_MS, startMicrophoneTest,
+  type MicrophoneLevel,
+} from "@/lib/ai/microphone";
 import { SEED_CATEGORIES } from "@/data/batu-pahat-seed";
 import type { Model, ModelRequest, ModelResponse } from "@openai/agents";
 import {
@@ -1474,7 +1481,7 @@ describe("PWA Manifest, Service Worker v3, Install Lifecycle & Offline Experienc
     assert.ok(icons.some((i) => i.sizes === "512x512" && i.purpose === "maskable"));
   });
 
-  it("enforces SW v3 privacy exclusions, targeted cache cleanup, explicit SKIP_WAITING, and Phase 2 push hooks", () => {
+  it("enforces service worker privacy exclusions, targeted cache cleanup, explicit SKIP_WAITING, and Phase 2 push hooks", () => {
     const sw = fs.readFileSync(path.join(process.cwd(), "public/sw.js"), "utf8");
     assert.ok(sw.includes(`const CACHE_NAME = "${PWA_SW_CACHE_NAME}";`));
     assert.ok(sw.includes('key.startsWith(CACHE_PREFIX) && key !== CACHE_NAME'));
@@ -7292,6 +7299,13 @@ describe("HT-AI02 â€” Multilingual Voice Interaction for Hi!Town AI (EN / BM / ä
     started = false;
     stopped = false;
     aborted = false;
+    inputTrack?: MediaStreamTrack;
+    onaudiostart: (() => void) | null = null;
+    onaudioend: (() => void) | null = null;
+    onsoundstart: (() => void) | null = null;
+    onsoundend: (() => void) | null = null;
+    onspeechstart: (() => void) | null = null;
+    onspeechend: (() => void) | null = null;
     onstart: (() => void) | null = null;
     onresult: SpeechRecognitionInstanceLike["onresult"] = null;
     onerror: SpeechRecognitionInstanceLike["onerror"] = null;
@@ -7301,7 +7315,8 @@ describe("HT-AI02 â€” Multilingual Voice Interaction for Hi!Town AI (EN / BM / ä
       MockSpeechRecognition.instances.push(this);
     }
 
-    start(): void {
+    start(track?: MediaStreamTrack): void {
+      this.inputTrack = track;
       this.started = true;
       this.onstart?.();
     }
@@ -7365,7 +7380,7 @@ describe("HT-AI02 â€” Multilingual Voice Interaction for Hi!Town AI (EN / BM / ä
 
     // MDN SpeechRecognitionErrorEvent classifications
     assert.equal(classifySpeechRecognitionError("not-allowed"), "permission_denied");
-    assert.equal(classifySpeechRecognitionError("service-not-allowed"), "permission_denied");
+    assert.equal(classifySpeechRecognitionError("service-not-allowed"), "recognition_unavailable");
     assert.equal(classifySpeechRecognitionError("audio-capture"), "no_microphone");
     assert.equal(classifySpeechRecognitionError("no-speech"), "no_speech");
     assert.equal(classifySpeechRecognitionError("network"), "network");
@@ -7374,7 +7389,7 @@ describe("HT-AI02 â€” Multilingual Voice Interaction for Hi!Town AI (EN / BM / ä
     assert.equal(classifySpeechRecognitionError("timeout"), "timeout");
   });
 
-  it("handles single-utterance EN/BM/ZH transcripts, language fallback, timeout, permission denial, cancel, and rapid duplicate taps cleanly", () => {
+  it("handles single-utterance EN/BM/ZH transcripts, explicit English region, timeout, permission denial, cancel, and rapid duplicate taps cleanly", () => {
     MockSpeechRecognition.instances = [];
     const scheduledTimeouts: Array<{ id: number; fn: () => void; ms: number; cleared: boolean }> = [];
     let nextTimerId = 1;
@@ -7431,25 +7446,29 @@ describe("HT-AI02 â€” Multilingual Voice Interaction for Hi!Town AI (EN / BM / ä
     assert.equal(transcripts[1].isFinal, true);
     assert.deepEqual(ends, ["completed"]);
 
-    // 2. Bounded same-language fallback on language-not-supported (en-MY -> en-SG)
-    const fallbackLangs: string[] = [];
-    const fallbackErrors: string[] = [];
+    // No automatic language changes when the regional recognition service is unavailable.
+    const languageErrors: string[] = [];
     adapter.startListening({
-      locale: "en",
-      onTranscript: (e) => fallbackLangs.push(e.bcp47Lang || ""),
-      onError: (code) => fallbackErrors.push(code),
+      locale: "en", onTranscript() {}, onError: (code) => languageErrors.push(code),
     });
-    const instEn1 = MockSpeechRecognition.instances[1];
-    assert.equal(instEn1.lang, "en-MY");
-    instEn1.onerror?.({ error: "language-not-supported" });
-    const instEn2 = MockSpeechRecognition.instances[2];
-    assert.equal(instEn2.lang, "en-SG");
-    instEn2.onresult?.({
+    const regional = MockSpeechRecognition.instances[1];
+    assert.equal(regional.lang, "en-MY");
+    regional.onerror?.({ error: "language-not-supported" });
+    assert.deepEqual(languageErrors, ["language_not_supported"]);
+    assert.equal(MockSpeechRecognition.instances.length, 2);
+
+    const fallbackLangs: string[] = [];
+    adapter.startListening({
+      locale: "en", langTag: "en-US",
+      onTranscript: (e) => fallbackLangs.push(e.bcp47Lang || ""),
+    });
+    const us = MockSpeechRecognition.instances[2];
+    assert.equal(us.lang, "en-US");
+    us.onresult?.({
       results: { length: 1, 0: { isFinal: true, length: 1, 0: { transcript: "Find kopi" } } },
     });
-    instEn2.stop();
-    assert.deepEqual(fallbackLangs, ["en-SG"]);
-    assert.deepEqual(fallbackErrors, []);
+    us.stop();
+    assert.deepEqual(fallbackLangs, ["en-US"]);
 
     // 3. Permission denied surfaces permission_denied without retrying
     const deniedErrors: string[] = [];
@@ -7473,10 +7492,10 @@ describe("HT-AI02 â€” Multilingual Voice Interaction for Hi!Town AI (EN / BM / ä
       onError: (code) => timeoutErrors.push(code),
       onEnd: (r) => timeoutEnds.push(r),
     });
-    const activeTimer = scheduledTimeouts[scheduledTimeouts.length - 1];
-    assert.equal(activeTimer.ms, 5_000);
+    const activeTimer = scheduledTimeouts.at(-1)!;
+    assert.equal(activeTimer.ms, MICROPHONE_START_TIMEOUT_MS);
     activeTimer.fn();
-    assert.deepEqual(timeoutErrors, ["timeout"]);
+    assert.deepEqual(timeoutErrors, ["microphone_timeout"]);
     assert.deepEqual(timeoutEnds, ["timeout"]);
 
     // 5. Cancel discards late callbacks & rapid repeated taps abort previous instance cleanly
@@ -7488,16 +7507,17 @@ describe("HT-AI02 â€” Multilingual Voice Interaction for Hi!Town AI (EN / BM / ä
       onEnd: (r) => cancelEnds.push(r),
     });
     const instCancel = MockSpeechRecognition.instances[MockSpeechRecognition.instances.length - 1];
+    const lateResult = instCancel.onresult;
     adapter.cancelListening?.();
-    // Late browser callback after cancel MUST be ignored
-    instCancel.onresult?.({
+    // A browser callback already queued before cancellation must be ignored.
+    lateResult?.({
       results: { length: 1, 0: { isFinal: true, length: 1, 0: { transcript: "stale text" } } },
     });
     assert.equal(instCancel.aborted, true);
     assert.deepEqual(lateTranscripts, []);
     assert.deepEqual(cancelEnds, ["cancelled"]);
 
-    // Rapid duplicate start aborts prior session without error leakage
+    // Rapid duplicate start leaves the original active session in place
     const firstErrors: string[] = [];
     adapter.startListening({
       locale: "en",
@@ -7509,9 +7529,120 @@ describe("HT-AI02 â€” Multilingual Voice Interaction for Hi!Town AI (EN / BM / ä
       locale: "bm",
       onTranscript: () => {},
     });
-    assert.equal(instDup1.aborted, true);
+    assert.equal(instDup1.aborted, false);
+    assert.equal(MockSpeechRecognition.instances.at(-1), instDup1);
     assert.deepEqual(firstErrors, []);
     adapter.cancelListening?.();
+  });
+
+  it("distinguishes audio, sound, speech and processing, and bounds missing finalization events", () => {
+    const timers = new Map<number, { callback: () => void; delay: number }>();
+    let id = 0;
+    const adapter = createBrowserSpeechRecognitionAdapter({
+      SpeechRecognition: MockSpeechRecognition,
+      setTimeout: ((callback: () => void, delay: number) => {
+        timers.set(++id, { callback, delay });
+        return id;
+      }) as unknown as typeof setTimeout,
+      clearTimeout: ((key: number) => { timers.delete(key); }) as unknown as typeof clearTimeout,
+    });
+    const phases: string[] = [];
+    const errors: string[] = [];
+    const ends: string[] = [];
+    function start() {
+      adapter.startListening({
+        locale: "en", onTranscript() {}, onPhase: (phase) => phases.push(phase),
+        onError: (code) => errors.push(code), onEnd: (reason) => ends.push(reason),
+      });
+      return MockSpeechRecognition.instances.at(-1)!;
+    }
+
+    const instance = start();
+    const initialization = timers.get(id)!;
+    assert.equal(initialization.delay, MICROPHONE_START_TIMEOUT_MS);
+    assert.deepEqual(phases, ["connecting"]);
+    instance.onaudiostart?.();
+    assert.equal(timers.get(id)!.delay, DEFAULT_VOICE_LISTEN_TIMEOUT_MS);
+    initialization.callback();
+    assert.deepEqual(ends, [], "a stale initialization timeout cannot stop active capture");
+    instance.onsoundstart?.();
+    instance.onsoundend?.();
+    instance.onspeechstart?.();
+    instance.onspeechend?.();
+    assert.deepEqual(phases, ["connecting", "listening", "sound", "listening", "speech", "processing"]);
+    instance.onaudioend?.();
+    instance.onspeechstart?.();
+    assert.equal(phases.at(-1), "processing");
+    assert.equal(timers.get(id)!.delay, 3_000);
+    timers.get(id)!.callback();
+    assert.deepEqual(errors, ["no_transcript"]);
+    assert.deepEqual(ends, ["timeout"]);
+    assert.equal(instance.aborted, true);
+
+    const soundOnly = start();
+    soundOnly.onaudiostart?.();
+    soundOnly.onsoundstart?.();
+    soundOnly.onerror?.({ error: "no-speech" });
+    assert.equal(errors.at(-1), "sound_without_speech");
+
+    const silent = start();
+    silent.onaudiostart?.();
+    silent.onerror?.({ error: "no-speech" });
+    assert.equal(errors.at(-1), "no_sound");
+
+    const notReady = start();
+    notReady.onerror?.({ error: "network" });
+    assert.equal(errors.at(-1), "network");
+
+    const finalizing = start();
+    finalizing.onaudiostart?.();
+    finalizing.onresult?.({
+      results: { length: 1, 0: { isFinal: false, length: 1, 0: { transcript: "editable draft" } } },
+    });
+    finalizing.stop = () => {}; // Browser never sends final result, audioend, or end.
+    adapter.stopListening();
+    assert.equal(timers.get(id)!.delay, 3_000);
+    timers.get(id)!.callback();
+    assert.equal(ends.at(-1), "completed", "interim text is retained for manual review");
+  });
+
+  it("shares one MediaStreamTrack on verified Chrome, and avoids an extra capture in native fallback", async () => {
+    assert.equal(supportsChromeRecognitionTrack({ userAgent: "Mozilla/5.0 Chrome/134.0 Safari/537.36" }), false);
+    assert.equal(supportsChromeRecognitionTrack({ userAgent: "Mozilla/5.0 Chrome/135.0 Safari/537.36" }), true);
+    assert.equal(supportsChromeRecognitionTrack({ userAgent: "Mozilla/5.0 Chrome/158.0 Edg/158.0" }), false);
+    assert.equal(supportsChromeRecognitionTrack({ userAgent: "Mozilla/5.0 iPhone CriOS/158.0" }), false);
+    let captures = 0;
+    let closes = 0;
+    const track = {} as MediaStreamTrack;
+    const microphone = {
+      supported: true,
+      start: async () => {
+        captures++;
+        return { track, stop: () => closes++ };
+      },
+    };
+    const native = createBrowserSpeechRecognitionAdapter({ SpeechRecognition: MockSpeechRecognition }, { microphone });
+    native.startListening({ locale: "en", onTranscript() {} });
+    assert.equal(captures, 0);
+    native.cancelListening?.();
+
+    const shared = createBrowserSpeechRecognitionAdapter({ SpeechRecognition: MockSpeechRecognition }, {
+      microphone, trackInputSupported: true,
+    });
+    const phases: string[] = [];
+    shared.startListening({ locale: "en", onTranscript() {}, onPhase: (phase) => phases.push(phase) });
+    shared.startListening({ locale: "bm", onTranscript() {} });
+    await Promise.resolve();
+    assert.equal(captures, 1);
+    const instance = MockSpeechRecognition.instances.at(-1)!;
+    assert.equal(instance.inputTrack, track);
+    assert.equal(instance.lang, "en-MY");
+    assert.deepEqual(phases, ["connecting", "microphone_ready"]);
+    instance.onaudiostart?.();
+    await Promise.resolve();
+    assert.equal(phases.at(-1), "listening");
+    shared.stopListening();
+    assert.equal(closes, 1);
   });
 
   it("prepares concise spoken replies, matches EN/BM/ZH voices strictly without mismatch, prevents overlap, and handles voiceschanged", () => {
@@ -7639,12 +7770,15 @@ describe("HT-AI02 â€” Multilingual Voice Interaction for Hi!Town AI (EN / BM / ä
 
     const requestBody = askAiSrc.slice(askAiSrc.indexOf("body: JSON.stringify({"), askAiSrc.indexOf("const data = (await res.json"));
     assert.match(requestBody, /townId: activeTownId/);
-    assert.doesNotMatch(requestBody, /sessionLocation|sessionCoordinates|latitude|longitude|rankNearby/);
+    assert.doesNotMatch(requestBody, /sessionLocation|sessionCoordinates|latitude|longitude|rankNearby|microphoneDeviceId|AudioContext|onLevel|waveform/);
+    assert.match(askAiSrc, /visibilitychange/);
+    assert.match(askAiSrc, /pagehide/);
+    assert.match(askAiSrc, /requestVoiceOperation\("test"\)/);
 
     // Confirmed voice prompts reuse existing submitPrompt -> /api/ai/discover; no auto-submit inside voice callbacks
     const beginVoiceSlice = askAiSrc.slice(
       askAiSrc.indexOf("const beginVoiceRecognition ="),
-      askAiSrc.indexOf("const handleMicToggle =")
+      askAiSrc.indexOf("const handleToggleReplyPlayback =")
     );
     assert.equal(beginVoiceSlice.includes("submitPrompt("), false, "Voice capture must NEVER auto-submit");
 
@@ -8036,5 +8170,180 @@ describe("HT-LOC03 â€” Nearby Facilities & Accessibility Discovery", () => {
     assert.ok(exploreSrc.includes('data-testid="explore-facility-filters-panel"'));
     assert.ok(shopCardSrc.includes('data-testid="shop-card-facility-evidence"'));
     assert.equal(PRIMARY_NAV_ITEMS.length, 5);
+  });
+});
+
+describe("HT-AI02B â€” browser-local microphone levels and cleanup", () => {
+  class FakeAudioTrack extends EventTarget {
+    readyState: MediaStreamTrackState = "live";
+    stops = 0;
+    stop() {
+      this.stops++;
+      this.readyState = "ended";
+    }
+  }
+
+  function setupMeter(sampleValues = [0, 0.02, 0.15]) {
+    const track = new FakeAudioTrack();
+    let resolvePermission!: (stream: MediaStream) => void;
+    let rejectPermission!: (error: Error) => void;
+    const permission = new Promise<MediaStream>((resolve, reject) => {
+      resolvePermission = resolve;
+      rejectPermission = reject;
+    });
+    const stream = { getTracks: () => [track], getAudioTracks: () => [track] } as unknown as MediaStream;
+    const captureOptions: MediaStreamConstraints[] = [];
+    const signals: MicrophoneLevel[] = [];
+    const frames = new Map<number, FrameRequestCallback>();
+    let nextFrameId = 0;
+    let sampleIndex = 0;
+    let framesCancelled = 0;
+    let contexts = 0;
+    let contextsClosed = 0;
+    let nodesDisconnected = 0;
+    let speakerConnections = 0;
+    const analyser = {
+      fftSize: 0,
+      getFloatTimeDomainData: (samples: Float32Array) => samples.fill(sampleValues[sampleIndex++] ?? 0),
+      disconnect: () => nodesDisconnected++,
+      connect: () => speakerConnections++,
+    };
+    class FakeContext {
+      state = "suspended";
+      constructor() { contexts++; }
+      resume() { this.state = "running"; return Promise.resolve(); }
+      close() { this.state = "closed"; contextsClosed++; return Promise.resolve(); }
+      createAnalyser() { return analyser; }
+      createMediaStreamSource() {
+        return {
+          connect: (target: unknown) => { if (target !== analyser) speakerConnections++; },
+          disconnect: () => nodesDisconnected++,
+        };
+      }
+    }
+    const microphone = createBrowserMicrophoneLevelAdapter({
+      navigator: { mediaDevices: {
+        getUserMedia: (input) => { captureOptions.push(input ?? {}); return permission; },
+        enumerateDevices: async () => [
+          { kind: "audioinput", deviceId: "default", label: "Default" } as MediaDeviceInfo,
+          { kind: "audioinput", deviceId: "fixture-device", label: "Fixture mic" } as MediaDeviceInfo,
+          { kind: "audiooutput", deviceId: "fixture-speaker", label: "Fixture speaker" } as MediaDeviceInfo,
+        ],
+      } },
+      AudioContext: FakeContext as unknown as typeof AudioContext,
+      requestAnimationFrame(callback) { const id = ++nextFrameId; frames.set(id, callback); return id; },
+      cancelAnimationFrame(id) { framesCancelled++; frames.delete(id); },
+    });
+    return {
+      microphone, track, signals, captureOptions,
+      resolve: () => resolvePermission(stream),
+      reject: (failure: Error) => rejectPermission(failure),
+      runFrame: (ms: number) => {
+        const [id, callback] = frames.entries().next().value!;
+        frames.delete(id);
+        callback(ms);
+      },
+      metrics: () => ({ frames: frames.size, contexts, contextsClosed, nodesDisconnected, speakerConnections, framesCancelled }),
+    };
+  }
+
+  it("measures real time-domain RMS for silence, quiet, and loud input with smoothing", () => {
+    const silent = measureMicrophoneLevel(new Float32Array(32));
+    const quiet = measureMicrophoneLevel(Float32Array.from([0.01, -0.01]));
+    const loud = measureMicrophoneLevel(Float32Array.from([0.25, -0.25]));
+    assert.deepEqual(silent, { rms: 0, level: 0, hasSound: false });
+    assert.ok(quiet.level > 0 && quiet.level < loud.level);
+    assert.equal(loud.hasSound, true);
+    const decaying = measureMicrophoneLevel(new Float32Array(32), loud.level);
+    assert.ok(decaying.level > 0 && decaying.level < loud.level);
+    assert.equal(decaying.hasSound, false);
+  });
+
+  it("opens only on demand, reads real analyser samples without a speaker path, and releases audio resources", async () => {
+    const setup = setupMeter();
+    const controller = new AbortController();
+    const devices: string[] = [];
+    assert.equal(setup.captureOptions.length, 0);
+    assert.equal(setup.metrics().contexts, 0);
+    const capture = setup.microphone.start({
+      signal: controller.signal, deviceId: "fixture-device", onLevel: (sample) => setup.signals.push(sample),
+      onDevices: (inputs) => devices.push(...inputs.map(({ deviceId }) => deviceId)),
+    });
+    assert.deepEqual(setup.captureOptions, [{ audio: { deviceId: { exact: "fixture-device" } }, video: false }]);
+    setup.resolve();
+    const active = await capture;
+    assert.equal(active.track, setup.track);
+    assert.deepEqual(devices, ["fixture-device"]);
+    setup.runFrame(0);
+    setup.runFrame(10);
+    setup.runFrame(55);
+    setup.runFrame(105);
+    assert.equal(setup.signals.length, 3, "measurement is throttled");
+    assert.equal(setup.signals[0].level, 0);
+    assert.ok(setup.signals[2].level > setup.signals[1].level);
+    controller.abort();
+    active.stop();
+    assert.equal(setup.track.stops, 1);
+    assert.deepEqual(setup.metrics(), {
+      frames: 0, contexts: 1, contextsClosed: 1, nodesDisconnected: 2, speakerConnections: 0, framesCancelled: 1,
+    });
+  });
+
+  it("cancels the pending permission slot safely and disposes a late grant", async () => {
+    const setup = setupMeter();
+    const first = new AbortController();
+    const started = setup.microphone.start({ signal: first.signal, onLevel: () => assert.fail("cancelled session produced a level") });
+    first.abort();
+    const next = new AbortController();
+    await assert.rejects(setup.microphone.start({ signal: next.signal }), { name: "InvalidStateError" });
+    assert.equal(setup.captureOptions.length, 1);
+    setup.resolve();
+    await assert.rejects(started, { name: "AbortError" });
+    assert.equal(setup.track.stops, 1);
+    assert.equal(setup.metrics().contextsClosed, 1);
+    assert.equal(setup.metrics().frames, 0);
+  });
+
+  it("classifies denied permission and operating-system capture failure and closes initialization resources", async () => {
+    for (const [name, expected] of [["NotAllowedError", "permission_denied"], ["NotReadableError", "no_microphone"]]) {
+      const setup = setupMeter();
+      const controller = new AbortController();
+      const started = setup.microphone.start({ signal: controller.signal });
+      setup.reject(new DOMException("fixture capture rejection", name));
+      await assert.rejects(started, (error) => classifyMicrophoneError(error) === expected);
+      assert.equal(setup.metrics().contextsClosed, 1);
+      assert.equal(setup.metrics().frames, 0);
+    }
+  });
+
+  it("runs the explicit microphone test for a bounded period and supports cancel with permission pending", async (context) => {
+    context.mock.timers.enable({ apis: ["setTimeout"] });
+    const setup = setupMeter();
+    const results: Array<{ heardSound: boolean; error?: string }> = [];
+    const stop = startMicrophoneTest(setup.microphone, {
+      onReady() {}, onLevel() {}, onEnd: (result) => results.push(result),
+    });
+    setup.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    setup.runFrame(0);
+    setup.runFrame(60);
+    context.mock.timers.tick(MICROPHONE_TEST_DURATION_MS);
+    assert.deepEqual(results, [{ heardSound: true, error: undefined }]);
+    assert.equal(setup.track.stops, 1);
+    stop();
+
+    const waiting = setupMeter();
+    const cancel = startMicrophoneTest(waiting.microphone, {
+      onReady: () => assert.fail("cancelled test became ready"),
+      onLevel: () => assert.fail("cancelled test produced a level"),
+      onEnd: () => assert.fail("quiet cancel emitted a test result"),
+    });
+    cancel();
+    waiting.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(waiting.track.stops, 1);
+    assert.equal(waiting.metrics().contextsClosed, 1);
   });
 });

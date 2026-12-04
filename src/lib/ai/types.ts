@@ -148,7 +148,14 @@ export type AiVoiceErrorCode =
   | "unsupported"
   | "permission_denied"
   | "no_microphone"
+  | "microphone_timeout"
   | "no_speech"
+  | "no_sound"
+  | "sound_without_speech"
+  | "no_transcript"
+  | "recognition_unavailable"
+  | "capture_busy"
+  | "meter_unavailable"
   | "timeout"
   | "network"
   | "language_not_supported"
@@ -157,6 +164,12 @@ export type AiVoiceErrorCode =
   | "unknown";
 
 export type AiVoiceEndReason = "completed" | "cancelled" | "timeout" | "error";
+export type AiVoicePhase = "connecting" | "microphone_ready" | "listening" | "sound" | "speech" | "processing";
+
+export interface AiMicrophoneInput {
+  deviceId: string;
+  label: string;
+}
 
 export interface AiVoiceTranscriptEvent {
   transcript: string;
@@ -165,17 +178,25 @@ export interface AiVoiceTranscriptEvent {
   isFinal: boolean;
 }
 
+export interface AiVoiceRecognitionOptions {
+  locale: Locale;
+  langTag?: string;
+  timeoutMs?: number;
+  deviceId?: string;
+  onTranscript: (event: AiVoiceTranscriptEvent) => void;
+  onStart?: () => void;
+  onPhase?: (phase: AiVoicePhase) => void;
+  onLevel?: (level: number) => void;
+  onMeterUnavailable?: () => void;
+  onDevices?: (devices: AiMicrophoneInput[]) => void;
+  onEnd?: (reason: AiVoiceEndReason) => void;
+  onError?: (errorCode: AiVoiceErrorCode) => void;
+}
+
 export interface AiVoiceSearchAdapter {
   readonly supported: boolean;
-  startListening: (options: {
-    locale: Locale;
-    langTag?: string;
-    timeoutMs?: number;
-    onTranscript: (event: AiVoiceTranscriptEvent) => void;
-    onStart?: () => void;
-    onEnd?: (reason: AiVoiceEndReason) => void;
-    onError?: (errorCode: AiVoiceErrorCode, message?: string) => void;
-  }) => void;
+  readonly supportsTrackInput?: boolean;
+  startListening: (options: AiVoiceRecognitionOptions) => void;
   stopListening: () => void;
   cancelListening?: () => void;
 }

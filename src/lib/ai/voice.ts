@@ -14,11 +14,21 @@ import type {
   AiSpeechSynthesisAdapter,
   AiVoiceEndReason,
   AiVoiceErrorCode,
+  AiVoicePhase,
+  AiVoiceRecognitionOptions,
   AiVoiceSearchAdapter,
 } from "@/lib/ai/types";
+import {
+  classifyMicrophoneError,
+  createBrowserMicrophoneLevelAdapter,
+  MICROPHONE_START_TIMEOUT_MS,
+  type MicrophoneCapture,
+  type MicrophoneLevelAdapter,
+} from "@/lib/ai/microphone";
 import type { Locale } from "@/types/hitown";
 
-export const DEFAULT_VOICE_LISTEN_TIMEOUT_MS = 12_000;
+export const DEFAULT_VOICE_LISTEN_TIMEOUT_MS = 18_000;
+const DEFAULT_FINALIZATION_TIMEOUT_MS = 3_000;
 export const MAX_SPOKEN_REPLY_CHARS = 700;
 
 export interface VoiceLocaleConfig {
@@ -72,8 +82,9 @@ export function classifySpeechRecognitionError(
   const normalized = typeof rawError === "string" ? rawError.trim().toLowerCase() : "";
   switch (normalized) {
     case "not-allowed":
-    case "service-not-allowed":
       return "permission_denied";
+    case "service-not-allowed":
+      return "recognition_unavailable";
     case "audio-capture":
       return "no_microphone";
     case "no-speech":
@@ -124,10 +135,16 @@ export interface SpeechRecognitionInstanceLike {
   interimResults: boolean;
   maxAlternatives: number;
   onstart: (() => void) | null;
+  onaudiostart?: (() => void) | null;
+  onaudioend?: (() => void) | null;
+  onsoundstart?: (() => void) | null;
+  onsoundend?: (() => void) | null;
+  onspeechstart?: (() => void) | null;
+  onspeechend?: (() => void) | null;
   onresult: ((event: SpeechRecognitionResultEventLike) => void) | null;
   onerror: ((event: SpeechRecognitionErrorEventLike) => void) | null;
   onend: (() => void) | null;
-  start: () => void;
+  start: (track?: MediaStreamTrack) => void;
   stop: () => void;
   abort: () => void;
 }
@@ -135,6 +152,10 @@ export interface SpeechRecognitionInstanceLike {
 export type SpeechRecognitionConstructorLike = new () => SpeechRecognitionInstanceLike;
 
 export interface SpeechRecognitionWindowLike {
+  navigator?: {
+    userAgent?: string;
+    userAgentData?: { brands?: readonly { brand: string; version: string }[] };
+  };
   SpeechRecognition?: SpeechRecognitionConstructorLike;
   webkitSpeechRecognition?: SpeechRecognitionConstructorLike;
   setTimeout?: typeof setTimeout;
@@ -186,227 +207,273 @@ export function extractRecognitionTranscript(event: SpeechRecognitionResultEvent
 }
 
 /**
- * Creates a progressive-enhancement browser SpeechRecognition adapter.
- *
- * Guardrails:
- * - Never activates on creation or mount; only starts on explicit `startListening()`.
- * - Single-utterance mode (`continuous = false`), zero auto-restart, bounded timeout.
- * - Safe against rapid repeated taps via monotonic `sessionId` isolation.
- * - Supports one bounded same-language fallback if the browser reports `language-not-supported`
- *   for a regional tag like `en-MY` (e.g. falling back to `en-SG` / `en-US`).
+ * No portable feature probe can safely distinguish browsers that ignore start(track).
+ * Use the shipped Google Chrome version for the shared-track path and native input elsewhere.
  */
+export function supportsChromeRecognitionTrack(navigator?: SpeechRecognitionWindowLike["navigator"]): boolean {
+  const userAgent = navigator?.userAgent ?? "";
+  if (/iPhone|iPad|iPod|CriOS|Edg|OPR|SamsungBrowser/i.test(userAgent)) return false;
+  const brands = navigator?.userAgentData?.brands;
+  if (brands?.length) {
+    const chrome = brands.find((entry) => entry.brand === "Google Chrome");
+    return Boolean(chrome && parseInt(chrome.version, 10) >= 135);
+  }
+  const version = /(?:^|\s)(?:Headless)?Chrome\/(\d+)/.exec(userAgent)?.[1];
+  return Boolean(version && Number(version) >= 135);
+}
+
+interface RecognitionSession {
+  controller: AbortController;
+  recognition?: SpeechRecognitionInstanceLike;
+  capture?: MicrophoneCapture;
+  timer?: ReturnType<typeof setTimeout>;
+  options: AiVoiceRecognitionOptions;
+  langTag: string;
+  phase: AiVoicePhase;
+  audioStarted: boolean;
+  audioEnded: boolean;
+  sawSound: boolean;
+  sawSpeech: boolean;
+  sawTranscript: boolean;
+  sawFinal: boolean;
+  finalizing: boolean;
+}
+
+function missingTranscriptError(session: RecognitionSession): AiVoiceErrorCode {
+  if (session.sawSpeech) return "no_transcript";
+  if (session.sawSound) return "sound_without_speech";
+  return session.audioStarted ? "no_sound" : "no_speech";
+}
+
 export function createBrowserSpeechRecognitionAdapter(
   win?: SpeechRecognitionWindowLike | null,
-  config?: { defaultTimeoutMs?: number }
+  config?: {
+    defaultTimeoutMs?: number;
+    initializationTimeoutMs?: number;
+    finalizationTimeoutMs?: number;
+    microphone?: MicrophoneLevelAdapter;
+    trackInputSupported?: boolean;
+  },
 ): AiVoiceSearchAdapter {
-  const Ctor = getSpeechRecognitionConstructor(win);
-  const scheduleTimeout =
-    win?.setTimeout ??
-    (typeof window !== "undefined" ? window.setTimeout.bind(window) : setTimeout);
-  const cancelTimeout =
-    win?.clearTimeout ??
-    (typeof window !== "undefined" ? window.clearTimeout.bind(window) : clearTimeout);
-  const defaultTimeoutMs = config?.defaultTimeoutMs ?? DEFAULT_VOICE_LISTEN_TIMEOUT_MS;
+  const target = win === undefined
+    ? (typeof window === "undefined" ? null : window as unknown as SpeechRecognitionWindowLike)
+    : win;
+  const Ctor = getSpeechRecognitionConstructor(target);
+  const schedule = target?.setTimeout?.bind(target) ?? setTimeout;
+  const unschedule = target?.clearTimeout?.bind(target) ?? clearTimeout;
+  const microphone = config?.microphone ?? (win === undefined ? createBrowserMicrophoneLevelAdapter() : null);
+  const supportsTrackInput = Boolean(microphone?.supported &&
+    (config?.trackInputSupported ?? supportsChromeRecognitionTrack(target?.navigator)));
+  let active: RecognitionSession | null = null;
 
-  let activeSessionId = 0;
-  let activeInstance: SpeechRecognitionInstanceLike | null = null;
-  let activeTimer: ReturnType<typeof setTimeout> | null = null;
-  let activeOnEnd: ((reason: AiVoiceEndReason) => void) | null = null;
-  let endedForSession = false;
-
-  const clearActiveTimer = () => {
-    if (activeTimer !== null) {
-      cancelTimeout(activeTimer);
-      activeTimer = null;
+  const clearTimer = (session: RecognitionSession) => {
+    if (session.timer !== undefined) unschedule(session.timer);
+    session.timer = undefined;
+  };
+  const setTimer = (session: RecognitionSession, delay: number, callback: () => void) => {
+    clearTimer(session);
+    const timer = schedule(() => {
+      if (active !== session || session.timer !== timer) return;
+      session.timer = undefined;
+      callback();
+    }, delay);
+    session.timer = timer;
+  };
+  const phase = (session: RecognitionSession, next: AiVoicePhase) => {
+    if (active !== session || session.phase === next) return;
+    session.phase = next;
+    session.options.onPhase?.(next);
+  };
+  const releaseCapture = (session: RecognitionSession) => {
+    const capture = session.capture;
+    session.capture = undefined;
+    capture?.stop();
+  };
+  const finish = (session: RecognitionSession, reason: AiVoiceEndReason, error?: AiVoiceErrorCode, abort = true) => {
+    if (active !== session) return;
+    active = null;
+    clearTimer(session);
+    const engine = session.recognition;
+    if (engine) {
+      engine.onstart = engine.onaudiostart = engine.onaudioend = engine.onsoundstart = engine.onsoundend =
+        engine.onspeechstart = engine.onspeechend = engine.onend = null;
+      engine.onresult = null;
+      engine.onerror = null;
+      if (abort) {
+        try { engine.abort(); } catch { /* Already ended. */ }
+      }
+    }
+    session.controller.abort();
+    releaseCapture(session);
+    if (error) session.options.onError?.(error);
+    session.options.onEnd?.(reason);
+  };
+  const finishWithTranscript = (session: RecognitionSession, deadline = false, abort = true) => {
+    if (session.sawTranscript) finish(session, "completed", undefined, abort);
+    else finish(session, deadline ? "timeout" : "error",
+      deadline && !session.sawSpeech && !session.sawSound ? "timeout" : missingTranscriptError(session), abort);
+  };
+  const finalize = (session: RecognitionSession) => {
+    if (active !== session || session.finalizing) return;
+    session.finalizing = true;
+    phase(session, "processing");
+    setTimer(session, config?.finalizationTimeoutMs ?? DEFAULT_FINALIZATION_TIMEOUT_MS,
+      () => finishWithTranscript(session, true));
+  };
+  const stop = (session: RecognitionSession) => {
+    if (!session.recognition || !session.audioStarted) {
+      finish(session, "cancelled");
+      return;
+    }
+    finalize(session);
+    try {
+      session.recognition.stop();
+    } catch {
+      finishWithTranscript(session);
+    } finally {
+      // Give the engine its stop request before closing the shared track.
+      releaseCapture(session);
     }
   };
-
-  const detachInstance = (inst: SpeechRecognitionInstanceLike | null) => {
-    if (!inst) return;
-    inst.onstart = null;
-    inst.onresult = null;
-    inst.onerror = null;
-    inst.onend = null;
+  const beginAudio = (session: RecognitionSession) => {
+    if (active !== session || session.finalizing || session.audioEnded || session.audioStarted) return;
+    session.audioStarted = true;
+    phase(session, session.sawSound ? "sound" : "listening");
+    const configured = config?.defaultTimeoutMs ?? DEFAULT_VOICE_LISTEN_TIMEOUT_MS;
+    const timeout = Math.max(1_000, Math.min(30_000, session.options.timeoutMs || configured));
+    setTimer(session, timeout, () => {
+      if (session.sawTranscript || session.sawSpeech) stop(session);
+      else finish(session, "timeout", missingTranscriptError(session));
+    });
   };
+  const bindEngine = (session: RecognitionSession) => {
+    if (active !== session || !Ctor) return;
+    try {
+      const engine = new Ctor();
+      session.recognition = engine;
+      engine.lang = session.langTag;
+      engine.continuous = false;
+      engine.interimResults = true;
+      engine.maxAlternatives = 1;
+      engine.onstart = () => {
+        if (active === session && !session.finalizing) session.options.onStart?.();
+      };
+      engine.onaudiostart = () => beginAudio(session);
+      engine.onaudioend = () => {
+        if (active !== session || session.audioEnded) return;
+        session.audioEnded = true;
+        releaseCapture(session);
+        finalize(session);
+      };
+      engine.onsoundstart = () => {
+        if (active !== session || session.finalizing || session.audioEnded) return;
+        session.sawSound = true;
+        beginAudio(session);
+        if (session.phase !== "speech") phase(session, "sound");
+      };
+      engine.onsoundend = () => {
+        if (active === session && !session.finalizing && !session.audioEnded && session.phase === "sound") {
+          phase(session, "listening");
+        }
+      };
+      engine.onspeechstart = () => {
+        if (active !== session || session.finalizing || session.audioEnded) return;
+        session.sawSpeech = true;
+        session.sawSound = true;
+        beginAudio(session);
+        phase(session, "speech");
+      };
+      engine.onspeechend = () => {
+        if (active === session && !session.finalizing && !session.audioEnded && session.sawSpeech) {
+          phase(session, "processing");
+        }
+      };
+      engine.onresult = (event) => {
+        if (active !== session || session.sawFinal) return;
+        const result = extractRecognitionTranscript(event);
+        if (!result.transcript) return;
+        session.sawTranscript = true;
+        session.sawSpeech = true;
+        beginAudio(session);
+        session.sawFinal = result.isFinal;
+        session.options.onTranscript({ ...result, locale: session.options.locale, bcp47Lang: session.langTag });
+        if (result.isFinal) finalize(session);
+      };
+      engine.onerror = (event) => {
+        if (active !== session) return;
+        if (session.sawFinal) {
+          finish(session, "completed");
+          return;
+        }
+        const code = classifySpeechRecognitionError(event.error);
+        const failure = code === "no_speech" ? missingTranscriptError(session) : code;
+        finish(session, code === "cancelled" ? "cancelled" : "error", failure);
+      };
+      engine.onend = () => finishWithTranscript(session, false, false);
 
-  const finishSession = (sessionId: number, reason: AiVoiceEndReason) => {
-    if (sessionId !== activeSessionId || endedForSession) return;
-    endedForSession = true;
-    clearActiveTimer();
-    const cb = activeOnEnd;
-    activeOnEnd = null;
-    detachInstance(activeInstance);
-    activeInstance = null;
-    cb?.(reason);
-  };
-
-  const abortPreviousQuietly = () => {
-    activeSessionId += 1;
-    clearActiveTimer();
-    const prevInst = activeInstance;
-    activeInstance = null;
-    activeOnEnd = null;
-    endedForSession = true;
-    if (prevInst) {
-      detachInstance(prevInst);
-      try {
-        prevInst.abort();
-      } catch {
-        // Ignore browser abort errors when already idle
-      }
+      if (session.capture) engine.start(session.capture.track);
+      else engine.start();
+    } catch (error) {
+      const name = error instanceof Error ? error.name : "";
+      const code: AiVoiceErrorCode = name === "NotAllowedError" ? "permission_denied"
+        : name === "NotSupportedError" || name === "TypeError" ? "recognition_unavailable" : "interrupted";
+      finish(session, "error", code);
     }
   };
 
   return {
-    get supported(): boolean {
-      return Boolean(Ctor);
-    },
-
+    supported: Boolean(Ctor),
+    supportsTrackInput,
     startListening(options) {
+      if (active) return;
       if (!Ctor) {
         options.onError?.("unsupported");
         options.onEnd?.("error");
         return;
       }
+      const session: RecognitionSession = {
+        controller: new AbortController(), options, phase: "connecting",
+        langTag: options.langTag ?? getSpeechRecognitionLang(options.locale),
+        audioStarted: false, audioEnded: false, sawSound: false, sawSpeech: false,
+        sawTranscript: false, sawFinal: false, finalizing: false,
+      };
+      active = session;
+      options.onPhase?.("connecting");
+      setTimer(session, config?.initializationTimeoutMs ?? MICROPHONE_START_TIMEOUT_MS,
+        () => finish(session, "timeout", "microphone_timeout"));
 
-      abortPreviousQuietly();
-      const sessionId = activeSessionId;
-      endedForSession = false;
-      activeOnEnd = options.onEnd ?? null;
+      if (!supportsTrackInput || !microphone) {
+        bindEngine(session);
+        return;
+      }
 
-      const fallbackChain = options.langTag
-        ? [options.langTag]
-        : [...getSpeechRecognitionFallbacks(options.locale)];
-      const timeoutMs =
-        typeof options.timeoutMs === "number" && options.timeoutMs > 0
-          ? options.timeoutMs
-          : defaultTimeoutMs;
-
-      const attemptRecognition = (langIndex: number) => {
-        if (sessionId !== activeSessionId || endedForSession) return;
-        const langTag = fallbackChain[langIndex] ?? getSpeechRecognitionLang(options.locale);
-
-        let recognition: SpeechRecognitionInstanceLike;
-        try {
-          recognition = new Ctor();
-        } catch {
-          options.onError?.("unsupported");
-          finishSession(sessionId, "error");
+      void microphone.start({
+        signal: session.controller.signal,
+        deviceId: options.deviceId,
+        onDevices: options.onDevices,
+        onMeterUnavailable: options.onMeterUnavailable,
+        onLevel: ({ level, hasSound }) => {
+          if (active !== session || session.finalizing || session.audioEnded) return;
+          session.sawSound ||= hasSound;
+          options.onLevel?.(level);
+          if (session.audioStarted && hasSound && session.phase === "listening") phase(session, "sound");
+        },
+        onTrackEnded: () => finish(session, "error", "no_microphone"),
+      }).then((capture) => {
+        if (active !== session) {
+          capture.stop();
           return;
         }
-
-        activeInstance = recognition;
-        recognition.lang = langTag;
-        recognition.continuous = false;
-        recognition.interimResults = true;
-        recognition.maxAlternatives = 1;
-
-        let sawAnyTranscript = false;
-        let sawError = false;
-        let retryingFallbackLang = false;
-
-        clearActiveTimer();
-        activeTimer = scheduleTimeout(() => {
-          if (sessionId !== activeSessionId || endedForSession) return;
-          sawError = true;
-          detachInstance(recognition);
-          try {
-            recognition.abort();
-          } catch {
-            // Ignore abort race
-          }
-          options.onError?.("timeout");
-          finishSession(sessionId, "timeout");
-        }, timeoutMs);
-
-        recognition.onstart = () => {
-          if (sessionId !== activeSessionId || endedForSession) return;
-          options.onStart?.();
-        };
-
-        recognition.onresult = (event) => {
-          if (sessionId !== activeSessionId || endedForSession) return;
-          const extracted = extractRecognitionTranscript(event);
-          if (extracted.transcript) {
-            sawAnyTranscript = true;
-            options.onTranscript({
-              transcript: extracted.transcript,
-              locale: options.locale,
-              bcp47Lang: langTag,
-              isFinal: extracted.isFinal,
-            });
-          }
-        };
-
-        recognition.onerror = (event) => {
-          if (sessionId !== activeSessionId || endedForSession) return;
-          const code = classifySpeechRecognitionError(event?.error);
-
-          // Bounded same-language fallback (e.g., en-MY -> en-SG -> en-US) only on language-not-supported
-          if (code === "language_not_supported" && langIndex + 1 < fallbackChain.length) {
-            retryingFallbackLang = true;
-            detachInstance(recognition);
-            try {
-              recognition.abort();
-            } catch {
-              // Ignore
-            }
-            attemptRecognition(langIndex + 1);
-            return;
-          }
-
-          sawError = true;
-          options.onError?.(code, event?.message);
-          finishSession(sessionId, code === "cancelled" ? "cancelled" : "error");
-        };
-
-        recognition.onend = () => {
-          if (sessionId !== activeSessionId || endedForSession || retryingFallbackLang) return;
-          if (!sawError && !sawAnyTranscript) {
-            options.onError?.("no_speech");
-            finishSession(sessionId, "error");
-            return;
-          }
-          finishSession(sessionId, sawError ? "error" : "completed");
-        };
-
-        try {
-          recognition.start();
-        } catch {
-          sawError = true;
-          options.onError?.("interrupted");
-          finishSession(sessionId, "error");
-        }
-      };
-
-      attemptRecognition(0);
+        session.capture = capture;
+        phase(session, "microphone_ready");
+        bindEngine(session);
+      }, (error: unknown) => finish(session, "error", classifyMicrophoneError(error)));
     },
-
     stopListening() {
-      const inst = activeInstance;
-      if (!inst) return;
-      clearActiveTimer();
-      try {
-        inst.stop();
-      } catch {
-        finishSession(activeSessionId, "completed");
-      }
+      if (active) stop(active);
     },
-
     cancelListening() {
-      const sessionId = activeSessionId;
-      const inst = activeInstance;
-      if (!inst && endedForSession) return;
-      clearActiveTimer();
-      if (inst) {
-        detachInstance(inst);
-        try {
-          inst.abort();
-        } catch {
-          // Ignore
-        }
-      }
-      finishSession(sessionId, "cancelled");
+      if (active) finish(active, "cancelled");
     },
   };
 }

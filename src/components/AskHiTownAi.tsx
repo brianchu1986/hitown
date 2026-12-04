@@ -31,14 +31,17 @@ import type {
   AiDiscoveryResponse,
   AiDiscoverySuccessResponse,
   AiSpeechSynthesisAdapter,
+  AiMicrophoneInput,
   AiVoiceErrorCode,
+  AiVoicePhase,
   AiVoiceSearchAdapter,
 } from "@/lib/ai/types";
 import {
   createBrowserSpeechRecognitionAdapter,
   createBrowserSpeechSynthesisAdapter,
 } from "@/lib/ai/voice";
-import { AI_CONTEXTUAL_DISCOVERY_COPY, formatMYR } from "@/lib/i18n";
+import { createBrowserMicrophoneLevelAdapter, startMicrophoneTest } from "@/lib/ai/microphone";
+import { AI_CONTEXTUAL_DISCOVERY_COPY, AI_MICROPHONE_COPY, formatMYR } from "@/lib/i18n";
 import { rankNearbyRecommendations, redactCoordinateText } from "@/lib/ai/intent";
 import { formatEventDateTimeMYT, formatEventFeeDisplay, isEventsEnabledInCategories } from "@/lib/events-shared";
 import { evaluateSessionGpsQuality, formatApproximateDistance } from "@/lib/location";
@@ -64,7 +67,13 @@ interface ChatExchange {
 }
 
 const BUDGET_PRESETS = [15, 30, 50] as const;
-const VOICE_LOCALES: readonly Locale[] = ["en", "bm", "zh"] as const;
+const VOICE_LOCALES = [
+  { locale: "en", tag: "en-MY" },
+  { locale: "en", tag: "en-US" },
+  { locale: "bm", tag: "ms-MY" },
+  { locale: "zh", tag: "zh-CN" },
+] as const;
+const MICROPHONE_BARS = 15;
 
 export function AskHiTownAi({
   activeTownId,
@@ -81,6 +90,7 @@ export function AskHiTownAi({
     ? sessionLocation.coordinates : null;
   const ai = t.aiDiscovery;
   const voiceCopy = ai.voice;
+  const micCopy = AI_MICROPHONE_COPY[locale];
   const isRegisteredUser = authMode === "authenticated" && Boolean(authUser && !authUser.isAnonymous);
 
   const [aiEnabled, setAiEnabled] = useState<boolean | null>(null);
@@ -93,13 +103,22 @@ export function AskHiTownAi({
 
   // HT-AI02 Voice input & spoken reply playback state (strictly client-side, never auto-started)
   const [spokenLocale, setSpokenLocale] = useState<Locale>(locale);
+  const [useUsEnglish, setUseUsEnglish] = useState(false);
+  const [microphoneSupported, setMicrophoneSupported] = useState(false);
+  const [microphoneInputs, setMicrophoneInputs] = useState<AiMicrophoneInput[]>([]);
+  const [microphoneDeviceId, setMicrophoneDeviceId] = useState("");
+  const [voiceMode, setVoiceMode] = useState<"recognition" | "test" | null>(null);
+  const [voicePhase, setVoicePhase] = useState<AiVoicePhase>("connecting");
+  const [meterStatus, setMeterStatus] = useState<"waiting" | "available" | "unavailable">("waiting");
+  const voiceListening = voiceMode !== null;
+  const voiceLanguageLabel = spokenLocale === "en" && useUsEnglish
+    ? micCopy.englishUs : voiceCopy.languageNames[spokenLocale];
   const [voiceAdapterReady, setVoiceAdapterReady] = useState(Boolean(injectedVoiceAdapter));
   const [voiceSupported, setVoiceSupported] = useState(Boolean(injectedVoiceAdapter?.supported));
   const [speechSupported, setSpeechSupported] = useState(Boolean(injectedSpeechAdapter?.supported));
   const [voicesVersion, setVoicesVersion] = useState(0);
   const [voiceDisclosureAccepted, setVoiceDisclosureAccepted] = useState(false);
   const [showVoiceDisclosure, setShowVoiceDisclosure] = useState(false);
-  const [voiceListening, setVoiceListening] = useState(false);
   const [liveTranscript, setLiveTranscript] = useState("");
   const [voiceNotice, setVoiceNotice] = useState<{
     kind: "info" | "error";
@@ -116,7 +135,13 @@ export function AskHiTownAi({
   const inputRef = useRef<HTMLInputElement | null>(null);
   const voiceAdapterRef = useRef<AiVoiceSearchAdapter | null>(injectedVoiceAdapter ?? null);
   const speechAdapterRef = useRef<AiSpeechSynthesisAdapter | null>(injectedSpeechAdapter ?? null);
-  const preListenInputRef = useRef<string>("");
+  const microphoneRef = useRef<ReturnType<typeof createBrowserMicrophoneLevelAdapter> | null>(null);
+  const microphoneTestCancelRef = useRef<(() => void) | null>(null);
+  const microphoneOperationRef = useRef<symbol | null>(null);
+  const disclosurePurposeRef = useRef<"recognition" | "test">("recognition");
+  const waveformRef = useRef<HTMLDivElement | null>(null);
+  const meterSeenRef = useRef(false);
+  const meterHistoryRef = useRef<number[]>([]);
   const latestTranscriptRef = useRef<string>("");
   const prevPathnameRef = useRef<string>(pathname);
 
@@ -154,7 +179,10 @@ export function AskHiTownAi({
 
   // Initialize browser speech adapters strictly on client after hydration (never starts mic or audio)
   useEffect(() => {
-    const vAdapter = injectedVoiceAdapter ?? createBrowserSpeechRecognitionAdapter();
+    const microphone = createBrowserMicrophoneLevelAdapter();
+    microphoneRef.current = microphone;
+    const vAdapter = injectedVoiceAdapter ?? createBrowserSpeechRecognitionAdapter(undefined, { microphone });
+    setMicrophoneSupported(microphone.supported);
     const sAdapter = injectedSpeechAdapter ?? createBrowserSpeechSynthesisAdapter();
     voiceAdapterRef.current = vAdapter;
     speechAdapterRef.current = sAdapter;
@@ -168,6 +196,9 @@ export function AskHiTownAi({
 
     return () => {
       unsubscribeVoices?.();
+      microphoneOperationRef.current = null;
+      microphoneTestCancelRef.current?.();
+      microphoneTestCancelRef.current = null;
       vAdapter.cancelListening?.();
       if (!vAdapter.cancelListening) {
         vAdapter.stopListening();
@@ -179,9 +210,13 @@ export function AskHiTownAi({
   // Keep spoken language aligned with UI language changes by default (user can still override independently)
   useEffect(() => {
     setSpokenLocale(locale);
+    setUseUsEnglish(false);
   }, [locale]);
 
   const stopAllVoiceActivity = useCallback(() => {
+    microphoneOperationRef.current = null;
+    microphoneTestCancelRef.current?.();
+    microphoneTestCancelRef.current = null;
     const vAdapter = voiceAdapterRef.current;
     if (vAdapter) {
       if (vAdapter.cancelListening) {
@@ -191,7 +226,7 @@ export function AskHiTownAi({
       }
     }
     speechAdapterRef.current?.stop();
-    setVoiceListening(false);
+    setVoiceMode(null);
     setLiveTranscript("");
     setSpeakingExchangeId(null);
   }, []);
@@ -204,6 +239,29 @@ export function AskHiTownAi({
       speechAdapterRef.current?.stop();
     };
   }, []);
+
+  useEffect(() => {
+    const onHidden = () => {
+      if (document.visibilityState === "hidden") stopAllVoiceActivity();
+    };
+    document.addEventListener("visibilitychange", onHidden);
+    window.addEventListener("pagehide", stopAllVoiceActivity);
+    return () => {
+      document.removeEventListener("visibilitychange", onHidden);
+      window.removeEventListener("pagehide", stopAllVoiceActivity);
+    };
+  }, [stopAllVoiceActivity]);
+
+  useEffect(() => {
+    stopAllVoiceActivity();
+    setMicrophoneInputs([]);
+    setMicrophoneDeviceId("");
+    setVoiceDisclosureAccepted(false);
+  }, [authUser?.id, stopAllVoiceActivity]);
+
+  useEffect(() => {
+    if (aiEnabled === false) stopAllVoiceActivity();
+  }, [aiEnabled, stopAllVoiceActivity]);
 
   // Stop listening & speech playback immediately on route navigation
   useEffect(() => {
@@ -252,7 +310,7 @@ export function AskHiTownAi({
   const submitPrompt = useCallback(
     async (rawPrompt: string, overrideBudget?: number | null) => {
       const prompt = redactCoordinateText(rawPrompt).trim();
-      if (!prompt || loading || aiEnabled === false || !isRegisteredUser) return;
+      if (!prompt || loading || aiEnabled === false || !isRegisteredUser || microphoneOperationRef.current) return;
 
       stopAllVoiceActivity();
       setVoiceNotice(null);
@@ -424,7 +482,21 @@ export function AskHiTownAi({
         case "network":
           return voiceCopy.errorNetwork;
         case "language_not_supported":
-          return voiceCopy.errorLanguageNotSupported;
+          return micCopy.languageUnavailable;
+        case "microphone_timeout":
+          return micCopy.initializationTimeout;
+        case "no_sound":
+          return micCopy.noSound;
+        case "sound_without_speech":
+          return micCopy.soundWithoutSpeech;
+        case "no_transcript":
+          return micCopy.noTranscript;
+        case "recognition_unavailable":
+          return micCopy.recognitionUnavailable;
+        case "capture_busy":
+          return micCopy.captureBusy;
+        case "meter_unavailable":
+          return micCopy.meterUnavailable;
         case "cancelled":
           return voiceCopy.cancelledNotice;
         case "interrupted":
@@ -433,113 +505,159 @@ export function AskHiTownAi({
           return voiceCopy.errorGeneric;
       }
     },
-    [voiceCopy]
+    [voiceCopy, micCopy]
   );
 
-  const beginVoiceRecognition = useCallback(() => {
-    const vAdapter = voiceAdapterRef.current;
-    if (!vAdapter || !vAdapter.supported) {
-      setVoiceNotice({ kind: "error", text: voiceCopy.unsupportedNotice });
-      return;
+  const paintMicrophoneLevel = useCallback((level: number) => {
+    if (!meterSeenRef.current) {
+      meterSeenRef.current = true;
+      setMeterStatus("available");
     }
-    if (loading || aiEnabled === false || !isRegisteredUser) return;
+    const history = meterHistoryRef.current;
+    history.push(level);
+    if (history.length > MICROPHONE_BARS) history.shift();
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const waveform = waveformRef.current;
+    if (!waveform) return;
+    for (let index = 0; index < waveform.children.length; index++) {
+      const value = reducedMotion ? level : history[index - (MICROPHONE_BARS - history.length)] ?? 0;
+      (waveform.children[index] as HTMLElement).style.transform = "scaleY(" + (0.08 + value * 0.92).toFixed(3) + ")";
+    }
+  }, []);
 
-    // Never play TTS over an active microphone recording
+  const openVoicePanel = useCallback((mode: "recognition" | "test") => {
+    if (loading || aiEnabled === false || !isRegisteredUser || microphoneOperationRef.current) return null;
+    const operation = Symbol(mode);
+    microphoneOperationRef.current = operation;
     speechAdapterRef.current?.stop();
     setSpeakingExchangeId(null);
-
-    preListenInputRef.current = input;
     latestTranscriptRef.current = "";
+    meterHistoryRef.current = [];
+    meterSeenRef.current = false;
     setLiveTranscript("");
     setVoiceNotice(null);
     setShowVoiceDisclosure(false);
-    setVoiceListening(true);
+    setMeterStatus("waiting");
+    setVoicePhase("connecting");
+    setVoiceMode(mode);
+    return operation;
+  }, [aiEnabled, isRegisteredUser, loading]);
 
-    vAdapter.startListening({
+  const beginVoiceRecognition = useCallback(() => {
+    const adapter = voiceAdapterRef.current;
+    if (!adapter?.supported) {
+      setVoiceNotice({ kind: "error", text: voiceCopy.unsupportedNotice });
+      return;
+    }
+    const operation = openVoicePanel("recognition");
+    if (!operation) return;
+    const current = () => microphoneOperationRef.current === operation;
+    if (!adapter.supportsTrackInput) setMeterStatus("unavailable");
+
+    adapter.startListening({
       locale: spokenLocale,
+      langTag: spokenLocale === "en" && useUsEnglish ? "en-US" : undefined,
+      deviceId: microphoneDeviceId || undefined,
+      onPhase: (phase) => {
+        if (current()) setVoicePhase(phase);
+      },
+      // Existing injected adapters may only implement onStart.
       onStart: () => {
-        setVoiceListening(true);
+        if (current() && adapter.supportsTrackInput === undefined) setVoicePhase("microphone_ready");
+      },
+      onLevel: (level) => {
+        if (current()) paintMicrophoneLevel(level);
+      },
+      onMeterUnavailable: () => {
+        if (current()) setMeterStatus("unavailable");
+      },
+      onDevices: (devices) => {
+        if (current()) setMicrophoneInputs(devices);
       },
       onTranscript: (event) => {
-        const cleanText = event.transcript;
-        latestTranscriptRef.current = cleanText;
-        setLiveTranscript(cleanText);
-        if (cleanText) {
-          setInput(cleanText);
-        }
+        if (!current()) return;
+        latestTranscriptRef.current = event.transcript.slice(0, 500);
+        setLiveTranscript(latestTranscriptRef.current);
       },
       onError: (code) => {
-        setVoiceListening(false);
-        setLiveTranscript("");
-        if (code === "cancelled") {
-          setVoiceNotice({ kind: "info", text: voiceCopy.cancelledNotice });
-        } else {
-          setVoiceNotice({ kind: "error", text: mapVoiceErrorMessage(code) });
-        }
+        if (current()) setVoiceNotice({
+          kind: code === "cancelled" ? "info" : "error",
+          text: mapVoiceErrorMessage(code),
+        });
       },
       onEnd: (reason) => {
-        setVoiceListening(false);
+        if (!current()) return;
+        microphoneOperationRef.current = null;
+        setVoiceMode(null);
         setLiveTranscript("");
-        if (reason === "completed" && latestTranscriptRef.current.trim()) {
-          setInput(latestTranscriptRef.current.trim());
-          setVoiceNotice({ kind: "info", text: voiceCopy.reviewBeforeSendHint });
-          window.setTimeout(() => {
-            inputRef.current?.focus();
-          }, 0);
+        const draft = latestTranscriptRef.current.trim();
+        if (draft && reason !== "cancelled") {
+          setInput(draft);
+          if (reason === "completed") setVoiceNotice({ kind: "info", text: voiceCopy.reviewBeforeSendHint });
+          inputRef.current?.focus();
         }
       },
     });
   }, [
-    aiEnabled,
-    input,
-    isRegisteredUser,
-    loading,
-    mapVoiceErrorMessage,
-    spokenLocale,
-    voiceCopy.cancelledNotice,
-    voiceCopy.reviewBeforeSendHint,
-    voiceCopy.unsupportedNotice,
+    mapVoiceErrorMessage, microphoneDeviceId, openVoicePanel, paintMicrophoneLevel, spokenLocale,
+    useUsEnglish, voiceCopy.reviewBeforeSendHint, voiceCopy.unsupportedNotice,
   ]);
 
-  const handleMicToggle = () => {
-    if (loading || aiEnabled === false || !isRegisteredUser) return;
+  const beginMicTest = () => {
+    const microphone = microphoneRef.current;
+    if (!microphone?.supported) return;
+    const operation = openVoicePanel("test");
+    if (!operation) return;
+    const current = () => microphoneOperationRef.current === operation;
+    microphoneTestCancelRef.current = startMicrophoneTest(microphone, {
+      deviceId: microphoneDeviceId || undefined,
+      onReady: () => {
+        if (current()) setVoicePhase("microphone_ready");
+      },
+      onLevel: (sample) => {
+        if (current()) paintMicrophoneLevel(sample.level);
+      },
+      onDevices: (devices) => {
+        if (current()) setMicrophoneInputs(devices);
+      },
+      onEnd: ({ heardSound, error }) => {
+        if (!current()) return;
+        microphoneOperationRef.current = null;
+        microphoneTestCancelRef.current = null;
+        setVoiceMode(null);
+        setVoiceNotice(error
+          ? { kind: "error", text: mapVoiceErrorMessage(error) }
+          : { kind: "info", text: heardSound ? micCopy.testHeardSound : micCopy.testNoSound });
+      },
+    });
+  };
 
-    // Repeated tap while listening cleanly stops capture so user can review/edit transcript
-    if (voiceListening) {
-      voiceAdapterRef.current?.stopListening();
+  const requestVoiceOperation = (mode: "recognition" | "test") => {
+    if (loading || aiEnabled === false || !isRegisteredUser || microphoneOperationRef.current) return;
+    if (mode === "recognition" && !voiceSupported) {
+      setVoiceNotice({ kind: "error", text: voiceCopy.unsupportedNotice });
       return;
     }
-
-    if (!voiceSupported) {
-      setVoiceNotice({ kind: "info", text: voiceCopy.unsupportedNotice });
-      return;
-    }
-
+    disclosurePurposeRef.current = mode;
     if (!voiceDisclosureAccepted) {
       setShowVoiceDisclosure(true);
       setVoiceNotice(null);
-      return;
+    } else if (mode === "test") {
+      beginMicTest();
+    } else {
+      beginVoiceRecognition();
     }
-
-    beginVoiceRecognition();
   };
 
   const handleAcceptVoiceDisclosureAndSpeak = () => {
     setVoiceDisclosureAccepted(true);
-    setShowVoiceDisclosure(false);
-    beginVoiceRecognition();
+    if (disclosurePurposeRef.current === "test") beginMicTest();
+    else beginVoiceRecognition();
   };
 
   const handleCancelVoiceListening = () => {
-    if (voiceAdapterRef.current?.cancelListening) {
-      voiceAdapterRef.current.cancelListening();
-    } else {
-      voiceAdapterRef.current?.stopListening();
-    }
+    stopAllVoiceActivity();
     latestTranscriptRef.current = "";
-    setVoiceListening(false);
-    setLiveTranscript("");
-    setInput(preListenInputRef.current);
     setVoiceNotice({ kind: "info", text: voiceCopy.cancelledNotice });
   };
 
@@ -775,36 +893,17 @@ export function AskHiTownAi({
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
-              {!loading && (
+              {!loading && !voiceListening && (
                 <button
                   type="button"
-                  onClick={handleMicToggle}
+                  onClick={() => requestVoiceOperation("recognition")}
                   disabled={!voiceAdapterReady}
-                  aria-pressed={voiceListening}
-                  aria-label={
-                    voiceListening
-                      ? voiceCopy.stopListeningCta
-                      : `${voiceCopy.speakCta} (${voiceCopy.languageNames[spokenLocale]})`
-                  }
+                  aria-label={voiceCopy.speakCta + " (" + voiceLanguageLabel + ")"}
                   data-testid="ask-hitown-ai-mic"
-                  className={`inline-flex min-h-[48px] min-w-[48px] shrink-0 items-center justify-center gap-1.5 rounded-2xl border px-3.5 py-2.5 text-xs font-extrabold transition-all active:scale-95 disabled:opacity-50 ${
-                    voiceListening
-                      ? "bg-red-600 text-white border-red-600 shadow-sm"
-                      : voiceSupported
-                      ? "bg-[#E8F3EC] text-[#003D2B] border-[#003D2B]/15 hover:border-[#FF6500]"
-                      : "bg-gray-100 text-[#667085] border-gray-200"
-                  }`}
+                  className="inline-flex min-h-[48px] min-w-[48px] shrink-0 items-center justify-center gap-1.5 rounded-2xl border border-[#003D2B]/15 bg-[#E8F3EC] px-3.5 py-2.5 text-xs font-extrabold text-[#003D2B] hover:border-[#FF6500] disabled:opacity-50"
                 >
-                  {voiceListening ? (
-                    <Square className="h-4 w-4 fill-current" />
-                  ) : voiceSupported ? (
-                    <Mic className="h-4 w-4 text-[#FF6500]" />
-                  ) : (
-                    <MicOff className="h-4 w-4" />
-                  )}
-                  <span>
-                    {voiceListening ? voiceCopy.stopListeningCta : voiceCopy.speakCta}
-                  </span>
+                  {voiceSupported ? <Mic className="h-4 w-4 text-[#FF6500]" /> : <MicOff className="h-4 w-4" />}
+                  <span>{voiceCopy.speakCta}</span>
                 </button>
               )}
 
@@ -844,22 +943,25 @@ export function AskHiTownAi({
                 <Mic className="h-3 w-3 text-[#FF6500]" />
                 {voiceCopy.spokenLanguageLabel}
               </span>
-              {VOICE_LOCALES.map((langCode) => {
-                const active = spokenLocale === langCode;
+              {VOICE_LOCALES.map(({ locale: langCode, tag }) => {
+                const active = spokenLocale === langCode && (langCode !== "en" || useUsEnglish === (tag === "en-US"));
                 return (
                   <button
-                    key={langCode}
+                    key={tag}
                     type="button"
                     disabled={voiceListening}
                     aria-pressed={active}
-                    onClick={() => setSpokenLocale(langCode)}
+                    onClick={() => {
+                      setSpokenLocale(langCode);
+                      setUseUsEnglish(tag === "en-US");
+                    }}
                     className={`min-h-[34px] rounded-full px-3 py-1 text-[11px] font-extrabold border transition-all disabled:opacity-60 ${
                       active
                         ? "bg-[#003D2B] text-white border-[#003D2B]"
                         : "bg-[#FFF7E8] text-[#003D2B] border-[#003D2B]/12 hover:border-[#FF6500]"
                     }`}
                   >
-                    {voiceCopy.languageNames[langCode]}
+                    {tag === "en-US" ? micCopy.englishUs : voiceCopy.languageNames[langCode]}
                   </button>
                 );
               })}
@@ -889,7 +991,7 @@ export function AskHiTownAi({
                   className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-extrabold btn-tactile-orange"
                 >
                   <Mic className="h-3.5 w-3.5" />
-                  <span>{voiceCopy.disclosureContinueCta}</span>
+                  <span>{disclosurePurposeRef.current === "test" ? micCopy.testMicrophone : voiceCopy.disclosureContinueCta}</span>
                 </button>
                 <button
                   type="button"
@@ -905,75 +1007,77 @@ export function AskHiTownAi({
             </div>
           )}
 
-          {/* Active Listening Indicator + Live Interim/Final Transcript + Stop/Cancel */}
+          {microphoneInputs.length > 0 && !voiceListening && (
+            <label className="flex max-w-full flex-wrap items-center gap-2 text-xs font-bold text-[#003D2B]">
+              {micCopy.microphoneInput}
+              <select value={microphoneDeviceId} onChange={(event) => setMicrophoneDeviceId(event.target.value)}
+                className="max-w-full rounded-xl border border-[#003D2B]/20 bg-[#FFF7E8] p-2 text-xs">
+                <option value="">{micCopy.defaultInput}</option>
+                {microphoneInputs.map(({ deviceId, label }, index) => (
+                  <option key={deviceId} value={deviceId}>{label || micCopy.unnamedInput(index + 1)}</option>
+                ))}
+              </select>
+            </label>
+          )}
+
           {voiceListening && (
-            <div
-              role="status"
-              aria-live="polite"
-              data-testid="ask-hitown-ai-voice-listening"
-              className="rounded-2xl bg-[#FFF7E8] border-2 border-[#FF6500] p-3.5 space-y-2.5"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <span className="inline-block h-2.5 w-2.5 rounded-full bg-red-600 motion-safe:animate-ping" />
-                  <span className="text-xs font-extrabold text-[#003D2B]">
-                    {voiceCopy.listeningLabel(voiceCopy.languageNames[spokenLocale])}
-                  </span>
-                </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => voiceAdapterRef.current?.stopListening()}
-                    className="inline-flex min-h-[38px] items-center gap-1 rounded-xl bg-[#003D2B] px-3 py-1.5 text-xs font-extrabold text-white"
-                  >
-                    <Square className="h-3 w-3 fill-current" />
-                    <span>{voiceCopy.stopListeningCta}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleCancelVoiceListening}
-                    data-testid="ask-hitown-ai-voice-cancel"
-                    className="inline-flex min-h-[38px] items-center gap-1 rounded-xl bg-white border border-[#003D2B]/15 px-3 py-1.5 text-xs font-bold text-[#003D2B]"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                    <span>{voiceCopy.cancelListeningCta}</span>
-                  </button>
+            <div data-testid="ask-hitown-ai-voice-listening"
+              className="space-y-2.5 rounded-2xl border-2 border-[#FF6500] bg-[#FFF7E8] p-3.5">
+              <div className="flex items-center gap-2 text-xs font-extrabold text-[#003D2B]" role="status" aria-live="polite">
+                <Mic className="h-4 w-4 shrink-0 text-[#FF6500]" aria-hidden="true" />
+                <span>{voiceMode === "test" && voicePhase !== "connecting"
+                  ? micCopy.testReady
+                  : micCopy.phases[voicePhase] + (voiceMode === "recognition" ? " · " + voiceLanguageLabel : "")}</span>
+              </div>
+              <div hidden={meterStatus !== "available"} role="img" aria-label={micCopy.meterLabel}
+                data-testid="ask-hitown-ai-waveform"
+                className="rounded-xl border border-[#003D2B]/10 bg-[#E8F3EC] px-3 py-1.5">
+                <div ref={waveformRef} aria-hidden="true" className="flex h-10 min-w-0 items-center gap-1 sm:gap-1.5">
+                  {Array.from({ length: MICROPHONE_BARS }, (_, index) => (
+                    <span key={index} style={{ transform: "scaleY(0.08)" }}
+                      className="h-full min-w-0 flex-1 rounded-full bg-[#003D2B] origin-center transition-transform duration-75 motion-reduce:transition-none" />
+                  ))}
                 </div>
               </div>
-              <p
-                data-testid="ask-hitown-ai-voice-transcript"
-                className="text-xs font-semibold text-[#202520] leading-relaxed"
-              >
-                {liveTranscript || voiceCopy.listeningHint}
-              </p>
+              {meterStatus === "unavailable" && (
+                <p className="text-[11px] text-[#667085]">{micCopy.meterUnavailable}</p>
+              )}
+              {voiceMode === "test" ? (
+                <p className="text-[11px] text-[#667085]">{micCopy.testHint}</p>
+              ) : (
+                <p data-testid="ask-hitown-ai-voice-transcript"
+                  className="break-words text-sm text-[#202520]">{liveTranscript || voiceCopy.listeningHint}</p>
+              )}
+              <div className="flex flex-wrap items-center gap-2">
+                {voiceMode === "recognition" && voicePhase !== "connecting" && voicePhase !== "processing" && (
+                  <button type="button" onClick={() => voiceAdapterRef.current?.stopListening()}
+                    className="inline-flex items-center gap-1 rounded-xl bg-[#003D2B] px-3 py-2 text-xs font-bold text-white">
+                    <Square className="h-3 w-3 fill-current" /> {voiceCopy.stopListeningCta}
+                  </button>
+                )}
+                <button type="button" onClick={handleCancelVoiceListening}
+                  data-testid="ask-hitown-ai-voice-cancel"
+                  className="inline-flex items-center gap-1 rounded-xl border border-[#003D2B]/20 bg-white px-3 py-2 text-xs font-bold text-[#003D2B]">
+                  <X className="h-3 w-3" /> {voiceCopy.cancelListeningCta}
+                </button>
+              </div>
             </div>
           )}
 
-          {/* Accessible Voice Status / Error Announcements (aria-live) */}
           {voiceNotice && !voiceListening && (
-            <div
-              role={voiceNotice.kind === "error" ? "alert" : "status"}
-              aria-live="polite"
-              data-testid="ask-hitown-ai-voice-status"
-              className={`rounded-2xl px-3.5 py-2.5 text-xs font-semibold flex items-start justify-between gap-2 ${
-                voiceNotice.kind === "error"
-                  ? "bg-amber-50 border border-amber-200 text-[#003D2B]"
-                  : "bg-[#E8F3EC] border border-[#003D2B]/12 text-[#003D2B]"
-              }`}
-            >
-              <span className="leading-relaxed">{voiceNotice.text}</span>
-              <button
-                type="button"
-                onClick={() => setVoiceNotice(null)}
-                aria-label="Dismiss"
-                className="shrink-0 text-[#667085] hover:text-[#003D2B]"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
+            <div data-testid="ask-hitown-ai-voice-status"
+              className="space-y-2 rounded-xl border border-[#003D2B]/15 bg-[#E8F3EC] p-3 text-xs text-[#003D2B]">
+              <p role={voiceNotice.kind === "error" ? "alert" : "status"}>{voiceNotice.text}</p>
+              {voiceNotice.kind === "error" && microphoneSupported && (
+                <button type="button" onClick={() => requestVoiceOperation("test")}
+                  data-testid="ask-hitown-ai-test-microphone"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[#003D2B]/20 bg-white px-3 py-2 font-bold">
+                  <Mic className="h-3.5 w-3.5" /> {micCopy.testMicrophone}
+                </button>
+              )}
             </div>
           )}
 
-          {/* Budget Filter Pills */}
           <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={ai.budgetLabel}>
             <span className="inline-flex items-center gap-1 text-[11px] font-extrabold text-[#003D2B] mr-1">
               <Wallet className="h-3.5 w-3.5 text-[#FF6500]" />
