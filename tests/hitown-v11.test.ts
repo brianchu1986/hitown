@@ -6495,17 +6495,18 @@ describe("HT-EV02 Moderated Community Events Discovery", () => {
     assert.equal(ld.isAccessibleForFree, true);
     assert.equal("offers" in ld, false);
 
-    // 5. Homepage 7-part section order: search -> HappeningInTownSection -> AskHiTownAi -> Explore your town
+    // 5. Homepage section order: search -> HappeningInTownSection -> Explore your town (AI moved to shared floating launcher in HT-AI08)
     const homeSrc = fs.readFileSync(path.join(process.cwd(), "src/components/HomeClient.tsx"), "utf8");
+    const layoutSrc = fs.readFileSync(path.join(process.cwd(), "src/app/layout.tsx"), "utf8");
     const searchIdx = homeSrc.indexOf('id="home-search"');
     const happeningIdx = homeSrc.indexOf("<HappeningInTownSection");
-    const aiIdx = homeSrc.indexOf("<AskHiTownAi", happeningIdx);
     const exploreIdx = homeSrc.indexOf('data-testid="explore-your-town-section"');
     const explorerIdx = homeSrc.indexOf("<ExplorerMissionsCard");
     const shopsIdx = homeSrc.indexOf("{t.home.shopsTitle}");
     assert.ok(searchIdx > 0 && happeningIdx > searchIdx);
-    assert.ok(aiIdx > happeningIdx);
-    assert.ok(exploreIdx > aiIdx);
+    assert.equal(homeSrc.includes("<AskHiTownAi"), false, "HT-AI08 removed inline AskHiTownAi from HomeClient");
+    assert.ok(layoutSrc.includes("<FloatingHiTownAi"), "HT-AI08 mounts single FloatingHiTownAi in layout");
+    assert.ok(exploreIdx > happeningIdx);
     assert.ok(explorerIdx > exploreIdx);
     assert.ok(shopsIdx > explorerIdx);
 
@@ -7204,12 +7205,13 @@ describe("HT-LOC02 — Hi!Town GPS, Nearby Merchant Discovery & Location Awarene
     assert.equal(consumerSyncSrc.includes("sessionLocation"), false);
     assert.equal(PRIMARY_NAV_ITEMS.length, 5);
 
-    // Verify 7-part Home order preserved (Happening in Town -> Ask Hi!Town AI -> Explore your town -> Shops in Town)
+    // Verify Home order preserved (Happening in Town -> Explore your town -> Shops in Town; AI is shared floating launcher in HT-AI08)
     const idxEvents = homeSrc.indexOf("<HappeningInTownSection");
-    const idxAi = homeSrc.indexOf("4. Ask Hi!Town AI");
     const idxExploreCats = homeSrc.indexOf('data-testid="explore-your-town-section"');
     const idxShops = homeSrc.indexOf("Merchant-First Shelf: Shops in Town");
-    assert.ok(idxEvents > 0 && idxEvents < idxAi && idxAi < idxExploreCats && idxExploreCats < idxShops);
+    assert.ok(idxEvents > 0 && idxEvents < idxExploreCats && idxExploreCats < idxShops);
+    assert.equal(homeSrc.includes("<AskHiTownAi"), false);
+    assert.equal(exploreSrc.includes("<AskHiTownAi"), false);
 
     // All EN / BM / ZH location & accessibility dictionary keys populated
     for (const locale of ["en", "bm", "zh"] as const) {

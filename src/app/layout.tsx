@@ -2,6 +2,7 @@ import type { Metadata, Viewport } from "next";
 import { AppProvider } from "@/components/AppProvider";
 import { BottomNav } from "@/components/BottomNav";
 import { DesktopSidebar } from "@/components/DesktopSidebar";
+import { FloatingHiTownAi } from "@/components/FloatingHiTownAi";
 import { PwaProvider } from "@/components/PwaProvider";
 import "./globals.css";
 
@@ -50,13 +51,17 @@ export default function RootLayout({
       <body className="min-h-dvh bg-[#FFF7E8] text-[#202520] antialiased selection:bg-[#FFC400]/40">
         <AppProvider>
           <PwaProvider>
-            <div className="min-h-dvh w-full bg-[#FFF7E8] flex flex-col lg:flex-row">
+            <div
+              id="hitown-app-shell"
+              className="min-h-dvh w-full bg-[#FFF7E8] flex flex-col lg:flex-row"
+            >
               <DesktopSidebar />
               <div className="flex-1 min-w-0 flex flex-col min-h-dvh relative">
                 <main className="flex-1 pb-24 lg:pb-10">{children}</main>
                 <BottomNav />
               </div>
             </div>
+            <FloatingHiTownAi />
           </PwaProvider>
         </AppProvider>
       </body>

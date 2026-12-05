@@ -23,7 +23,6 @@ import {
   X,
 } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
-import { AskHiTownAi } from "@/components/AskHiTownAi";
 import { CategoryIcon } from "@/components/CategoryIcon";
 import { CustomizationModal } from "@/components/CustomizationModal";
 import { FloatingRequestBar } from "@/components/FloatingRequestBar";
@@ -515,23 +514,9 @@ export function ExploreClient({
         </div>
 
         {!isTownActive ? (
-          <>
-            <TownStatusCard town={activeTown} postalParentContext={postalParentContext} />
-            <AskHiTownAi
-              activeTownId={activeTown.id}
-              activeTownName={activeTownName}
-              variant="explore"
-            />
-          </>
+          <TownStatusCard town={activeTown} postalParentContext={postalParentContext} />
         ) : (
           <>
-            {/* Ask Hi!Town AI collapsible discovery bar on Explore */}
-            <AskHiTownAi
-              activeTownId={activeTown.id}
-              activeTownName={activeTownName}
-              variant="explore"
-            />
-
             {/* HT-LOC02 Nearby Location Controls & Radius Filter (explicit user-triggered GPS only) */}
             {(discoveryMode === "nearby" || sessionLocation.status === "granted") && (
               <div className="rounded-3xl bg-white p-4 border border-[#003D2B]/10 shadow-xs space-y-3">

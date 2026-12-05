@@ -4030,3 +4030,48 @@ export const AI_DISCOVERY_QUOTA_COPY = {
     directMessage: "每日额度重置前，目录后续操作暂不可用。你仍可查看完整菜单或浏览「探索」。",
   },
 } as const;
+
+export const AI_FLOATING_CHAT_COPY = {
+  en: {
+    launcherCompactLabel: "Ask AI",
+    minimizeCta: "Minimize",
+    closeCta: "Close",
+    expandCta: "Expand",
+    compactCta: "Compact",
+    jumpToLatestCta: "Jump to latest",
+    budgetShort: (rm: number | null, anyLabel: string) =>
+      rm === null ? anyLabel : `≤ RM${rm}`,
+    voiceLangShort: (label: string) => label,
+    composerHintDesktop: "Enter to send · Shift+Enter for new line",
+    pendingBadgeAria: "Response in progress",
+    loadingAssistantAria: "Loading Hi!Town AI assistant",
+  },
+  bm: {
+    launcherCompactLabel: "Tanya AI",
+    minimizeCta: "Minimumkan",
+    closeCta: "Tutup",
+    expandCta: "Besarkan",
+    compactCta: "Padat",
+    jumpToLatestCta: "Ke mesej terkini",
+    budgetShort: (rm: number | null, anyLabel: string) =>
+      rm === null ? anyLabel : `≤ RM${rm}`,
+    voiceLangShort: (label: string) => label,
+    composerHintDesktop: "Enter untuk hantar · Shift+Enter untuk baris baharu",
+    pendingBadgeAria: "Jawapan sedang diproses",
+    loadingAssistantAria: "Memuatkan pembantu AI Hi!Town",
+  },
+  zh: {
+    launcherCompactLabel: "问 AI",
+    minimizeCta: "收起",
+    closeCta: "关闭",
+    expandCta: "放大",
+    compactCta: "紧凑",
+    jumpToLatestCta: "回到底部",
+    budgetShort: (rm: number | null, anyLabel: string) =>
+      rm === null ? anyLabel : `≤ RM${rm}`,
+    voiceLangShort: (label: string) => label,
+    composerHintDesktop: "按 Enter 发送 · Shift+Enter 换行",
+    pendingBadgeAria: "正在获取回复",
+    loadingAssistantAria: "正在加载 Hi!Town AI 助手",
+  },
+} as const;

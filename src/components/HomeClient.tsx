@@ -22,7 +22,6 @@ import {
   X,
 } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
-import { AskHiTownAi } from "@/components/AskHiTownAi";
 import { CategoryIcon } from "@/components/CategoryIcon";
 import { CustomizationModal } from "@/components/CustomizationModal";
 import { ExplorerMissionsCard } from "@/components/ExplorerMissionsCard";
@@ -616,17 +615,10 @@ export function HomeClient({
         </section>
 
         {!isTownActive ? (
-          <>
-            <TownStatusCard town={activeTown} postalParentContext={postalParentContext} />
-            <AskHiTownAi
-              activeTownId={activeTown.id}
-              activeTownName={activeTownName}
-              variant="home"
-            />
-          </>
+          <TownStatusCard town={activeTown} postalParentContext={postalParentContext} />
         ) : (
           <>
-            {/* 3. Happening in Town (immediately below main search bar, above AI & Explore your town) */}
+            {/* 3. Happening in Town (immediately below main search bar, above Explore your town) */}
             <HappeningInTownSection
               townName={activeTownName}
               events={townEvents}
@@ -634,14 +626,7 @@ export function HomeClient({
               previewMode={initialEventsPreviewMode}
             />
 
-            {/* 4. Ask Hi!Town AI Local Discovery Assistant */}
-            <AskHiTownAi
-              activeTownId={activeTown.id}
-              activeTownName={activeTownName}
-              variant="home"
-            />
-
-            {/* 5. Explore your town — Dynamic Responsive Marketplace Category Strip (Events & Activities placed last when enabled) */}
+            {/* 4. Explore your town — Dynamic Responsive Marketplace Category Strip (Events & Activities placed last when enabled) */}
             <section data-testid="explore-your-town-section">
               <div className="flex items-center justify-between mb-2">
                 <h2 className="text-sm font-extrabold text-[#003D2B]">
